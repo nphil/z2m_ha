@@ -1,6 +1,9 @@
 {
   "domain": "z2m",
   "name": "Zigbee",
+  "categories": [
+    "hubs_protocols.wireless_protocols"
+  ],
   "codeowners": [
     "@nphil"
   ],
@@ -20,5 +23,5 @@
     "zigpy-znp==1.1.0"
   ],
   "single_config_entry": true,
-  "version": "1.14.2"
+  "version": "1.15.0"
 }

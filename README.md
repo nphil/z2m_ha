@@ -24,7 +24,7 @@ tweaked — see [Design notes](#design-notes) before changing things.
 
 | Needs | Why |
 | --- | --- |
-| Home Assistant **2026.6** or newer | `config_panel_domain` panel registration |
+| Home Assistant **2026.10** or newer | `config_panel_domain` panel registration, and the device-registry calls that Home Assistant 2027 keeps |
 | Zigbee2MQTT **2.x** | The `bridge/request/*` API shape this targets |
 | The **MQTT** integration configured | This integration speaks MQTT through it |
 
@@ -225,16 +225,38 @@ on the way in, since they are user-controlled strings.
 
 ## Tests
 
+The Python tests run on Home Assistant's own test harness (`pytest-homeassistant`),
+which is versioned like Home Assistant, so the pinned copy in `requirements_test.txt`
+tests one specific release:
+
 ```sh
-node tests/render.test.mjs
+pip install -r requirements_test.txt
+pytest
 ```
 
-Loads the panel in Node against a stubbed DOM and a synthetic fixture, then asserts
+They load the integration from this repository against Home Assistant's real MQTT
+component, frontend and registries, and cover the config flow, setup and unload, the
+`Zigbee` label, the naming repair, and every websocket command the panel sends. A test
+also fails when Home Assistant reports that the integration used something it is
+retiring, because that report is only a log line until the release that removes it.
+
+The panel's JavaScript and the punctuation rules have their own checks:
+
+```sh
+node tests/render.test.mjs
+node tests/map.test.mjs
+python tests/naming.test.py
+```
+
+`render.test.mjs` loads the panel in Node against a stubbed DOM and a synthetic fixture, then asserts
 that every view renders, that the generated settings form covers each declared option,
 that the network key is withheld, and that buttons emit the right commands. The fixture
 is synthetic on purpose — a public repo should not carry a real device inventory.
 
-CI additionally runs Home Assistant's `hassfest` and HACS validation.
+CI runs the Python tests against the newest stable and the newest beta Home Assistant on
+every push and every Monday (the *HA compatibility* workflow), so a Home Assistant
+release that breaks this shows up about a week before it ships. It also runs Home
+Assistant's `hassfest`, HACS validation and the checks above.
 
 ## Adding a device
 
