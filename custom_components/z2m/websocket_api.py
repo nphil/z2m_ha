@@ -182,7 +182,7 @@ def _with_update_entities(hass: HomeAssistant, devices: list[dict]) -> list[dict
     ent_reg = er.async_get(hass)
 
     by_ieee: dict[str, str] = {}
-    for entry in dev_reg.devices.values():
+    for entry in dev_reg.devices:
         if (ieee := ieee_from_identifiers(entry.identifiers)) is not None:
             by_ieee[ieee] = entry.id
 

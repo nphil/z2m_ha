@@ -1,8 +1,9 @@
 /**
  * Zigbee panel: Settings > Devices & Services > Zigbee > Configure.
  *
- * Built out of Home Assistant's OWN components -- hass-subpage, ha-card, ha-md-list,
- * ha-md-list-item, ha-svg-icon, ha-icon-next, ha-alert, ha-button -- laid out the way
+ * Built out of Home Assistant's OWN components -- hass-subpage, ha-card, its list rows
+ * (ha-md-list-item up to 2026.10, ha-list-item-button / ha-list-item-base from 2026.11),
+ * ha-svg-icon, ha-icon-next, ha-alert, ha-button -- laid out the way
  * HA's own ZHA and Z-Wave config pages are laid out, so it reads as part of Home
  * Assistant rather than as a bolt-on. Nothing here re-implements a component HA
  * already ships, and most of the top level is delegation into HA's own device and
@@ -14,7 +15,7 @@
  * (`.path`, `.hass`, `.backCallback`, `.topology`, `.scan`) and wires events.
  *
  * Availability of those components is a runtime condition. On a cold load straight
- * onto this URL, HA may not yet have fetched ha-md-list or hass-subpage. The panel
+ * onto this URL, HA may not yet have fetched its list elements or hass-subpage. The panel
  * paints with the elements that already exist, then upgrades naturally as the rest
  * arrive. Loading helpers are strictly opportunistic: a helper promise that never
  * settles must never delay data reads or first paint.
@@ -61,8 +62,14 @@ const MDI = {
  * the list is what we wait for, not what we demand. */
 const HA_ELEMENTS = [
   'ha-card',
+  // Row elements: the md pair up to 2026.10 (2026.11 removed it), the ha-list-* trio
+  // from then on. The generation a given Home Assistant lacks simply never defines; its
+  // whenDefined then never settles, which the non-blocking warm-up tolerates.
   'ha-md-list',
   'ha-md-list-item',
+  'ha-list-base',
+  'ha-list-item-base',
+  'ha-list-item-button',
   'ha-svg-icon',
   'ha-icon-next',
   'ha-icon-button',
@@ -137,49 +144,101 @@ const icon = (path, slot = 'start') =>
   `<ha-svg-icon${slot ? ` slot="${slot}"` : ''} data-path="${path}"></ha-svg-icon>`;
 
 /**
+ * Which row elements this Home Assistant ships. Up to 2026.10 that is ha-md-list /
+ * ha-md-list-item; 2026.11 removed them in favour of ha-list-base with
+ * ha-list-item-button (clickable rows) and ha-list-item-base (static rows). Both
+ * generations take the same slots (start, headline, supporting-text, end), so the row
+ * template below is shared and only the tag and the click wiring differ.
+ *
+ * The md rows win for as long as their element is defined, so 2026.10 renders exactly
+ * as before. The new rows take over once the md element is absent and
+ * ha-list-item-button is defined, which on 2026.11 is always (its own sidebar is built
+ * from it). With neither defined yet -- a cold load -- the md tags are emitted and
+ * upgrade when they arrive, as they always did.
+ */
+const rowsNew = () =>
+  !customElements.get('ha-md-list-item') && !!customElements.get('ha-list-item-button');
+
+/**
  * One HA list row. `href` produces a real link row -- HA's own tables then do the
  * work; `go` navigates inside the panel; `act` fires a command. A row that carries
  * its own button must not itself be a button, so `end` suppresses that.
  */
 const row = (o) => {
   // `tap` marks a row whose own click is handled in JS (a device row, say). It still
-  // has to be type="button", or HA's row renders as inert text: no ripple, no focus
+  // has to be a button row, or HA renders it as inert text: no ripple, no focus
   // ring, no keyboard activation.
-  const kind = o.href
-    ? ` type="link" href="${esc(o.href)}"`
+  const hook = o.href
+    ? ''
     : o.go
-      ? ` type="button" data-go="${esc(o.go)}"`
+      ? ` data-go="${esc(o.go)}"`
       : o.act && o.end === undefined
-        ? ` type="button" data-act="${esc(o.act)}"`
-        : o.tap
-          ? ' type="button"'
-          : '';
+        ? ` data-act="${esc(o.act)}"`
+        : '';
+  const clickable = !!(o.href || hook || o.tap);
   const end =
     o.end !== undefined
       ? o.end
       : o.href || o.go || o.act || o.tap
         ? '<ha-icon-next slot="end"></ha-icon-next>'
         : '';
+  const next = rowsNew();
+  const tag = !next ? 'ha-md-list-item' : clickable ? 'ha-list-item-button' : 'ha-list-item-base';
+  let attrs;
+  if (next) {
+    // Without ha-list-base nothing gives the row its roving tabindex, so a clickable
+    // row carries its own and _wire() answers Enter and Space for it.
+    attrs =
+      (o.href ? ` href="${esc(o.href)}"` : '') +
+      hook +
+      (clickable && !customElements.get('ha-list-base') ? ' tabindex="0" data-kbd' : '');
+  } else {
+    attrs = o.href
+      ? ` type="link" href="${esc(o.href)}"`
+      : hook
+        ? ` type="button"${hook}`
+        : o.tap
+          ? ' type="button"'
+          : '';
+  }
   return `
-      <ha-md-list-item${kind}${o.data || ''}>
+      <${tag}${attrs}${o.data || ''}>
         ${o.icon ? icon(o.icon) : ''}
         <div slot="headline">${o.headline}</div>
         ${o.text ? `<div slot="supporting-text">${o.text}</div>` : ''}
         ${end}
-      </ha-md-list-item>`;
+      </${tag}>`;
 };
 
 /**
  * HA's own list container when it is defined, otherwise a neutral role="list"
- * wrapper. HA's ha-md-list is itself a thin md-list wrapper, so this substitution is
- * semantics and layout only: the ROWS stay genuine ha-md-list-item, which is where
- * the visual identity actually lives. On a cold panel load this is the one element
- * that is reliably missing while its own list item is present.
+ * wrapper. The container is only layout and semantics, so this substitution costs
+ * nothing: the ROWS stay genuine HA row elements, which is where the visual identity
+ * lives. On a cold panel load this is the one element that is reliably missing while
+ * its own rows are present.
  */
-const list = (rows) =>
-  customElements.get('ha-md-list')
-    ? `<ha-md-list>${rows}</ha-md-list>`
+const list = (rows) => {
+  const tag = rowsNew() ? 'ha-list-base' : 'ha-md-list';
+  return customElements.get(tag)
+    ? `<${tag}>${rows}</${tag}>`
     : `<div role="list" class="mdlist">${rows}</div>`;
+};
+
+/**
+ * Choices for an ha-select. Current HA builds the menu from an `options` property (it
+ * is a Web Awesome dropdown that only recognises its own ha-dropdown-item children,
+ * so slotted ha-list-item rows are never selectable there), while an older Material
+ * ha-select reads slotted ha-list-item children. The markup carries both: the
+ * children from selectItems() and the JSON attribute _wire() turns into the property.
+ */
+const selectItems = (opts) =>
+  opts
+    .map(
+      (o) =>
+        `<ha-list-item${o.disabled ? ' disabled' : ''} value="${esc(o.value)}">${esc(o.label)}</ha-list-item>`
+    )
+    .join('');
+const selectOptions = (opts) => ` data-options="${esc(JSON.stringify(opts))}"`;
 
 /** Zigbee2MQTT publishes -1 for "never asked the OTA index". That is not a version. */
 const fwVersion = (v) =>
@@ -1753,7 +1812,9 @@ class Z2MPanel extends HTMLElement {
        * chrome's own content region (hass-subpage .content, or #scroll in the
        * fallback). */
       :host { display:block; height:100vh; height:100dvh; overflow:hidden;
-              background:var(--primary-background-color);
+              /* No background here: since 2026.11 Home Assistant paints one theme
+               * background behind every panel (--ha-panel-background, which defaults
+               * to --primary-background-color), and a host fill would cover it. */
               color:var(--primary-text-color);
               font-family:var(--ha-font-family-body, var(--paper-font-body1_-_font-family, sans-serif)); }
       /* The chrome's flex column lives on #app, the wrapper _ensureApp keeps as
@@ -1775,7 +1836,7 @@ class Z2MPanel extends HTMLElement {
       .nav-card > .card-header { padding-bottom:var(--ha-space-2, 8px); }
       .card-content { padding:var(--ha-space-4, 16px); }
       .nav-card .card-content { padding:0; }
-      /* Row cards zero their padding because ha-md-list rows pad themselves. A card
+      /* Row cards zero their padding because the list rows pad themselves. A card
        * whose content is a form or free text opts back in with .pad -- the missing
        * side padding here is exactly what made settings fields sit flush against the
        * card edge on a phone. */
@@ -1882,8 +1943,20 @@ class Z2MPanel extends HTMLElement {
       .sens-grid .diag { opacity:.75; }
       ha-expansion-panel { --expansion-panel-summary-padding:0 var(--ha-space-4, 16px);
                            --expansion-panel-content-padding:0; }
-      ha-md-list, .mdlist { display:block; padding:0; background:none; }
+      ha-md-list, ha-list-base, .mdlist { display:block; padding:0; background:none; }
+      ha-list-base { --ha-list-padding:0; }
       ha-md-list-item { --md-item-overflow:visible; }
+      /* 2026.11 rows. ha-row-item's own defaults (16px sides, 12px top and bottom, 48px
+       * one-line height, 14px headline over 12px supporting text) are the md rows'
+       * numbers, so only what HA's own pages also set is carried over: the quiet colour
+       * on the start and end parts and on the chevron. */
+      ha-list-item-button ha-icon-next { color:var(--secondary-text-color);
+                                         --mdc-icon-size:24px; }
+      ha-list-item-button::part(start), ha-list-item-base::part(start),
+      ha-list-item-button::part(end), ha-list-item-base::part(end) {
+        color:var(--secondary-text-color); }
+      /* An ha-select with nothing chosen is otherwise a sliver the width of its arrow. */
+      ha-select { min-width:10rem; }
       ha-alert { display:block; margin-bottom:var(--ha-space-3, 12px); }
       .header-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end;
                         gap:var(--ha-space-2, 8px); }
@@ -2676,19 +2749,43 @@ class Z2MPanel extends HTMLElement {
       });
     });
 
-    // ha-select and ha-textfield take their value as a property too, and ha-select
-    // fires `selected` when the menu closes -- including when the value was set from
-    // here, which is why the handler compares before acting.
+    // ha-select and ha-textfield take their value as a property too. Current ha-select
+    // is a Web Awesome dropdown: it builds its menu from an `options` property only
+    // (slotted ha-list-item children are not selectable there), fires `selected` with
+    // the pick in detail.value and does not write it back to .value itself. An older
+    // Material ha-select ignores `options` and reads its slotted children instead.
+    r.querySelectorAll('[data-options]').forEach((el) => {
+      try {
+        el.options = JSON.parse(el.dataset.options);
+      } catch (_) {
+        /* unreadable choices leave the slotted children in charge */
+      }
+    });
     r.querySelectorAll('[data-value]').forEach((el) => {
       el.value = el.dataset.value;
     });
+    // `selected` also fires when the value was set from here, which is why the handler
+    // compares before acting.
     r.querySelectorAll('[data-selected]').forEach((el) => {
       if (el._z2mSelect) return;
       el._z2mSelect = true;
-      el.addEventListener('selected', () => {
+      el.addEventListener('selected', (ev) => {
+        const picked = ev && ev.detail && ev.detail.value;
+        if (picked !== undefined && picked !== null) el.value = picked;
         if (String(el.value) === String(el.dataset.value)) return;
+        el.dataset.value = String(el.value);
         this._change(el.dataset.selected, el);
       });
+    });
+    // Rows inside the neutral list wrapper have no ha-list-base to give them a roving
+    // tabindex, so row() marks them focusable and this answers Enter and Space.
+    r.querySelectorAll('[data-kbd]').forEach((el) => {
+      el.onkeydown = (ev) => {
+        if (ev.target !== el || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+        ev.preventDefault();
+        if (typeof el.activate === 'function') el.activate();
+        else el.click();
+      };
     });
     r.querySelectorAll('[data-go]').forEach((el) => {
       el.onclick = () => this._go({ name: el.dataset.go });
@@ -2960,11 +3057,17 @@ class Z2MPanel extends HTMLElement {
       };
       // ha-select's own change never fires; the native fallback has no `selected`
       // event -- assigning both this way needs no per-kind branch and, unlike
-      // `addEventListener` here, is safe to redo on every _wire() pass.
+      // `addEventListener` here, is safe to redo on every _wire() pass. The pick is in
+      // detail.value (current ha-select does not write .value back), so it is applied
+      // before committing.
       el.onchange = commit;
       if (!el._z2mSetEnum) {
         el._z2mSetEnum = true;
-        el.addEventListener('selected', commit);
+        el.addEventListener('selected', (ev) => {
+          const picked = ev && ev.detail && ev.detail.value;
+          if (picked !== undefined && picked !== null) el.value = picked;
+          commit();
+        });
       }
     });
     r.querySelectorAll('[data-setnum]').forEach((el) => {
@@ -3714,7 +3817,7 @@ class Z2MPanel extends HTMLElement {
     const cells = matches
       .map((d) => {
         const haDev = byTag[String(d.ieee_address).toLowerCase()];
-        const areaId = haDev && haDev.area_id;
+        const areaId = this._areaOf(haDev);
         const area = areaId ? (((h.areas || {})[areaId] || {}).name || areaId) : '';
         const role =
           d.type === 'Router'
@@ -3882,7 +3985,21 @@ class Z2MPanel extends HTMLElement {
 
   /** The entity's own name, without the device name it is prefixed with. */
   _entityName(item) {
-    const full = (item.st.attributes || {}).friendly_name || item.eid;
+    // 2026.11 composes display names from device and entity parts and keeps the
+    // friendly_name attribute only for compatibility. formatEntityName's `entity` part
+    // is the entity's own name, which is what this helper is after; a frontend without
+    // it falls through to the attribute. The device-prefix strip below still runs, so
+    // one that answers with the full name behaves exactly as before.
+    let own = '';
+    const hass = this._hass;
+    if (item.eid && item.st.entity_id && hass && typeof hass.formatEntityName === 'function') {
+      try {
+        own = String(hass.formatEntityName(item.st, [{ type: 'entity' }]) || '').trim();
+      } catch (_) {
+        own = '';
+      }
+    }
+    const full = own || (item.st.attributes || {}).friendly_name || item.eid;
     const d = this._dev(this._view.ieee) || {};
     const prefix = d.friendly_name || '';
     if (prefix && full.toLowerCase().startsWith(prefix.toLowerCase())) {
@@ -3906,7 +4023,7 @@ class Z2MPanel extends HTMLElement {
     }
     // _deviceArea answers with the area_id (that is what the registry write takes);
     // a chip is read by a person, so it gets the area's name.
-    const areaId = live.haDevice && live.haDevice.area_id;
+    const areaId = this._areaOf(live.haDevice);
     const area = areaId && (((this._hass.areas || {})[areaId] || {}).name || areaId);
     if (area) chips.push(`<span class="chip2">${esc(area)}</span>`);
     if (d.supported === false) {
@@ -4735,14 +4852,16 @@ class Z2MPanel extends HTMLElement {
     const placeholder = (e.access === 2 || entry.source === 'option') && !known;
     const selected = known ? String(value) : '';
     const dis = disabled ? ' disabled' : '';
-    const items = values.map((v) => `<ha-list-item value="${esc(String(v))}">${esc(String(v))}</ha-list-item>`).join('');
+    const choices = (placeholder ? [{ value: '', label: 'Choose\u2026', disabled: true }] : []).concat(
+      values.map((v) => ({ value: String(v), label: String(v) }))
+    );
     const opts = values.map((v) => `<option value="${esc(String(v))}">${esc(String(v))}</option>`).join('');
     return this._has('ha-select')
       ? `<ha-select data-setrow="${id}" naturalMenuWidth fixedMenuPosition data-value="${esc(
           selected
-        )}" data-setenum="${esc(ieee)}|${esc(entry.key)}"${dis}>${
-          placeholder ? '<ha-list-item disabled value="">Choose\u2026</ha-list-item>' : ''
-        }${items}</ha-select>`
+        )}" data-setenum="${esc(ieee)}|${esc(entry.key)}"${selectOptions(choices)}${dis}>${selectItems(
+          choices
+        )}</ha-select>`
       : `<select class="fallback" data-setrow="${id}" data-value="${esc(selected)}" data-setenum="${esc(
           ieee
         )}|${esc(entry.key)}"${dis}>${placeholder ? '<option value="" disabled>Choose\u2026</option>' : ''}${opts}</select>`;
@@ -6436,14 +6555,13 @@ class Z2MPanel extends HTMLElement {
       .join('');
 
     const candidates = this._memberCandidates(g);
-    const options = candidates
-      .map(
-        (c) =>
-          `<ha-list-item value="${esc(`${c.device.ieee_address}|${c.endpoint}`)}">${esc(
-            c.device.friendly_name || c.device.ieee_address
-          )}${(c.device.endpoints || []).length > 1 ? `, endpoint ${esc(String(c.endpoint))}` : ''}</ha-list-item>`
-      )
-      .join('');
+    const memberChoices = candidates.map((c) => ({
+      value: `${c.device.ieee_address}|${c.endpoint}`,
+      label: `${c.device.friendly_name || c.device.ieee_address}${
+        (c.device.endpoints || []).length > 1 ? `, endpoint ${c.endpoint}` : ''
+      }`,
+    }));
+    const options = selectItems(memberChoices);
 
     return (
       (this._groupError
@@ -6477,7 +6595,7 @@ class Z2MPanel extends HTMLElement {
                  <span slot="heading">Add a member</span>
                  <span slot="description">Membership is per endpoint</span>
                  <ha-select id="gmember" naturalMenuWidth fixedMenuPosition
-                   data-value="${esc(`${candidates[0].device.ieee_address}|${candidates[0].endpoint}`)}">${options}</ha-select>
+                   data-value="${esc(`${candidates[0].device.ieee_address}|${candidates[0].endpoint}`)}"${selectOptions(memberChoices)}>${options}</ha-select>
                </ha-settings-row>
                <div class="actions">
                  <ha-button appearance="filled" size="s" data-act="memberadd">Add</ha-button>
@@ -7263,11 +7381,23 @@ class Z2MPanel extends HTMLElement {
     );
   }
 
-  /** The area a registry device currently sits in, directly or via its own area. */
+  /**
+   * A registry device's effective area: its own, else its parent's. 2026.11 integrations
+   * create child devices that carry no area_id and sit wherever the parent sits. Zigbee
+   * devices are ordinary top-level devices, so the parent hop is normally never taken.
+   */
+  _areaOf(dev) {
+    if (!dev) return '';
+    if (dev.area_id) return dev.area_id;
+    const devices = (this._hass && this._hass.devices) || {};
+    const parent = dev.parent_device_id && devices[dev.parent_device_id];
+    return (parent && parent.area_id) || '';
+  }
+
+  /** The area a registry device currently sits in, directly or via its parent. */
   _deviceArea(deviceId) {
     const devices = (this._hass && this._hass.devices) || {};
-    const entry = devices[deviceId];
-    return (entry && entry.area_id) || '';
+    return this._areaOf(devices[deviceId]);
   }
 
   /**
@@ -7326,9 +7456,8 @@ class Z2MPanel extends HTMLElement {
 
   _optionsView() {
     const s = this._summary || {};
-    const levels = LOG_LEVELS.map(
-      (l) => `<ha-list-item value="${l}">${l}</ha-list-item>`
-    ).join('');
+    const levelChoices = LOG_LEVELS.map((l) => ({ value: l, label: l }));
+    const levels = selectItems(levelChoices);
     return (
       card(
         // A label with a control beside it is what `ha-settings-row` is for: it puts
@@ -7340,7 +7469,7 @@ class Z2MPanel extends HTMLElement {
            <span slot="description">Applied to Zigbee2MQTT immediately; debug is very
              chatty</span>
            <ha-select id="loglevel" naturalMenuWidth fixedMenuPosition
-             data-selected="loglevel" data-value="${esc(s.log_level || 'info')}">
+            data-selected="loglevel" data-value="${esc(s.log_level || 'info')}"${selectOptions(levelChoices)}>
              ${levels}
            </ha-select>
          </ha-settings-row>` +
@@ -7935,17 +8064,15 @@ class Z2MPanel extends HTMLElement {
   /* ------------------------------------------------------------------- logs */
 
   _logsView() {
-    const levels = ['all']
-      .concat(LOG_LEVELS)
-      .map((l) => `<ha-list-item value="${l}">${l}</ha-list-item>`)
-      .join('');
+    const levelChoices = ['all'].concat(LOG_LEVELS).map((l) => ({ value: l, label: l }));
+    const levels = selectItems(levelChoices);
     return (
       `<ha-card class="nav-card">
         <div class="search">
           ${icon(MDI.logs, '')}
           <div class="grow">Minimum level</div>
           <ha-select id="logmin" naturalMenuWidth fixedMenuPosition
-            data-selected="logmin" data-value="${esc(this._logMin || 'all')}">${levels}</ha-select>
+            data-selected="logmin" data-value="${esc(this._logMin || 'all')}"${selectOptions(levelChoices)}>${levels}</ha-select>
           <span class="chip warn" id="logpaused"${this._logPinned ? ' hidden' : ''}>paused</span>
           <ha-button appearance="plain" size="s" data-act="logbottom">Latest</ha-button>
         </div>

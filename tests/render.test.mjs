@@ -786,6 +786,55 @@ withoutElement('ha-md-list', () => {
 });
 check('ha-md-list present: HA container is used again', html().includes('<ha-md-list>'));
 
+// Home Assistant 2026.11 (frontend 20261028.4) removed ha-md-list and ha-md-list-item in
+// favour of ha-list-base with ha-list-item-base / ha-list-item-button. Its own sidebar
+// is built from ha-list-item-button, so that one is always defined there; ha-list-base
+// only arrives with the first page that uses it. Rows have to be the new elements
+// either way, and stay reachable from the keyboard while the container is missing.
+withoutElement('ha-md-list', () => {
+  withoutElement('ha-md-list-item', () => {
+    check('neither row generation defined yet: md rows are emitted so they upgrade on arrival',
+      html().includes('<ha-md-list-item') && !html().includes('<ha-list-item-button'));
+    withElement('ha-list-item-button', () => {
+      withElement('ha-list-item-base', () => {
+        check('2026.11 rows: clickable rows are ha-list-item-button',
+          (html().match(/<ha-list-item-button/g) || []).length >= 8);
+        check('2026.11 rows: no md element is emitted', !/<ha-md-list/.test(html()));
+        check('2026.11 rows: same slots as before',
+          html().includes('<div slot="headline">') && html().includes('<div slot="supporting-text">')
+            && html().includes('<ha-icon-next slot="end">'));
+        check('2026.11 rows: ha-list-item-button takes no type attribute',
+          !/<ha-list-item-button[^>]*\stype=/.test(html()));
+        check('2026.11 rows: the navigation hook is unchanged', html().includes('data-go="groups"'));
+        check('2026.11 rows: container missing -> neutral list, rows carry their own focus',
+          html().includes('<div role="list" class="mdlist">')
+            && /<ha-list-item-button[^>]*tabindex="0" data-kbd/.test(html()));
+        const focusable = [];
+        p.shadowRoot.querySelectorAll('[data-kbd]').forEach((el) => focusable.push(el));
+        let activated = 0;
+        focusable.forEach((el) => {
+          el.activate = () => {
+            activated += 1;
+          };
+        });
+        const key = (target, k) => focusable[0].onkeydown({ target, key: k, preventDefault() {} });
+        key(focusable[0], 'Tab');
+        key(focusable[0], 'Enter');
+        key(focusable[0], ' ');
+        key({}, 'Enter');
+        check('2026.11 rows: Enter and Space activate the row; Tab and a bubbled key do not',
+          focusable.length >= 8 && activated === 2, `${focusable.length} rows, ${activated} activations`);
+        withElement('ha-list-base', () => {
+          check('2026.11 rows: ha-list-base is used once defined',
+            html().includes('<ha-list-base>') && !html().includes('role="list" class="mdlist"'));
+          check('2026.11 rows: ha-list-base owns focus, so rows carry no tabindex of their own',
+            !html().includes('data-kbd'));
+        });
+      });
+    });
+  });
+});
+
 withoutElement('hass-subpage', () => {
   check('hass-subpage missing: page still renders', html().length > 800);
   check('hass-subpage missing: falls back to plain chrome',
@@ -1225,6 +1274,47 @@ level.value = 'debug';
 level.emit('selected');
 await tick();
 check('level change -> z2m/log_level', sent.some((m) => m.type === 'z2m/log_level' && m.value === 'debug'));
+// Current ha-select is a Web Awesome dropdown: it takes its choices as `options`
+// (slotted ha-list-item children are never selectable there), reports the pick in
+// detail.value and does not write .value back itself.
+check('log level: the choices reach ha-select as an options property',
+  Array.isArray(level.options) && level.options.map((o) => o.value).join() === 'error,warning,info,debug');
+sent.length = 0;
+level.emit('selected', { value: 'warning' });
+await tick();
+check('log level: the pick in detail.value is applied before acting',
+  level.value === 'warning' && sent.some((m) => m.type === 'z2m/log_level' && m.value === 'warning'));
+{
+  // 2026.11 child devices carry no area_id and sit wherever their parent sits.
+  const savedDevices = p._hass.devices;
+  p._hass.devices = {
+    parent1: { id: 'parent1', area_id: 'kitchen' },
+    child1: { id: 'child1', area_id: null, parent_device_id: 'parent1' },
+    solo: { id: 'solo', area_id: 'hall' },
+  };
+  check('area: a device\u2019s own area wins', p._areaOf(p._hass.devices.solo) === 'hall');
+  check('area: a child device inherits its parent\u2019s area',
+    p._areaOf(p._hass.devices.child1) === 'kitchen' && p._deviceArea('child1') === 'kitchen');
+  check('area: nothing known gives no area', p._areaOf(undefined) === '' && p._deviceArea('nope') === '');
+  p._hass.devices = savedDevices;
+  // formatEntityName is 2026.11's name composer; its `entity` part is the entity's own name.
+  const item = {
+    eid: 'light.lamp',
+    st: { entity_id: 'light.lamp', attributes: { friendly_name: 'Lamp Brightness' } },
+  };
+  const savedFormat = p._hass.formatEntityName;
+  p._hass.formatEntityName = (st, parts) =>
+    st.entity_id === 'light.lamp' && parts[0].type === 'entity' ? 'Brightness' : 'wrong';
+  check('names: formatEntityName supplies the entity\u2019s own name', p._entityName(item) === 'Brightness');
+  p._hass.formatEntityName = () => {
+    throw new Error('boom');
+  };
+  check('names: a throwing formatEntityName falls back to friendly_name',
+    p._entityName(item) === 'Lamp Brightness');
+  delete p._hass.formatEntityName;
+  check('names: without formatEntityName the attribute is used', p._entityName(item) === 'Lamp Brightness');
+  if (savedFormat) p._hass.formatEntityName = savedFormat;
+}
 sent.length = 0;
 await act('restart');
 check('Restart -> z2m/restart', sent.some((m) => m.type === 'z2m/restart'));

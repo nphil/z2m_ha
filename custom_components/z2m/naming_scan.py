@@ -44,7 +44,7 @@ def async_scan(hass: HomeAssistant) -> dict[str, list[dict[str, Any]]]:
             "name_by_user": device.name_by_user,
             "area_id": device.area_id,
         }
-        for device in dr.async_get(hass).devices.values()
+        for device in dr.async_get(hass).devices
     ]
     areas = [
         {"area_id": area.id, "name": area.name, "floor_id": area.floor_id}
@@ -81,12 +81,26 @@ def async_apply(
         keep, drop = item["keep"], item["drop"]
         if area_reg.async_get_area(drop) is None or area_reg.async_get_area(keep) is None:
             continue
-        for device in list(device_reg.devices.values()):
+        for device in list(device_reg.devices):
             if device.area_id == drop:
                 device_reg.async_update_device(device.id, area_id=keep)
+        # A child device (a part of a device) can stand in an area of its own as well,
+        # and deleting the area below would clear it.
+        for child in list(device_reg.child_devices):
+            if child.area_id == drop:
+                device_reg.async_update_child_device(child.id, area_id=keep)
         for entity in list(entity_reg.entities.values()):
-            if entity.area_id == drop:
+            if entity.area_id != drop:
+                continue
+            try:
                 entity_reg.async_update_entity(entity.entity_id, area_id=keep)
+            except ValueError:
+                # An entity with no name of its own stands for its device, so it may
+                # not have an area of its own: Home Assistant refuses the write and
+                # raises a Repairs issue for the ones stored before that rule.
+                # Deleting the area below clears it, which leaves the entity in its
+                # device's area, and that is what the issue asks for.
+                continue
         area_reg.async_delete(drop)
         done["duplicate_areas"] += 1
 

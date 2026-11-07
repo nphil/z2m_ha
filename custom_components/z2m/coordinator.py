@@ -3158,9 +3158,11 @@ class Z2MData:
             f"{MQTT_IDENT_PREFIX}_{ieee}",
             f"{MQTT_IDENT_PREFIX}_bridge_{ieee}",
         ):
-            device = dev_reg.async_get_device(identifiers={(MQTT_IDENT_DOMAIN, ident)})
-            if device is not None:
-                return device.id
+            devices = dev_reg.async_get_devices(
+                identifiers={(MQTT_IDENT_DOMAIN, ident)}
+            )
+            if devices:
+                return devices[0].id
         return None
 
     @callback
@@ -3279,6 +3281,22 @@ def _label_relevant(
     if action != "update":
         return False
     return set(event_data["changes"]) != {"labels"}
+
+
+@callback
+def _set_device_labels(
+    dev_reg: dr.DeviceRegistry, device: dr.AnyDeviceEntry, labels: set[str]
+) -> None:
+    """Write a device's labels, whether it is a main device or a child device.
+
+    `dr.async_entries_for_label` lists both kinds (a device can have child devices,
+    and a child carries a label only when it is set on the child itself), and
+    `async_update_device` refuses a child's id.
+    """
+    if isinstance(device, dr.ChildDeviceEntry):
+        dev_reg.async_update_child_device(device.id, labels=labels)
+    else:
+        dev_reg.async_update_device(device.id, labels=labels)
 
 
 class Z2MLabels:
@@ -3446,16 +3464,12 @@ class Z2MLabels:
         added = removed = 0
         for device in dr.async_entries_for_label(dev_reg, label_id):
             if device.id not in wanted_devices:
-                dev_reg.async_update_device(
-                    device.id, labels=device.labels - {label_id}
-                )
+                _set_device_labels(dev_reg, device, device.labels - {label_id})
                 removed += 1
         for device_id in wanted_devices:
             device = dev_reg.async_get(device_id)
             if device is not None and label_id not in device.labels:
-                dev_reg.async_update_device(
-                    device_id, labels=device.labels | {label_id}
-                )
+                _set_device_labels(dev_reg, device, device.labels | {label_id})
                 added += 1
 
         for entity in er.async_entries_for_label(ent_reg, label_id):
