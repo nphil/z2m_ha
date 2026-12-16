@@ -105,3 +105,36 @@ async def test_the_naming_issue_is_raised_for_curly_punctuation_and_the_fix_flow
     assert done["type"] is FlowResultType.CREATE_ENTRY
     assert areas.async_get_area(study.id).name == "Dad's study"
     assert ir.async_get(hass).async_get_issue(DOMAIN, naming_scan.ISSUE_ID) is None
+
+
+async def test_the_panel_is_registered_as_handling_its_own_safe_area(
+    hass: HomeAssistant, mqtt
+) -> None:
+    """Otherwise HA pads the container and the header pads again: a band on iOS."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="Zigbee", data={CONF_BASE_TOPIC: "zigbee2mqtt"}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    custom = hass.data["frontend_panels"][PANEL_URL_PATH].config["_panel_custom"]
+    assert custom["handle_safe_area"] is True
+
+
+def test_a_release_without_the_safe_area_option_still_registers_the_panel() -> None:
+    """The option is looked up on the function, never assumed."""
+    from custom_components.z2m import _safe_area_kwargs
+
+    async def old_release(hass, frontend_url_path, webcomponent_name):  # noqa: ARG001
+        return None
+
+    async def new_release(
+        hass, frontend_url_path, webcomponent_name, handle_safe_area=False
+    ):  # noqa: ARG001
+        return None
+
+    with patch("custom_components.z2m.panel_custom.async_register_panel", old_release):
+        assert _safe_area_kwargs() == {}
+    with patch("custom_components.z2m.panel_custom.async_register_panel", new_release):
+        assert _safe_area_kwargs() == {"handle_safe_area": True}
