@@ -152,6 +152,8 @@ reason), instead of showing stale or empty numbers as if they were real.
 | Event-loop lag, `bridge.loop_lag_ms` | How long Zigbee2MQTT's process is too busy to react | — |
 | Route, `route` | The relays the coordinator last saw for the device, how often they changed, how often a route had to be rediscovered | Z-Stack |
 | Hops and last relay, `rx.hops`, `rx.last_hop` | How many radio hops each frame took to reach the coordinator, and which router handed it over last (`null` address: heard from the device itself) | Z-Stack firmware that appends the radio details to every message (`caps.hops`); a hop count is exact only once a direct frame from the device has shown its starting radius, until then it is marked `assumed` |
+| Report numbering, `rx.reports` | How many of a device's own messages the coordinator never heard, counted from the sequence number the device puts on every message: the numbers it skipped are the messages lost on the way here. Only shown for a device whose counter is shown to be a plain one (see below) | A Z-Stack firmware whose raw stream the extension can read (`caps.seq`) |
+| Wake-up test, `wake` | How long a *battery* device takes to answer one question the moment it wakes up and talks. Only when you run the test; kept apart from round trips and never raises a flag | An adapter whose device read the extension can call (`caps.wake`) |
 
 **What cannot be measured.** A battery device sleeps and sends when it wants to, so
 "event happened → frame on the radio" is invisible, and a sleeping device cannot be
@@ -200,20 +202,83 @@ counts say `assumed`. Broadcasts are left out of both counts (they are sent on a
 different radius); a firmware that does not append the bytes makes `caps.hops` false
 and the fields `null`.
 
-**Flags** (named in the report and set at these thresholds; each needs a minimum
-number of samples so one slow answer does not cry wolf):
+**Report numbering.** Every ZCL message carries a one-byte sequence number that most
+devices raise by one for each message they send. The extension reads it from the same
+raw stream as the hops, per device and per source endpoint, and counts: `ok` (one more
+than the last), `repeat` (the same number again: a retransmission), `gap` (2 to 16
+ahead: one event, with the frames it hides added to `missed`) and `other` (anything
+else: a restart or another kind of counter). Left out of every count: broadcasts and
+group frames, Green Power, OTA, the answers to requests (read, write and discover
+responses, configure-reporting responses, default responses) and any frame that
+answers one of our own requests. The first frame after a start, or after 30 minutes of
+silence, only seeds the counter. The integration then trusts the numbers only for a
+device in which this window counted at least 50 frames and at least 9 in 10 of them
+were `ok` (`rx.reports.reliable`): some devices number their messages from a counter
+shared with other traffic, or at random, and for those a "missed" count would be
+noise. For such a device `missed` and `missed_pct` are `null` (a card should say "cannot
+be counted for this device") and no flag is set. `missed_pct` is missed ÷ (counted +
+missed).
+
+**The wake-up test.** A battery device is asleep almost all the time and only listens
+for a moment after it sends something, so it cannot be pinged. The test
+(`z2m/latency/wake_test`) therefore waits until the device speaks by itself and asks it **one**
+question straight away, while it is awake, and times the answer. This sits next to a
+live Zigbee network, so it is built to be harmless; every one of these limits is in the
+extension's code and is covered by a test:
+
+- Only an end device (a battery device that sleeps); never a router and never the
+  coordinator. Only one device is armed at a time, network-wide.
+- Arming sends nothing. A question goes out only in direct reaction to a message the
+  armed device sent by itself (a unicast report or command): not a broadcast, not a
+  group message, not Green Power, not an OTA frame, not a reply to a request, and never
+  the answer to our own question.
+- At most 3 questions (`count`, default 3), at least 20 s apart, one in flight at a
+  time. Each is a single read of one basic attribute, sent once, with no retries and
+  without route repair (`disableRecovery`), timed out after 4 s. Nothing is queued
+  and nothing is ever sent to another device.
+- Three questions in a row without an answer end the test early (`no_answer`). It also
+  ends at its deadline (`wait_s`, 60 to 900 s, default 600), on cancel, when the
+  extension stops or a newer copy replaces it, and when the device leaves the network.
+- While it is armed the extension's background probing of mains devices is paused.
+- The answers go into their own bucket, `wake`; they are never added to the round
+  trips, so a sleepy device can never be flagged `slow`, `failing` or `unreliable` by
+  it. The time is a sleeping device's there-and-back time, not comparable with a mains
+  device's round trip.
+
+`z2m/latency/wake_test` (admin) is a subscription: `{device, count?, wait_s?}`. It
+answers at once (or with an error saying why not, in plain words: a mains device,
+another test already armed, ...), then pushes `{"type": "armed", ...}`, one
+`{"type": "sample", "index", "ok", "ms" | "error" + "message", "trigger"}` per question
+(`error` is `no_answer` when the device did not answer, `other` when the radio was busy
+or the send failed), and finally one `{"type": "done", "reason", "results"}` with
+`reason` `complete`, `deadline`, `cancelled`, `no_answer` or `left`. If Zigbee2MQTT stops
+reporting, a last `{"type": "error", "message"}` ends the stream. Unsubscribing, or the
+browser closing, cancels the test; `z2m/latency/wake_cancel` (admin) cancels whatever is
+armed and says whether anything was (`{"cancelled": true|false}`).
+
+**Flags and notes.** Each device has two lists. `flags` are problems that need a person;
+`notes` are observations that are normal on their own (a healthy mesh alternates between
+equally good relays, and the coordinator reports a route change each time), shown for
+information and never counted as a problem. Both are named in the report and set at these
+thresholds; each needs a minimum number of samples so one slow answer does not cry wolf:
 
 | Flag | When |
 | --- | --- |
 | `slow` / `watch` | Round-trip median ≥ 400 ms or p95 ≥ 1000 ms / median ≥ 200 ms or p95 ≥ 500 ms (5 or more answers; `slow` replaces `watch`) |
 | `failing` | At least half of 4 or more attempts failed |
 | `unreliable` | 5 or more attempts, at least 10 % failed or 20 % needed a retry (and not `failing`) |
-| `route_unstable` | 3 or more route changes or rediscoveries per hour |
-| `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
+| `losing_reports` | The report numbering is trusted (see above) and at least 3 messages, and at least 2 % of what the device sent, never arrived |
 | `held_back` | Zigbee2MQTT's hold time median ≥ 100 ms (5 or more reports) |
 | `slow_route` | A relay on the device's route is `slow`, `failing` or `unreliable`, or one that handled at least half of its recent frames is; `via` names it (the route record is looked at first; its relays are listed nearest the device first, which is inferred from the order the coordinator reports) |
-| `far` | The most common hop count is 4 or more, over at least 10 frames |
 | bridge: `bridge_late` / `bridge_busy` / `mqtt_slow` | Radio-to-Zigbee2MQTT p95 ≥ 50 ms (20 frames) / event-loop p99 ≥ 100 ms / MQTT hop p95 ≥ 100 ms (5 windows) |
+
+| Note | When |
+| --- | --- |
+| `route_unstable` | At least 20 route changes or rediscoveries per hour of data, and at least 12 in total |
+| `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
+| `far` | The most common hop count is 4 or more, over at least 10 frames |
+
+Notes are listed in that order.
 
 **Reading it.** `z2m/latency` returns, for a `window` of `1h`, `24h` (default), `7d` or
 `14d`:
@@ -221,13 +286,13 @@ number of samples so one slow answer does not cry wolf):
 ```json
 { "window": "24h", "supported": true, "reason": null, "received_at": 1797400000.1,
   "caps": {"adapter": "ZStackAdapter", "round_trips": true, "attempts": true,
-           "radio_clock": true, "routes": true, "hops": true, "probe": true},
+           "radio_clock": true, "routes": true, "hops": true, "probe": true, "seq": true, "wake": true},
   "config": {"background": true, "interval": 300},
   "bridge": {"flags": [], "radio_to_z2m_ms": {"n": 0, "p50": null, "p95": null, "max": null},
              "z2m_to_ha_ms": {"n": 0, "p50": null, "p95": null, "max": null},
              "loop_lag_ms": {"p50": 0.4, "p99": 3.1, "max": 12.0}, "clock": "locked"},
   "devices": {"0x00158d0000000001": {
-    "flags": ["watch"], "via": null,
+    "flags": ["watch"], "notes": ["far"], "via": null,
     "rt": {"n": 100, "fail": 2, "attempts": 102, "ok_pct": 98.0, "p50": 15.6, "p95": 600.0,
            "max": 700.0, "last": 15.0, "last_at": 1797399995.0, "retried": 3, "probes": 4,
            "errors": {"timeout": 2}, "queue_max": 12.0},
@@ -236,9 +301,13 @@ number of samples so one slow answer does not cry wolf):
            "z2m_proc_ms": {"n": 4, "p50": 14.0, "p95": 17.6, "max": 18.0},
            "hops": {"typical": 2, "min": 1, "max": 3, "dist": {"1": 40, "2": 800, "3": 12}, "assumed": false},
            "last_hop": [{"ieee": "0x00158d0000000002", "share": 0.95, "n": 812},
-                        {"ieee": null, "share": 0.05, "n": 40}]},
+                        {"ieee": null, "share": 0.05, "n": 40}],
+           "reports": {"counted": 120, "missed": 5, "missed_pct": 4.0, "repeats": 3,
+                       "reliable": true}},
     "route": {"relays": ["0x00158d0000000002"], "hops": 2, "changes": 1, "discoveries": 0,
-              "at": 1797399991.0}}}}
+              "at": 1797399991.0},
+    "wake": {"n": 2, "fail": 1, "p50": 466.0, "max": 801.0, "last": 466.0,
+             "last_at": 1797399900.0}}}}
 ```
 
 `rx.hops` and `rx.last_hop` are `null` when the extension could not read them
@@ -249,7 +318,8 @@ the most common hop count (the smaller one on a tie), `dist` the whole spread, a
 is the device itself (heard directly) and `ieee: "unknown"` a router whose address
 could not be matched to a device, or the quietest ones beyond the 16 kept per summary.
 
-`rt`, `rx` and `route` are `null` when there is nothing to say; a block's `p50`/`p95`
+`rt`, `rx`, `route` and `wake` are `null` when there is nothing to say, as is
+`rx.reports` when no report numbering has been counted; a block's `p50`/`p95`
 are `null` with no samples. Times are epoch seconds, durations milliseconds; days and
 hours are UTC-aligned. `z2m/latency/device` (by name or address) returns the same
 entry for one device plus `series` (`{t, n, fail, p50, p95, max}` per bucket, oldest
@@ -341,8 +411,9 @@ the built-in `zwave_js` panel talks to its integration:
 | `z2m/latency`, `z2m/latency/device` | Response-time and delivery report for all devices, or one device with its history |
 | `z2m/latency/subscribe` | Pushed whenever a new response-time summary arrives |
 | `z2m/latency/probe`, `z2m/latency/config` | Ping one device now; turn background probing on or off |
+| `z2m/latency/wake_test`, `z2m/latency/wake_cancel` | Test how a battery device answers when it wakes up (a subscription: armed, one event per question, done); cancel it |
 
-All writes require an admin user. That includes `z2m/latency/probe` and `z2m/latency/config`; reading response times does not.
+All writes require an admin user. That includes `z2m/latency/probe`, `z2m/latency/config` and the wake-up test (`z2m/latency/wake_test`, `z2m/latency/wake_cancel`); reading response times does not.
 
 **Frontend is plain DOM, styled with Home Assistant's own CSS custom properties**
 (`--card-background-color`, `--ha-card-border-radius`, `--app-header-background-color`,
@@ -382,6 +453,32 @@ on resize and rotation. `hass-subpage` is made `position:relative` because its n
 layout is `position:fixed` and would otherwise size against the screen, not the panel.
 The floating *Add device* button goes in `hass-subpage`'s `fab` slot (it anchors itself
 above the home indicator) rather than being `position:fixed`.
+
+**Layout.** The panel element is `position:fixed`, pinned to what is *visible*, not to the
+page. Home Assistant sets `html { height:100vh }`, and on Android Chrome `100vh` is the
+viewport with the browser's toolbars hidden, about 96px taller than what you can see, so
+the document scrolls and an ordinary full-height panel loses its header off the top and
+shows an empty band at the bottom. So the panel measures the box Home Assistant lays it
+out in (the nearest ancestor that is not `display:inline`: `partial-panel-resolver`, or
+`ha-panel-custom` when that is the one padded for the safe areas) and writes its left,
+width, top and bottom into `--z2m-left`, `--z2m-width`, `--z2m-top` and `--z2m-bottom` on
+itself. It re-measures when that box resizes (the sidebar expanding, collapsing, hiding;
+right-to-left follows for free), when the window rotates or resizes, and when the visual
+viewport changes (browser toolbars, on-screen keyboard: the bottom edge is lifted above
+the keyboard unless the page is pinch-zoomed). The observers are removed when the panel
+is disconnected. Inside the panel everything that depends on width uses **container
+queries** on `#app` (named `z2m`), never viewport media queries: the sidebar takes
+256px off a laptop and nothing off a phone, so the screen width says little about the
+room there is. Only height rules (a short screen, such as an Echo Show) and top-layer
+dialogs use viewport media queries. `data-layout` on the chrome gives each page its
+column: `column` (forms and short lists, 600px), `duo` (dashboard and diagnostics: up to two card
+columns, 1240px), `grid` (device page: up to three, 1860px) and `table`
+(devices, bindings overview, firmware, logs: up to 1400px, with the devices list as a
+table from 760px of panel width). Cards in the grid pages flow in balanced CSS columns; on
+diagnostics the tall mesh-health card gets its own right-hand column instead, and the
+firmware list splits into two columns from 960px. On a short screen (under 520px tall)
+the floating button and the card spacing shrink.
+The floating button follows the content column rather than the far window corner.
 
 **Connection loss.** Losing Home Assistant (`hass.connected === false`) is not the same
 as Zigbee2MQTT being offline. The panel keeps the last data on screen under a
@@ -431,12 +528,16 @@ python tests/naming.test.py
 ```
 
 `tests/test_latency.py` covers the history, percentiles and flags (including `far`,
-`path_varies` and the last-relay `slow_route`), hop merging and persistence, the
-websocket commands and the installer. `timing.test.mjs` runs the extension against a
-fake adapter and Zigbee2MQTT with injected clocks: the clock lock and drift, retries
-and failures, probing, the raw-stream frame reader and the hop and last-relay
-arithmetic (fed both as parsed events and as a split, damaged byte stream), and that
-stopping restores exactly the original methods.
+`path_varies`, the last-relay `slow_route` and `losing_reports` at the edges of its
+thresholds), hop and report-count merging and persistence (also from history saved before
+they existed), the wake-up results never feeding a flag, the websocket commands (the
+wake-up subscription end to end) and the installer. `timing.test.mjs` runs the extension
+against a fake adapter and Zigbee2MQTT with injected clocks: the clock lock and drift,
+retries and failures, probing, the raw-stream frame reader and the hop and last-relay
+arithmetic (fed both as parsed events and as a split, damaged byte stream), report
+numbering (wraps, repeats, gaps, restarts, endpoints, what is not counted), every safety
+limit of the wake-up test, and that stopping restores
+exactly the original methods.
 
 `render.test.mjs` loads the panel in Node against a stubbed DOM, a synthetic fixture and a
 browser-faithful session history, then asserts that every view renders, that the generated

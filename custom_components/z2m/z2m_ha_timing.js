@@ -81,17 +81,40 @@
  * compared). `caps.hops` is false, and `hops`/`via` are left out, unless the raw
  * stream is readable and every frame seen so far carried the three bytes.
  *
+ * Report numbering (`rx.seq`). A ZCL frame a device originates carries that device's own
+ * transaction sequence number (TSN), normally counting up by one (mod 256). From the
+ * raw payload (frame control byte, a 2-byte manufacturer code when bit 2 is set, then
+ * the TSN) the extension compares each counted frame with the previous one of the same
+ * device AND source endpoint: +1 is `ok`, +0 a `repeat`, +2..+16 one `gap` adding
+ * (delta - 1) to `missed`, anything else `other` (a restarted or unrelated counter).
+ * Not counted: broadcasts and group frames, global response commands and cluster
+ * frames that answer a request we sent (they carry OUR number), Green Power. The first
+ * frame after a start, or after 30 minutes of silence, only seeds the state. State is
+ * bounded (devices, endpoints per device). Whether a device's numbering can be trusted
+ * is decided by the integration, never here.
+ *
+ * Wake-up test (`wake_probe`). A battery device sleeps; "how fast does it answer" can
+ * only be measured right after it has spoken. On request, ONE end device is armed.
+ * Arming sends nothing. When that device's own message arrives (not an answer to us),
+ * one read of genBasic zclVersion goes out in direct reaction, with no retries, no route
+ * repair, no queueing and a 4 s timeout. HARD LIMITS (every one has a test): end devices
+ * only; one armed device network-wide; at most 3 questions, >= 20 s apart, one in
+ * flight; the device's answer never triggers another question; stops after three
+ * unanswered in a row, at the deadline (`wait_s`), on cancel, on `stop()`/retire and
+ * when the device leaves; background probing is paused while armed; the result goes to
+ * its own `wake` bucket and never touches `rt`, so it cannot raise a delivery flag.
+ *
  * Messages (relative to the Zigbee2MQTT base topic)
  *
  *   bridge/z2m_timing              window push, every 60 s, not retained
- *   bridge/request/z2m_timing      {transaction, action: "probe"|"config"|"flush", ...}
+ *   bridge/request/z2m_timing      {transaction, action: "probe"|"config"|"flush"|"wake_probe"|"wake_cancel", ...}
  *   bridge/response/z2m_timing     {transaction, ...}, always answered
  *
  * The payload is documented in README.md ("Response times").
  */
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
-const VERSION = "1";
+const VERSION = "2";
 const WINDOW_TOPIC = "bridge/z2m_timing";
 const REQUEST_TOPIC = "bridge/request/z2m_timing";
 const RESPONSE_TOPIC = "bridge/response/z2m_timing";
@@ -123,6 +146,26 @@ const DEFAULT_RADIUS = 30;
 const MAX_HOPS = 32;
 const VIA_KEEP = 6;
 const VIA_MAX_KEYS = 16;
+
+const SEQ_SILENCE_MS = 30 * 60_000; // a counter unseen for this long is seeded again
+const SEQ_MAX_GAP = 16; // a jump of 2..16 is lost frames; anything bigger is another counter
+const SEQ_MAX_ENDPOINTS = 16;
+const SENT_TTL_MS = 30_000; // how long a request of ours may still be answered
+const SENT_MAX = 8; // requests remembered per device
+const OTA_CLUSTER = 0x0019;
+const GP_CLUSTER = 0x0021;
+// Global (foundation) commands that ANSWER something, so their TSN is the requester's.
+// (0x05, write-without-response, is a request and is not in the list.)
+const RESPONSE_COMMANDS = new Set([0x01, 0x04, 0x07, 0x09, 0x0b, 0x0d, 0x10, 0x12, 0x14, 0x16]);
+
+const WAKE_COUNT_MAX = 3;
+const WAKE_WAIT_MIN_S = 60;
+const WAKE_WAIT_MAX_S = 900;
+const WAKE_WAIT_DEFAULT_S = 600;
+const WAKE_GAP_MS = 20_000; // at least this long between two questions
+const WAKE_TIMEOUT_MS = 4_000; // the adapter's own response timeout for a question
+const WAKE_GUARD_MS = 2_000; // our own backstop if the adapter never settles
+const WAKE_MAX_NO_ANSWER = 3;
 
 const CLOCK = Object.freeze({
     BIN_MS: 10_000,
@@ -328,7 +371,11 @@ function newRt() {
 }
 
 function newRx() {
-    return { n: 0, lqi: null, transport: new Hist(), proc: new Hist(), hops: null, assumed: false, via: null };
+    return { n: 0, lqi: null, transport: new Hist(), proc: new Hist(), hops: null, assumed: false, via: null, seq: null };
+}
+
+function newWake() {
+    return { n: 0, h: newCounts(), max: null, last: null, lastAt: null, fail: 0 };
 }
 
 function rtJson(rt) {
@@ -347,6 +394,17 @@ function rtJson(rt) {
     };
 }
 
+function wakeJson(wake) {
+    return {
+        n: wake.n,
+        fail: wake.fail,
+        h: sparse(wake.h),
+        max: wake.max === null ? null : round1(wake.max),
+        last: wake.last === null ? null : round1(wake.last),
+        last_at: wake.lastAt,
+    };
+}
+
 /** Is this inbound frame one that normally makes Zigbee2MQTT publish a state? */
 function isReportFrame(payload) {
     const data = payload.data;
@@ -362,6 +420,56 @@ function isReportFrame(payload) {
 
 function isBasicRead(frame) {
     return frame?.cluster?.ID === 0 && (frame.command?.name === "read" || frame.command?.ID === 0);
+}
+
+/** The ZCL header fields of an incoming frame, or null when the payload is too short. */
+function zclHeader(data) {
+    if (!data || data.length < 3) return null;
+    const frameControl = data[0];
+    const at = frameControl & 0x04 ? 3 : 1; // a manufacturer code sits before the TSN
+    if (data.length < at + 2) return null;
+    return { type: frameControl & 0x03, tsn: data[at], cmd: data[at + 1] };
+}
+
+/**
+ * The ZCL header of an incoming frame that a device itself originated and that counts
+ * for report numbering and as a wake-up trigger, else null: unicast only (no broadcast,
+ * no group), not Green Power, ZCL frame types 0/1 only, and no global RESPONSE command
+ * (those carry the requester's TSN).
+ */
+function countable(p) {
+    if (p.wasbroadcast || p.groupid || p.clusterid === GP_CLUSTER) return null;
+    const z = zclHeader(p.data);
+    if (z === null || z.type > 1) return null;
+    if (z.type === 0 && RESPONSE_COMMANDS.has(z.cmd)) return null;
+    return z;
+}
+
+function hex(value, width) {
+    return `0x${value.toString(16).padStart(width, "0")}`;
+}
+
+/** `<cluster>/<what>` for the message that made us ask, for the wake-up report. */
+function describeTrigger(cluster, z) {
+    const what = z.type === 0 ? (z.cmd === 0x0a ? "report" : `global-${hex(z.cmd, 2)}`) : `command-${hex(z.cmd, 2)}`;
+    return `${hex(cluster, 4)}/${what}`;
+}
+
+/** The one read the wake-up test sends: genBasic zclVersion, as `Device.ping` does. */
+function isWakeRead(frame) {
+    return (
+        isBasicRead(frame) &&
+        Array.isArray(frame.payload) &&
+        frame.payload.length === 1 &&
+        (frame.payload[0]?.attrId === 0 || frame.payload[0]?.attrId === "zclVersion")
+    );
+}
+
+function wakeEndpoint(device) {
+    const endpoints = device?.zh?.endpoints;
+    if (!Array.isArray(endpoints)) return null;
+    const found = endpoints.find((ep) => Array.isArray(ep?.inputClusters) && ep.inputClusters.includes(0)) ?? endpoints[0];
+    return found && typeof found.read === "function" ? found : null;
 }
 
 function isObject(value) {
@@ -458,8 +566,10 @@ export function parseIncoming(d) {
     const trailing = d.length - end;
     const withTrailer = trailing === AF_INCOMING_TRAILER;
     return {
+        groupid: d[0] | (d[1] << 8),
         clusterid: d[2] | (d[3] << 8),
         srcaddr: d[4] | (d[5] << 8),
+        srcendpoint: d[6],
         wasbroadcast: d[8],
         linkquality: d[9],
         timestamp: (d[11] | (d[12] << 8) | (d[13] << 16) | (d[14] << 24)) >>> 0,
@@ -520,7 +630,7 @@ export default class Z2MHomeAssistantTiming {
     #stopped = false;
     #boot = 0;
     #config = { ...DEFAULT_CONFIG };
-    #caps = { adapter: null, round_trips: false, attempts: false, radio_clock: false, routes: false, hops: false, probe: true };
+    #caps = { adapter: null, round_trips: false, attempts: false, radio_clock: false, routes: false, hops: false, seq: false, wake: false, probe: true };
     #adapter = null;
     #hooks = [];
     #token = null;
@@ -551,6 +661,18 @@ export default class Z2MHomeAssistantTiming {
     #probeTail = Promise.resolve();
     #probeBusy = false;
     #onDemand = 0;
+
+    // The wake-up test: at most one armed device, and at most one question outstanding.
+    // `#wakeBusy` stays true until the adapter has settled the read, even after a cancel,
+    // so a new question can never overlap an old one.
+    #wake = null;
+    #wakeBusy = false;
+    #wakeClaim = null;
+
+    // Report numbering: last TSN per device and source endpoint, and our own recent
+    // requests (their answers carry OUR TSN and must not be counted).
+    #seq = new Map();
+    #sent = new Map();
 
     constructor(zigbee, mqtt, state, publishEntityState, eventBus, enableDisableExtension, restartCallback, addExtension, settings, logger, options = {}) {
         this.#zigbee = zigbee;
@@ -586,6 +708,7 @@ export default class Z2MHomeAssistantTiming {
             if (typeof this.#eventBus.onDeviceLeave === "function") this.#eventBus.onDeviceLeave(this, this.#onRemoved);
             this.#startLoopMonitor();
             this.#probeCapability();
+            this.#wakeCapability();
             this.#installHooks();
             this.#armWindow();
             this.#armProbe(this.#startDelayMs);
@@ -600,6 +723,7 @@ export default class Z2MHomeAssistantTiming {
     }
 
     async stop() {
+        this.#wakeFinish("cancelled");
         this.#stopped = true;
         this.#started = false;
         try {
@@ -611,6 +735,9 @@ export default class Z2MHomeAssistantTiming {
             this.#fault(error);
         }
         this.#claim = null;
+        this.#wakeClaim = null;
+        this.#seq.clear();
+        this.#sent.clear();
         this.#pending.clear();
         this.#routes.clear();
         this.#last.clear();
@@ -619,6 +746,7 @@ export default class Z2MHomeAssistantTiming {
 
     /** Called by a newer copy of this extension on the same adapter: drop hooks and timers only. */
     #retire() {
+        this.#wakeFinish("cancelled");
         this.#stopped = true;
         this.#clearTimers();
         this.#uninstallHooks();
@@ -659,6 +787,16 @@ export default class Z2MHomeAssistantTiming {
             if (device?.zh?.type === "Coordinator") continue;
             this.#caps.probe = typeof device?.zh?.ping === "function";
             break;
+        }
+    }
+
+    #wakeCapability() {
+        for (const device of this.#zigbee.devicesIterator()) {
+            if (device?.zh?.type === "Coordinator") continue;
+            if (wakeEndpoint(device) !== null) {
+                this.#caps.wake = true;
+                return;
+            }
         }
     }
 
@@ -857,6 +995,7 @@ export default class Z2MHomeAssistantTiming {
         this.#caps.radio_clock = false;
         this.#caps.routes = false;
         this.#caps.hops = false;
+        this.#caps.seq = false;
     }
 
     // ------------------------------------------------------------------ round trips
@@ -866,7 +1005,7 @@ export default class Z2MHomeAssistantTiming {
         let d = devices.get(ieee);
         if (d === undefined) {
             if (devices.size >= MAX_DEVICES) return null;
-            d = { rt: null, rx: null, routeN: null };
+            d = { rt: null, rx: null, routeN: null, wake: null };
             devices.set(ieee, d);
         }
         return d;
@@ -885,13 +1024,19 @@ export default class Z2MHomeAssistantTiming {
         const ieee = args[0];
         const frame = args[3];
         if (typeof ieee !== "string" || frame === null || typeof frame !== "object") return null;
-        const rec = { ieee, frame, start: this.#now(), calls: 0, firstAt: null, probe: false, result: null, prev: this.#frames.get(frame) };
+        const rec = { ieee, frame, start: this.#now(), calls: 0, firstAt: null, probe: false, wake: false, result: null, prev: this.#frames.get(frame) };
         this.#frames.set(frame, rec);
         const claim = this.#claim;
         if (claim !== null && claim.rec === null && claim.ieee === ieee && isBasicRead(frame)) {
             rec.probe = true;
             claim.rec = rec;
         }
+        const wake = this.#wakeClaim;
+        if (wake !== null && wake.rec === null && wake.ieee === ieee && isWakeRead(frame)) {
+            rec.wake = true;
+            wake.rec = rec;
+        }
+        this.#noteSent(ieee, frame);
         return rec;
     }
 
@@ -934,7 +1079,7 @@ export default class Z2MHomeAssistantTiming {
                 outcome = { kind: "ok", ms, queue, retried };
             }
             rec.result = outcome;
-            this.#record(rec.ieee, outcome, rec.probe);
+            if (!rec.wake) this.#record(rec.ieee, outcome, rec.probe); // a wake-up question never counts as a round trip
         } catch (e) {
             this.#fault(e);
         }
@@ -1008,7 +1153,7 @@ export default class Z2MHomeAssistantTiming {
                 this.#rawSeen = true;
                 if (p.trailing === AF_INCOMING_TRAILER) this.#trailerFrames++;
                 else this.#plainFrames++;
-                this.#onIncoming(p, this.#rawAt, fresh);
+                this.#onIncoming(p, this.#rawAt, fresh, true);
             } else if (cmd0 === 0x45 && cmd1 === 0xc4) {
                 const p = parseSrcRtgInd(data);
                 if (p === null) return;
@@ -1037,7 +1182,7 @@ export default class Z2MHomeAssistantTiming {
     }
 
     /** `h`: when the frame reached the host; `fresh`: false when that is only an upper bound. */
-    #onIncoming(p, h, fresh) {
+    #onIncoming(p, h, fresh, raw = false) {
         if (!isObject(p)) return;
         let transport = null;
         if (typeof p.timestamp === "number") {
@@ -1057,6 +1202,11 @@ export default class Z2MHomeAssistantTiming {
         if (typeof p.linkquality === "number") rx.lqi = p.linkquality;
         if (transport !== null) rx.transport.add(transport);
         if (typeof p.macsrc === "number" && typeof p.radius === "number" && !p.wasbroadcast) this.#hop(ieee, rx, p);
+        const z = countable(p);
+        if (z !== null && !this.#isOurAnswer(ieee, p.clusterid, z)) {
+            if (raw) this.#seqCount(ieee, rx, p, z, h);
+            if (fresh) this.#wakeTrigger(ieee, p, z);
+        }
         if (!fresh) return;
         const first = this.#pending.get(ieee);
         if ((first === undefined || h - first > PROC_STALE_MS) && isReportFrame(p)) this.#pending.set(ieee, h);
@@ -1156,6 +1306,9 @@ export default class Z2MHomeAssistantTiming {
             this.#pending.delete(id);
             this.#last.delete(id);
             this.#radii.delete(id);
+            this.#seq.delete(id);
+            this.#sent.delete(id);
+            if (this.#wake !== null && this.#wake.ieee === id) this.#wakeFinish("left");
             this.#win?.devices.delete(id);
         } catch (error) {
             this.#fault(error);
@@ -1246,14 +1399,17 @@ export default class Z2MHomeAssistantTiming {
     #buildWindow(win, t1, live) {
         const hopsOn = this.#hopsReadable();
         this.#caps.hops = hopsOn;
+        this.#caps.seq = this.#reader !== null;
+        if (!this.#caps.wake) this.#wakeCapability(); // a first readable device may have joined since start
         const devices = {};
         const known = (ieee) => live.size === 0 || live.has(ieee);
         const index = this.#windowIndex;
         for (const [ieee, d] of win.devices) {
             if (!known(ieee)) continue;
             const out = {};
-            const active = d.rt !== null || d.rx !== null || d.routeN !== null;
+            const active = d.rt !== null || d.rx !== null || d.routeN !== null || d.wake !== null;
             if (d.rt !== null) out.rt = rtJson(d.rt);
+            if (d.wake !== null) out.wake = wakeJson(d.wake);
             if (d.rx !== null) {
                 const rx = d.rx;
                 out.rx = { n: rx.n, lqi: rx.lqi, transport: rx.transport.json(), proc: rx.proc.json() };
@@ -1262,6 +1418,7 @@ export default class Z2MHomeAssistantTiming {
                     out.rx.hops_assumed = rx.assumed;
                     out.rx.via = viaJson(rx.via);
                 }
+                if (this.#caps.seq && rx.seq !== null) out.rx.seq = { ...rx.seq };
             }
             const route = this.#routes.get(ieee);
             if (d.routeN !== null || (route !== undefined && (route.dirty || (active && index - route.sentIndex >= ROUTE_RESEND_WINDOWS)))) {
@@ -1316,7 +1473,8 @@ export default class Z2MHomeAssistantTiming {
             if (now - first > PROC_STALE_MS || (live.size > 0 && !live.has(ieee))) this.#pending.delete(ieee);
         }
         if (live.size === 0) return;
-        for (const map of [this.#routes, this.#last, this.#radii]) {
+        if (this.#wake !== null && !live.has(this.#wake.ieee)) this.#wakeFinish("left");
+        for (const map of [this.#routes, this.#last, this.#radii, this.#seq, this.#sent]) {
             for (const ieee of map.keys()) {
                 if (!live.has(ieee)) map.delete(ieee);
             }
@@ -1370,6 +1528,10 @@ export default class Z2MHomeAssistantTiming {
                 if (this.#stopped) return { error: "the timing extension is stopping" };
                 this.#closeWindow();
                 return { flushed: true };
+            case "wake_probe":
+                return this.#requestWakeProbe(request);
+            case "wake_cancel":
+                return { cancelled: this.#wakeFinish("cancelled") };
             default:
                 return { error: `unknown action '${request.action}'` };
         }
@@ -1541,7 +1703,7 @@ export default class Z2MHomeAssistantTiming {
     async #probeTick() {
         try {
             if (this.#stopped || !this.#config.background) return;
-            if (!this.#probeBusy && this.#onDemand === 0) {
+            if (!this.#probeBusy && this.#onDemand === 0 && this.#wake === null && !this.#wakeBusy) {
                 const target = this.#nextProbeTarget();
                 if (target !== null) {
                     this.#probeBusy = true;
@@ -1556,5 +1718,238 @@ export default class Z2MHomeAssistantTiming {
             this.#fault(error);
         }
         if (!this.#stopped) this.#armProbe(this.#probeSpacing());
+    }
+
+    // ------------------------------------------------------------------ report numbering
+
+    /** Remember a request of ours: its cluster-specific answer carries OUR TSN, not the device's. */
+    #noteSent(ieee, frame) {
+        const tsn = frame?.header?.transactionSequenceNumber;
+        if (!Number.isInteger(tsn)) return;
+        let list = this.#sent.get(ieee);
+        if (list === undefined) {
+            if (this.#sent.size >= MAX_DEVICES) return;
+            list = [];
+            this.#sent.set(ieee, list);
+        }
+        const now = this.#now();
+        while (list.length > 0 && now - list[0].at > SENT_TTL_MS) list.shift();
+        if (list.length >= SENT_MAX) list.shift();
+        list.push({ cluster: frame.cluster?.ID, tsn, at: now });
+    }
+
+    /** Is this frame the answer to one of our own requests? Consumes the match. */
+    #isOurAnswer(ieee, cluster, z) {
+        if (z.type !== 1) return false;
+        const list = this.#sent.get(ieee);
+        if (list === undefined) return false;
+        const now = this.#now();
+        const i = list.findIndex((s) => s.tsn === z.tsn && s.cluster === cluster && now - s.at <= SENT_TTL_MS);
+        if (i < 0) return false;
+        list.splice(i, 1);
+        return true;
+    }
+
+    /** Count one frame against the device's (and source endpoint's) own counter. */
+    #seqCount(ieee, rx, p, z, h) {
+        let endpoints = this.#seq.get(ieee);
+        if (endpoints === undefined) {
+            if (this.#seq.size >= MAX_DEVICES) return;
+            endpoints = new Map();
+            this.#seq.set(ieee, endpoints);
+        }
+        const ep = Number.isInteger(p.srcendpoint) ? p.srcendpoint : 0;
+        let st = endpoints.get(ep);
+        if (st === undefined) {
+            if (endpoints.size >= SEQ_MAX_ENDPOINTS) return;
+            st = { last: -1, at: 0 };
+            endpoints.set(ep, st);
+        }
+        const comparable = st.last >= 0 && h - st.at <= SEQ_SILENCE_MS;
+        const previous = st.last;
+        st.last = z.tsn;
+        st.at = h;
+        if (!comparable) return; // the first frame (or the first after a long silence) only seeds
+        const c = (rx.seq ??= { ok: 0, repeat: 0, gap: 0, missed: 0, other: 0 });
+        const delta = (z.tsn - previous + 256) & 0xff;
+        if (delta === 1) c.ok++;
+        else if (delta === 0) c.repeat++;
+        else if (delta <= SEQ_MAX_GAP) {
+            c.gap++;
+            c.missed += delta - 1;
+        } else c.other++;
+    }
+
+    // ------------------------------------------------------------------ wake-up test
+
+    /** Why this device cannot be wake-tested, or `null` when it can. */
+    #wakeRefusal(device) {
+        const zh = device.zh;
+        if (zh?.type === "Coordinator") return `${device.name} is the coordinator and cannot be tested`;
+        if (zh?.type !== "EndDevice") return `${device.name} is mains powered and always awake (${zh?.type ?? "unknown type"}); use the normal probe instead`;
+        if (device.options?.disabled) return `${device.name} is disabled`;
+        if (!device.interviewed) return `${device.name} has not been interviewed`;
+        if (wakeEndpoint(device) === null) return `${device.name} cannot be asked on this adapter`;
+        return null;
+    }
+
+    #requestWakeProbe(request) {
+        if (this.#stopped) return { error: "the timing extension is stopping" };
+        const ieee = request.ieeeAddr;
+        if (typeof ieee !== "string" || !/^0x[0-9a-f]{16}$/i.test(ieee)) return { error: `'${ieee}' is not an ieee address` };
+        const device = this.#zigbee.resolveEntity({ ieeeAddr: ieee });
+        if (!device || device.isGroup?.()) return { ieeeAddr: ieee, error: `${ieee} is not a known device` };
+        const base = { ieeeAddr: ieee, name: device.name, type: device.zh?.type };
+        const refusal = this.#wakeRefusal(device);
+        if (refusal !== null) return { ...base, error: refusal };
+        const count = request.count === undefined ? WAKE_COUNT_MAX : request.count;
+        if (!Number.isInteger(count) || count < 1 || count > WAKE_COUNT_MAX) return { ...base, error: `count must be a whole number from 1 to ${WAKE_COUNT_MAX}` };
+        const waitS = request.wait_s === undefined ? WAKE_WAIT_DEFAULT_S : request.wait_s;
+        if (typeof waitS !== "number" || !Number.isFinite(waitS) || waitS < WAKE_WAIT_MIN_S || waitS > WAKE_WAIT_MAX_S) {
+            return { ...base, error: `wait_s must be a number of seconds from ${WAKE_WAIT_MIN_S} to ${WAKE_WAIT_MAX_S}` };
+        }
+        if (this.#wake !== null) return { ...base, error: `${this.#wake.name} is already being tested; only one battery device can be tested at a time` };
+        if (this.#wakeBusy) return { ...base, error: "the previous wake-up question has not finished yet; try again in a few seconds" };
+        const w = {
+            ieee,
+            name: device.name,
+            transaction: request.transaction,
+            count,
+            lastAskAt: -Infinity,
+            asking: false,
+            results: [],
+            streak: 0,
+            deadlineTimer: null,
+            guardTimer: null,
+        };
+        // Arming sends nothing: it only starts the deadline.
+        w.deadlineTimer = this.#setTimeout(() => this.#wakeFinish("deadline"), waitS * 1000);
+        w.deadlineTimer?.unref?.();
+        this.#wake = w;
+        return { event: "armed", ieeeAddr: ieee, name: device.name, count, wait_s: waitS };
+    }
+
+    /** End the test (idempotent): stop its timers and send the one `done` event. */
+    #wakeFinish(reason) {
+        const w = this.#wake;
+        if (w === null) return false;
+        this.#wake = null;
+        if (w.deadlineTimer !== null) this.#clearTimeout(w.deadlineTimer);
+        if (w.guardTimer !== null) this.#clearTimeout(w.guardTimer);
+        w.deadlineTimer = null;
+        w.guardTimer = null;
+        this.#publishEvent(w.transaction, { event: "done", reason, results: w.results });
+        return true;
+    }
+
+    /** Not awaited, and fine after stop(): the wake-up test's events must never be lost or throw. */
+    #publishEvent(transaction, body) {
+        try {
+            Promise.resolve(this.#mqtt.publish(RESPONSE_TOPIC, JSON.stringify({ transaction, ...body }))).catch((error) =>
+                this.#logger.warning(`z2m_ha_timing: could not publish a wake-up event: ${error?.message ?? error}`),
+            );
+        } catch (error) {
+            this.#fault(error);
+        }
+    }
+
+    /**
+     * A fresh, device-originated unicast frame arrived from the armed device: ask, once,
+     * if every limit allows. Runs inside the radio handler, so it only decides; the read
+     * itself is sent a microtask later, after herdsman has handled this chunk.
+     */
+    #wakeTrigger(ieee, p, z) {
+        const w = this.#wake;
+        if (w === null || w.ieee !== ieee || w.asking || this.#wakeBusy) return;
+        if (p.clusterid === OTA_CLUSTER || w.results.length >= w.count) return;
+        const now = this.#now();
+        if (now - w.lastAskAt < WAKE_GAP_MS) return;
+        w.asking = true;
+        w.lastAskAt = now;
+        const trigger = describeTrigger(p.clusterid, z);
+        Promise.resolve()
+            .then(() => this.#wakeAsk(w, trigger))
+            .catch((error) => this.#fault(error));
+    }
+
+    async #wakeAsk(w, trigger) {
+        const claim = { ieee: w.ieee, rec: null };
+        try {
+            if (this.#wake !== w || this.#stopped || this.#wakeBusy) {
+                w.asking = false;
+                return;
+            }
+            const device = this.#zigbee.resolveEntity({ ieeeAddr: w.ieee });
+            const endpoint = device ? wakeEndpoint(device) : null;
+            const started = this.#now();
+            let outcome;
+            if (endpoint === null) {
+                outcome = { ok: false, error: new Error(`${w.name} has no endpoint to ask`) };
+            } else {
+                this.#wakeBusy = true;
+                this.#wakeClaim = claim;
+                let read;
+                try {
+                    // One question: no retries, no route repair, not queued, a 4 s timeout.
+                    read = endpoint.read("genBasic", ["zclVersion"], { disableRecovery: true, sendPolicy: "immediate", timeout: WAKE_TIMEOUT_MS });
+                } catch (error) {
+                    read = Promise.reject(error);
+                }
+                const real = Promise.resolve(read).then(
+                    () => ({ ok: true }),
+                    (error) => ({ ok: false, error }),
+                );
+                real.then(() => {
+                    this.#wakeBusy = false;
+                    if (this.#wakeClaim === claim) this.#wakeClaim = null;
+                });
+                const guard = new Promise((resolve) => {
+                    w.guardTimer = this.#setTimeout(() => resolve({ ok: false, error: new Error(`Timeout - no answer within ${WAKE_TIMEOUT_MS + WAKE_GUARD_MS} ms`) }), WAKE_TIMEOUT_MS + WAKE_GUARD_MS);
+                    w.guardTimer?.unref?.();
+                });
+                outcome = await Promise.race([real, guard]);
+                if (w.guardTimer !== null) this.#clearTimeout(w.guardTimer);
+                w.guardTimer = null;
+            }
+            if (this.#wake !== w) return; // cancelled, expired or stopped meanwhile: the late result is dropped
+            const index = w.results.length + 1;
+            let sample;
+            if (outcome.ok) {
+                const hooked = claim.rec?.result;
+                const ms = hooked?.kind === "ok" ? hooked.ms : this.#now() - started;
+                sample = { index, ok: true, ms: round1(ms), trigger };
+            } else {
+                const bucket = classifyError(outcome.error);
+                const silent = bucket === "timeout" || bucket === "no_ack" || bucket === "expired" || bucket === "no_route";
+                sample = { index, ok: false, error: silent ? "no_answer" : "other", message: `${outcome.error?.message ?? outcome.error}`.slice(0, 200), trigger };
+            }
+            this.#recordWake(w.ieee, sample);
+            w.results.push(sample);
+            w.streak = sample.error === "no_answer" ? w.streak + 1 : 0;
+            w.asking = false;
+            this.#publishEvent(w.transaction, { event: "sample", ...sample });
+            if (w.streak >= WAKE_MAX_NO_ANSWER) this.#wakeFinish("no_answer");
+            else if (w.results.length >= w.count) this.#wakeFinish("complete");
+        } catch (error) {
+            w.asking = false;
+            this.#fault(error);
+        }
+    }
+
+    /** A wake-up answer goes to its own bucket; it never touches `rt`. */
+    #recordWake(ieee, sample) {
+        if (this.#stopped) return;
+        const dev = this.#dev(ieee);
+        if (dev === null) return;
+        const wake = (dev.wake ??= newWake());
+        if (!sample.ok) {
+            wake.fail++;
+            return;
+        }
+        wake.n++;
+        wake.h[bucketIndex(sample.ms)]++;
+        if (wake.max === null || sample.ms > wake.max) wake.max = sample.ms;
+        wake.last = sample.ms;
+        wake.lastAt = this.#wall();
     }
 }

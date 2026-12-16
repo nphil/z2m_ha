@@ -1730,13 +1730,19 @@ class Z2MPanel extends HTMLElement {
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     if (!this._onPopStateBound) this._onPopStateBound = () => this._onPopState();
-    if (!this._onResizeBound) this._onResizeBound = () => this._detectSafeArea();
+    if (!this._onResizeBound) {
+      this._onResizeBound = () => {
+        this._detectSafeArea();
+        this._pinHost();
+      };
+    }
     if (typeof window !== 'undefined' && window.addEventListener) {
       window.addEventListener('popstate', this._onPopStateBound);
       window.addEventListener('resize', this._onResizeBound);
       window.addEventListener('orientationchange', this._onResizeBound);
     }
     this._detectSafeArea();
+    this._pinHost();
   }
 
   disconnectedCallback() {
@@ -1761,6 +1767,98 @@ class Z2MPanel extends HTMLElement {
         window.removeEventListener('orientationchange', this._onResizeBound);
       }
     }
+    this._unwatchBox();
+  }
+
+  /**
+   * The nearest ancestor that lays out as a block box, looking through shadow roots.
+   * Home Assistant puts the panel inside `ha-panel-custom`, which is `display:inline`
+   * (it has no box of its own), so the box that really sizes the panel -- the one that
+   * shrinks when the sidebar opens -- is the `partial-panel-resolver` above it. When
+   * Home Assistant pads the panel by the safe areas, `ha-panel-custom` is itself made
+   * a block and is the box.
+   */
+  _layoutBox() {
+    if (typeof getComputedStyle !== 'function') return null;
+    const up = (n) => n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+    for (let n = up(this); n; n = up(n)) {
+      const d = getComputedStyle(n).display;
+      if (d !== 'inline' && d !== 'contents') return n;
+    }
+    return null;
+  }
+
+  /**
+   * Pin the host to what the user can see of the area Home Assistant gives the panel.
+   *
+   * Left and width are the container's content box (so an expanded, collapsed, hidden
+   * or modal sidebar, left-to-right or right-to-left, is whatever the container
+   * measures). Top and bottom are the VISIBLE viewport's -- `position:fixed` -- plus
+   * the container's own padding, because the container's bottom edge is only as high
+   * as `html { height:100vh }`, and on a phone or tablet 100vh is taller than the
+   * visible page while the browser's toolbars are showing. The on-screen keyboard,
+   * which shrinks only the visual viewport, lifts the bottom edge above it unless the
+   * page is pinch-zoomed.
+   */
+  _pinHost() {
+    if (!this.style || typeof window === 'undefined') return;
+    const box = this._layoutBox();
+    this._watchBox(box);
+    if (!box || !box.getBoundingClientRect) return;
+    const r = box.getBoundingClientRect();
+    const cs = getComputedStyle(box);
+    const px = (v) => parseFloat(v) || 0;
+    const width = r.width - px(cs.paddingLeft) - px(cs.paddingRight);
+    // A box that is not displayed (a hidden panel) measures nothing: keep the last fit.
+    if (!(width > 0)) return;
+    let bottom = px(cs.paddingBottom);
+    const vv = window.visualViewport;
+    if (vv && vv.scale <= 1.01) {
+      const covered = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+      if (covered > 0) bottom += covered;
+    }
+    const fit = {
+      '--z2m-left': `${r.left + px(cs.paddingLeft)}px`,
+      '--z2m-width': `${width}px`,
+      '--z2m-top': `${Math.max(0, r.top + (window.scrollY || 0)) + px(cs.paddingTop)}px`,
+      '--z2m-bottom': `${bottom}px`,
+    };
+    for (const k of Object.keys(fit)) {
+      if (this.style.getPropertyValue(k) !== fit[k]) this.style.setProperty(k, fit[k]);
+    }
+  }
+
+  /** Re-pin whenever the container resizes (the sidebar animates its width) or the
+   * visible viewport changes (rotation, toolbars, keyboard). */
+  _watchBox(box) {
+    if (typeof window === 'undefined') return;
+    if (!this._pinBound) {
+      this._pinBound = () => this._pinHost();
+      this._pinObserver =
+        typeof ResizeObserver === 'function' ? new ResizeObserver(this._pinBound) : null;
+      const vv = window.visualViewport;
+      if (vv && vv.addEventListener) {
+        vv.addEventListener('resize', this._pinBound);
+        vv.addEventListener('scroll', this._pinBound);
+      }
+    }
+    if (box !== this._pinBox && this._pinObserver) {
+      if (this._pinBox) this._pinObserver.unobserve(this._pinBox);
+      if (box) this._pinObserver.observe(box);
+    }
+    this._pinBox = box;
+  }
+
+  _unwatchBox() {
+    if (this._pinObserver) this._pinObserver.disconnect();
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (vv && vv.removeEventListener && this._pinBound) {
+      vv.removeEventListener('resize', this._pinBound);
+      vv.removeEventListener('scroll', this._pinBound);
+    }
+    this._pinObserver = null;
+    this._pinBound = null;
+    this._pinBox = null;
   }
 
   /**
@@ -2182,34 +2280,44 @@ class Z2MPanel extends HTMLElement {
        * on desktop but NOT inside the companion apps, where a plain height:100%
        * host grows to its content: the document scrolls, a sticky toolbar binds to
        * a scrollport that never moves, and hass-subpage's narrow position:fixed
-       * lands at a pushed-down static position. dvh sidesteps all of it: the host
-       * is exactly one viewport tall, never scrolls, and scrolling lives in the
-       * chrome's own content region (hass-subpage .content, or #scroll in the
-       * fallback).
+       * lands at a pushed-down static position. Pinning the host to the visible
+       * viewport (below) sidesteps all of it: the host never scrolls, and scrolling
+       * lives in the chrome's own content region (hass-subpage .content, or #scroll
+       * in the fallback).
+       *
+       * The host is pinned to the visible viewport, not left in the document flow.
+       * Home Assistant sizes html to 100vh, which on Android Chrome and iOS Safari is
+       * the LARGE viewport (toolbars hidden), so the document can scroll by the toolbar
+       * height and a host in flow would slide its header off the top while the bottom
+       * of the screen showed nothing. A fixed box ignores document scrolling: top and
+       * bottom are the visible viewport's, left and width come from the container Home
+       * Assistant gives the panel (the sidebar changes them), measured in _pinHost()
+       * into the --z2m-* properties; the 0 / 100% defaults only cover the instant
+       * before the first measure.
        *
        * Safe areas (the notch, Dynamic Island, home indicator) are counted once.
        * data-safe="own": the panel was registered to handle them itself, the
        * container is not padded, and the header and content pad for the insets.
        * data-safe="padded": the container already padded by them (a Home Assistant
-       * that ignores the registration option), so inside the panel they are zero
-       * and the host is the padded box's size, not a full viewport on top of the
-       * padding. */
-      :host { display:block; height:100vh; height:100dvh; overflow:hidden;
+       * that ignores the registration option); _pinHost() insets the fixed box by that
+       * padding, and inside the panel the insets are zero. */
+      :host { display:block; position:fixed; box-sizing:border-box;
+              top:var(--z2m-top, 0px); bottom:var(--z2m-bottom, 0px);
+              left:var(--z2m-left, 0px); width:var(--z2m-width, 100%);
+              overflow:hidden;
               /* No background here: since 2026.11 Home Assistant paints one theme
                * background behind every panel (--ha-panel-background, which defaults
                * to --primary-background-color), and a host fill would cover it. */
               color:var(--primary-text-color);
               font-family:var(--ha-font-family-body, var(--paper-font-body1_-_font-family, sans-serif)); }
-      :host([data-safe="padded"]) {
-              height:calc(100vh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
-              height:calc(100dvh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px)); }
       :host([data-safe="padded"]) #app { --safe-area-inset-top:0px; --safe-area-inset-right:0px;
               --safe-area-inset-bottom:0px; --safe-area-inset-left:0px;
               --safe-area-content-inset-left:0px; --safe-area-content-inset-right:0px; }
       /* The chrome's flex column lives on #app, the wrapper _ensureApp keeps as
        * the shadow root's only child -- :host flex would style the wrapper, not
        * the toolbar and scroller inside it. */
-      #app { display:flex; flex-direction:column; height:100%; min-height:0; }
+      #app { display:flex; flex-direction:column; height:100%; min-height:0;
+             container:z2m / inline-size; }
       /* hass-subpage is position:fixed (and so sized by the viewport, not by this
        * box) when narrow. Relative keeps it inside the panel, whichever way the
        * insets are handled. */
@@ -2224,7 +2332,22 @@ class Z2MPanel extends HTMLElement {
       .container { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) var(--ha-space-16, 64px); }
       /* Room for the floating button, so the last row is never behind it. */
       .container.hasfab { padding-bottom:calc(var(--ha-space-16, 64px) + var(--ha-space-8, 32px)); }
-      ha-card { display:block; max-width:600px; margin:var(--ha-space-4, 16px) auto 0; }
+      /* The width a page's content column may grow to, per page kind (data-layout on
+       * the chrome): a narrow column for forms and short lists; masonry columns for
+       * card pages (grid: up to three, duo: up to two, for pages with a few cards); the
+       * wide column for tables and long lists. */
+      hass-subpage, #scrollwrap { --z2m-colw:600px; }
+      @container z2m (min-width:760px) {
+        hass-subpage[data-layout="table"], #scrollwrap[data-layout="table"] { --z2m-colw:1400px; }
+      }
+      @container z2m (min-width:780px) {
+        hass-subpage[data-layout="grid"], #scrollwrap[data-layout="grid"],
+        hass-subpage[data-layout="duo"], #scrollwrap[data-layout="duo"] { --z2m-colw:1240px; }
+      }
+      @container z2m (min-width:1200px) {
+        hass-subpage[data-layout="grid"], #scrollwrap[data-layout="grid"] { --z2m-colw:1860px; }
+      }
+      ha-card { display:block; max-width:var(--z2m-colw, 600px); margin:var(--ha-space-4, 16px) auto 0; }
       .nav-card { overflow:hidden; }
       .card-header { display:flex; align-items:center; justify-content:space-between;
                      gap:var(--ha-space-2, 8px); padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px);
@@ -2259,26 +2382,51 @@ class Z2MPanel extends HTMLElement {
       #scrollwrap > .fab { position:absolute;
              right:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-right, 0px));
              bottom:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-bottom, 0px)); }
+      /* On a wide screen the button belongs to the content, not to the far corner of
+       * the window: it moves in by however much the centred column is narrower than the
+       * panel. cqw is the panel's own width; --z2m-colw is the column's maximum. */
+      .fab { translate:calc(0px - max(0px, (100cqw - min(var(--z2m-colw, 600px), 100cqw
+                    - var(--ha-space-8, 32px))) / 2 - var(--ha-space-4, 16px))); }
       .fab:hover { filter:brightness(1.08); }
       .fab:focus-visible { outline:var(--ha-outline-width, 2px) solid var(--primary-color);
                            outline-offset:var(--ha-space-1, 4px); }
       .fab ha-svg-icon { width:var(--ha-icon-size-m, 24px); height:var(--ha-icon-size-m, 24px); }
 
-      /* Device page and diagnostics: masonry columns. Cards flow down each column
-       * and the columns balance themselves, which the old fixed two-column grid
-       * could not: a remote with one battery sensor left half the screen empty
-       * while the other half scrolled. break-inside keeps every card whole. */
-      .devgrid { max-width:600px; margin:var(--ha-space-4, 16px) auto 0; }
-      .devgrid > * { display:inline-block; width:100%; vertical-align:top;
-                     break-inside:avoid; margin:0 0 var(--ha-space-4, 16px); }
-      .devgrid > ha-alert { display:block; column-span:all;
-                     margin-bottom:var(--ha-space-3, 12px); }
-      .devgrid ha-card { max-width:none; }
-      @media (min-width:1000px) {
-        .devgrid { max-width:1240px; columns:2; column-gap:var(--ha-space-6, 24px); }
+      /* Card pages (dashboard, device, diagnostics, options): masonry columns. Cards
+       * flow down each column and the columns balance themselves, which a fixed
+       * two-column grid could not: a remote with one battery sensor left half the
+       * screen empty while the other half scrolled. break-inside keeps every card
+       * whole. How many columns, and how wide the block may grow, follow the width of
+       * the panel itself (container queries on #app), not the screen: the sidebar takes
+       * 256px of a laptop and none of a phone, so a screen width says nothing about
+       * the room there is. */
+      .cardgrid { max-width:var(--z2m-colw, 600px); margin:var(--ha-space-4, 16px) auto 0; }
+      .cardgrid > * { display:inline-block; width:100%; vertical-align:top;
+                      break-inside:avoid; margin:0 0 var(--ha-space-4, 16px); }
+      .cardgrid > ha-alert { display:block; column-span:all;
+                      margin-bottom:var(--ha-space-3, 12px); }
+      .cardgrid ha-card { max-width:none; }
+      @container z2m (min-width:780px) {
+        .cardgrid { columns:2; column-gap:var(--ha-space-6, 24px); }
       }
-      @media (min-width:1600px) {
-        .devgrid { max-width:1860px; columns:3; }
+      @container z2m (min-width:1200px) {
+        [data-layout="grid"] .cardgrid { columns:3; }
+      }
+      /* Diagnostics: Mesh health is far taller than any other card, and balanced columns
+       * would stack it under the coordinator and leave a column empty. On a wide panel
+       * it gets the right-hand column to itself and the other cards stack on the left. */
+      @container z2m (min-width:780px) {
+        .cardgrid:has(> ha-card > #meshbox) { display:grid; gap:0 var(--ha-space-6, 24px);
+                      grid-template-columns:minmax(0, 1fr) minmax(0, 1fr);
+                      grid-template-rows:auto auto 1fr; grid-auto-flow:row dense;
+                      align-items:start; }
+        .cardgrid:has(> ha-alert):has(> ha-card > #meshbox) { grid-template-rows:auto auto auto 1fr; }
+        .cardgrid:has(> ha-card > #meshbox) > * { display:block; width:auto; }
+        .cardgrid:has(> ha-card > #meshbox) > ha-alert { grid-column:1 / -1; }
+        /* The last of the three stacked rows is the flexible one, so the height Mesh
+         * health adds goes to the end of the column, not between its cards. */
+        .cardgrid > ha-card:has(> #meshbox) { grid-column:2; grid-row:1 / span 3; }
+        .cardgrid:has(> ha-alert) > ha-card:has(> #meshbox) { grid-row:2 / span 3; }
       }
       .devchips { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px);
                   padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
@@ -2347,6 +2495,9 @@ class Z2MPanel extends HTMLElement {
       ha-md-list, ha-list-base, .mdlist { display:block; padding:0; background:none; }
       ha-list-base { --ha-list-padding:0; }
       ha-md-list-item { --md-item-overflow:visible; }
+      /* A row's text wraps when the column is narrow: the row's own box clips, with no
+       * ellipsis, so a long description simply lost its tail next to a button. */
+      [slot="headline"], [slot="supporting-text"] { white-space:normal; overflow-wrap:anywhere; }
       /* 2026.11 rows. ha-row-item's own defaults (16px sides, 12px top and bottom, 48px
        * one-line height, 14px headline over 12px supporting text) are the md rows'
        * numbers, so only what HA's own pages also set is carried over: the quiet colour
@@ -2358,7 +2509,12 @@ class Z2MPanel extends HTMLElement {
         color:var(--secondary-text-color); }
       /* An ha-select with nothing chosen is otherwise a sliver the width of its arrow. */
       ha-select { min-width:10rem; }
+      /* ha-button's small size is 32px tall, under the 44px a finger needs. */
+      ha-button { --ha-button-height:44px; }
       ha-alert { display:block; margin-bottom:var(--ha-space-3, 12px); }
+      /* Page-level notices sit in the same column as the cards under them. */
+      .container > ha-alert { max-width:var(--z2m-colw, 600px); margin-inline:auto;
+                              box-sizing:border-box; }
       .header-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end;
                         gap:var(--ha-space-2, 8px); }
       .network-status .heading { display:flex; align-items:center; column-gap:var(--ha-space-4, 16px); }
@@ -2417,7 +2573,8 @@ class Z2MPanel extends HTMLElement {
        * which of the two is visible. */
       .dtab { display:none; }
       .dtab-row { display:grid; align-items:center; min-height:56px;
-                  grid-template-columns:minmax(0, 5fr) minmax(0, 5fr) minmax(0, 3fr) 112px 72px;
+                  grid-template-columns:minmax(0, 5fr) minmax(0, 5fr) minmax(0, 3fr) 112px
+                                        minmax(112px, 2fr);
                   gap:var(--ha-space-4, 16px); padding:0 var(--ha-space-4, 16px); }
       .dtab-row[data-ieee] { cursor:pointer; }
       .dtab-row[data-ieee]:hover { background-color:var(--secondary-background-color); }
@@ -2428,11 +2585,10 @@ class Z2MPanel extends HTMLElement {
                    border-bottom:var(--ha-border-width, 1px) solid var(--divider-color); }
       .dtab-name, .dtab-dim { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .dtab-dim { color:var(--secondary-text-color); }
-      /* Wide views: the devices table and the bindings overview use the tablet's
-       * width instead of a phone column between dead gutters. */
-      @media (min-width:1000px) {
-        .container.wide { padding-inline:var(--ha-space-6, 24px); }
-        .container.wide ha-card { max-width:1400px; }
+      /* Wide views: the devices table and the bindings overview use the room the panel
+       * has instead of a phone column between dead gutters (the column's width is
+       * --z2m-colw, set per page kind above). */
+      @container z2m (min-width:760px) {
         .dtab { display:block; }
         .dlist { display:none; }
       }
@@ -2591,7 +2747,7 @@ class Z2MPanel extends HTMLElement {
        * ha-settings-row collapses the row's heading to zero -- the same fault that
        * made these screens unusable on a phone, one component later. HA's own
        * components size themselves, and the row is told when it is narrow. */
-      ha-settings-row { padding:0; }
+      ha-settings-row { padding:0 var(--ha-space-4, 16px); }
       ha-button:focus-visible, ha-icon-button:focus-visible {
               outline:var(--ha-outline-width, 2px) solid var(--primary-color);
               outline-offset:var(--ha-space-1, 4px); }
@@ -2603,6 +2759,14 @@ class Z2MPanel extends HTMLElement {
                    font-size:var(--ha-font-size-s, 13px); text-transform:uppercase;
                    letter-spacing:.04em; }
       .ota-cell { display:flex; align-items:center; gap:var(--ha-space-2, 8px); }
+      /* Firmware on a wide panel: two columns of rows, each section header kept with the
+       * rows under it. */
+      @container z2m (min-width:960px) {
+        #otalist { columns:2; column-gap:0; column-rule:1px solid var(--divider-color); }
+        #otalist .ota-group { break-after:avoid; }
+        #otalist ha-md-list-item, #otalist ha-list-item-button, #otalist ha-list-item-base {
+          break-inside:avoid; }
+      }
       .ota-bar { position:relative; width:72px; height:6px; overflow:hidden;
                  border-radius:var(--ha-border-radius-pill, 999px);
                  background:var(--divider-color); }
@@ -2657,11 +2821,15 @@ class Z2MPanel extends HTMLElement {
                 color:var(--error-color); font-size:var(--ha-font-size-s, 13px); }
       .seterr[hidden] { display:none; }
       .setrow-summary { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
-      .linklike { all:unset; cursor:pointer; color:var(--primary-color); font-size:var(--ha-font-size-s, 13px); }
+      .linklike { all:unset; cursor:pointer; position:relative; color:var(--primary-color);
+                  font-size:var(--ha-font-size-s, 13px); }
+      /* A text button is a line of text tall; the invisible box around it brings the
+       * touch target to 44px without moving anything. */
+      .linklike::after { content:""; position:absolute; inset:-15px -8px; }
       .setrow-ctl { flex:none; max-width:60%; }
-      @media (min-width:900px) { .setrow-ctl { max-width:320px; } }
+      @container z2m (min-width:700px) { .setrow-ctl { max-width:320px; } }
       .setrow[data-etype="text"] .setrow-ctl, .setrow[data-etype="list"] .setrow-ctl { width:100%; max-width:none; }
-      @media (max-width:600px) {
+      @container z2m (max-width:600px) {
         .setrow[data-etype="text"] .setrow-top, .setrow[data-etype="list"] .setrow-top {
           flex-direction:column; align-items:stretch; }
       }
@@ -2758,7 +2926,7 @@ class Z2MPanel extends HTMLElement {
       .setl input.fallback, .setl ha-textfield { width:64px; }
       .setrow[data-editor="k"] .setrow-ctl, .setrow[data-editor="l"] .setrow-ctl,
       .setrow[data-editor="n"] .setrow-ctl, .setrow[data-editor="m"] .setrow-ctl { width:100%; max-width:none; }
-      @media (max-width:600px) {
+      @container z2m (max-width:600px) {
         .setrow[data-editor="k"] .setrow-top, .setrow[data-editor="l"] .setrow-top,
         .setrow[data-editor="n"] .setrow-top, .setrow[data-editor="m"] .setrow-top {
           flex-direction:column; align-items:stretch; }
@@ -2943,7 +3111,7 @@ class Z2MPanel extends HTMLElement {
       .maintitle { flex:1; min-width:0; margin-inline-start:var(--ha-space-2, 8px);
                    overflow-wrap:anywhere; font-size:var(--ha-font-size-xl, 20px);
                    font-weight:var(--ha-font-weight-normal, 400); line-height:var(--ha-line-height-normal, 1.4); }
-      @media (max-width:600px) {
+      @container z2m (max-width:600px) {
         .container { padding:var(--ha-space-1, 4px) var(--ha-space-2, 8px) var(--ha-space-12, 48px); }
         /* Give the title the full width and let the actions take their own row,
            rather than squeezing a two-word heading into two lines. */
@@ -2958,6 +3126,15 @@ class Z2MPanel extends HTMLElement {
         .kv .k { flex:none; }
         .form-row { align-items:stretch; flex-direction:column; }
         input[type=text], input[type=number], select { max-width:none; width:100%; }
+      }
+      /* A short screen (a smart display held sideways, a phone on its side): the page
+       * keeps its chrome, so everything that eats height gives some back. Viewport
+       * height is the right measure here; the panel's width says nothing about it. */
+      @media (max-height:520px) {
+        .container { padding-top:var(--ha-space-1, 4px); }
+        .container.hasfab { padding-bottom:calc(var(--ha-space-12, 48px) + var(--ha-space-8, 32px)); }
+        ha-card, .cardgrid { margin-top:var(--ha-space-2, 8px); }
+        .fab { height:48px; }
       }
     `;
   }
@@ -3019,10 +3196,9 @@ class Z2MPanel extends HTMLElement {
     if (!this.shadowRoot) return;
 
     this._counts = this._countKey();
-    const wide = this._view.name === 'devices' || this._view.name === 'bindsall';
     const body = `<div class="container${this._view.name === 'map' ? ' mapview' : ''}${
       this._view.name === 'logs' ? ' logsview' : ''
-    }${wide ? ' wide' : ''}${this._hasFab() ? ' hasfab' : ''}">
+    }${this._hasFab() ? ' hasfab' : ''}">
         ${this._error ? `<ha-alert alert-type="error">${esc(this._error)}</ha-alert>` : ''}
         ${this._linkBanner()}
         ${this._feedAlert()}
@@ -3129,7 +3305,7 @@ class Z2MPanel extends HTMLElement {
   _subpageChrome(body) {
     return `<hass-subpage id="page" header="${esc(this._title())}" back-path="${esc(
       this._parentPath(this._view)
-    )}"${this._narrow ? ' narrow' : ''}>
+    )}"${this._narrow ? ' narrow' : ''} data-layout="${this._layoutKind()}">
         <ha-icon-button id="reload" slot="toolbar-icon" data-act="refresh"
           data-path="${MDI.refresh}" data-label="Refresh"></ha-icon-button>
         ${body}
@@ -3150,10 +3326,33 @@ class Z2MPanel extends HTMLElement {
         <ha-icon-button id="reload" data-act="refresh" data-path="${MDI.refresh}"
           data-label="Refresh"></ha-icon-button>
       </div>
-      <div id="scrollwrap"${this._narrow ? ' class="narrow"' : ''}>
+      <div id="scrollwrap"${this._narrow ? ' class="narrow"' : ''} data-layout="${this._layoutKind()}">
         <div id="scroll">${body}</div>
         ${this._fab(false)}
       </div>`;
+  }
+
+  /**
+   * How the page uses the width it has (see --z2m-colw in the styles): `duo` for the
+   * dashboard and diagnostics (up to two card columns), `grid` for the device page (up
+   * to three), `table` for the long lists that become tables, `column` for short forms
+   * and lists, which stay one comfortable column.
+   */
+  _layoutKind() {
+    switch (this._view.name) {
+      case 'dashboard':
+      case 'diagnostics':
+        return 'duo';
+      case 'device':
+        return 'grid';
+      case 'devices':
+      case 'bindsall':
+      case 'ota':
+      case 'logs':
+        return 'table';
+      default:
+        return 'column';
+    }
   }
 
   _title() {
@@ -4251,7 +4450,9 @@ class Z2MPanel extends HTMLElement {
   }
 
   _dashboard() {
-    return this._statusCard() + this._networkCard() + this._toolsCard() + this._backupCard();
+    return `<div class="cardgrid">${
+      this._statusCard() + this._networkCard() + this._toolsCard() + this._backupCard()
+    }</div>`;
   }
 
   _statusCard() {
@@ -4601,7 +4802,7 @@ class Z2MPanel extends HTMLElement {
     // because that is what the operator opens the page for. One flat sequence of
     // cards: the masonry columns flow and balance them on a tablet, and the identity
     // table stays folded away.
-    return `<div class="devgrid">${
+    return `<div class="cardgrid">${
       offline
         ? `<ha-alert alert-type="warning" title="Offline">
              Zigbee2MQTT has not heard from this device within its availability
@@ -8277,7 +8478,7 @@ class Z2MPanel extends HTMLElement {
          neighbours, but it will not be offered as a parent for devices that join next.</div>
        </ha-card>`;
 
-    return `<div class="devgrid">${
+    return `<div class="cardgrid">${
       d.error ? `<ha-alert alert-type="error">${esc(d.error)}</ha-alert>` : ''
     }${this._coordCard()}${this._meshHealthCard()}${this._energyCard()}${routersCard}</div>`;
   }

@@ -818,7 +818,7 @@ check('icon paths hydrated as JS properties', (() => {
 })());
 check('hass handed to the subpage', p.shadowRoot.getElementById('page').hass === hass);
 check('top level hands its back arrow to the panel', typeof p.shadowRoot.getElementById('page').backCallback === 'function');
-check('has mobile breakpoint', html().includes('@media (max-width:600px)'));
+check('has a phone layout, keyed to the panel\u2019s own width', html().includes('@container z2m (max-width:600px)'));
 check('uses HA card vars', html().includes('--ha-card-header-color'));
 
 console.log('=== status card ===');
@@ -1103,7 +1103,7 @@ check('subpage titled Devices', html().includes('header="Devices"'));
 check('sub-view gets a back arrow', typeof p.shadowRoot.getElementById('page').backCallback === 'function');
 
 console.log('=== devices list: a real table at tablet width ===');
-check('the view widens its container', /class="container[^"]*\bwide\b/.test(html()));
+check('the page asks for the wide column', /data-layout="table"/.test(html()));
 check('a header row names the columns',
   ['Name', 'Model', 'Area', 'Availability', 'Type'].every((c) => html().includes(`<span>${c}</span>`)));
 check('one table row per device',
@@ -1118,8 +1118,8 @@ check('availability is a chip in the table too',
   /dtab-row[\s\S]{0,400}?chip off">offline/.test(html()));
 check('the compact rows remain for phones',
   html().includes('<ha-md-list-item type="button" data-ieee'));
-check('the table flips on at the tablet breakpoint',
-  html().includes('@media (min-width:1000px)'));
+check('the table flips on once the panel itself is wide enough',
+  html().includes('@container z2m (min-width:760px)'));
 
 console.log('=== search filter ===');
 p._filter = fx.devices[0].friendly_name.slice(0, 4);
@@ -1477,7 +1477,11 @@ check('missing router rows open the device', !!find('data-ieee',
   fx.coordinator_check.missing_routers[0].ieee));
 check('the health report is read on open', sent.some((m) => m.type === 'z2m/health'));
 check('saved scans are read on open', sent.some((m) => m.type === 'z2m/energy_scan/list'));
-check('diagnostics shares the masonry layout', html().includes('class="devgrid"'));
+check('diagnostics shares the masonry layout', html().includes('class="cardgrid"'));
+check('diagnostics lets two card columns use the width', /data-layout="duo"/.test(html()));
+check('the mesh-health card gets a pane of its own on a wide panel',
+  html().includes(':has(> ha-card > #meshbox)') && html().includes('@container z2m (min-width:780px)'));
+check('a short screen shrinks the floating button', html().includes('@media (max-height:520px)'));
 
 console.log('=== diagnostics: mesh health (health report only) ===');
 check('the card summarises the bridge in chips', html().includes('Mesh health')
@@ -3139,7 +3143,7 @@ p._go({ name: 'device', ieee: '0x0000000000000001' });
 console.log('=== device page: controls and sensors come first ===');
 p._go({ name: 'device', ieee: '0x0000000000000001' });
 await tick();
-check('the page is a responsive grid', html().includes('class="devgrid"'));
+check('the page is a responsive grid', html().includes('class="cardgrid"'));
 check('the grid is masonry: columns that keep cards whole',
   html().includes('columns:2') && html().includes('columns:3')
     && html().includes('break-inside:avoid')
@@ -4043,6 +4047,118 @@ console.log('=== safe area: counted once, whoever pads ===');
   window.dispatchEvent({ type: 'resize' });
   check('the choice follows the container if it changes', padded.getAttribute('data-safe') === 'own');
   padded.disconnectedCallback();
+}
+
+console.log('=== host pinning: the panel is the visible area of its container ===');
+{
+  // Measured from the container Home Assistant gives the panel, so the sidebar (any
+  // state), right-to-left layouts and the safe-area padding need no special cases; and
+  // pinned to the VISIBLE viewport, because `html { height:100vh }` is taller than the
+  // page on a phone, which scrolled the header out of sight.
+  const styleStub = () => {
+    const props = {};
+    return {
+      props,
+      setProperty: (k, v) => { props[k] = v; },
+      getPropertyValue: (k) => (k in props ? props[k] : ''),
+    };
+  };
+  const zero = { paddingLeft: '0px', paddingRight: '0px', paddingTop: '0px', paddingBottom: '0px' };
+  const rect = (left, top, width, height) => ({ left, top, width, height });
+  const resolver = {
+    localName: 'partial-panel-resolver',
+    parentElement: null,
+    computed: { display: 'block', ...zero },
+    rect: rect(256, -96, 1107, 872), // scrolled up 96px by the oversized document
+    getBoundingClientRect() { return this.rect; },
+  };
+  const observed = new Set();
+  let observers = 0;
+  let fireObserver = null;
+  globalThis.ResizeObserver = class {
+    constructor(fn) { observers += 1; fireObserver = fn; }
+    observe(n) { observed.add(n); }
+    unobserve(n) { observed.delete(n); }
+    disconnect() { observed.clear(); }
+  };
+  globalThis.getComputedStyle = (n) => n.computed || { display: 'block', ...zero };
+  const vvListeners = {};
+  window.visualViewport = {
+    scale: 1, height: 776, offsetTop: 0,
+    addEventListener: (t, f) => { (vvListeners[t] = vvListeners[t] || new Set()).add(f); },
+    removeEventListener: (t, f) => { if (vvListeners[t]) vvListeners[t].delete(f); },
+  };
+  window.innerHeight = 776;
+  window.scrollY = 96;
+  const mount = (hostComputed, hostRect, hostStyle = {}) => {
+    const host = { ...makeHost(hostStyle), computed: hostComputed, rect: hostRect,
+      getBoundingClientRect() { return this.rect; }, parentElement: resolver };
+    const q = new Panel();
+    q.style = styleStub();
+    q.parentElement = host;
+    q.connectedCallback();
+    return { q, host, v: q.style.props };
+  };
+  const inline = { display: 'inline' };
+
+  const own = mount(inline, null);
+  check('own mode: left and width are the container\u2019s box',
+    own.v['--z2m-left'] === '256px' && own.v['--z2m-width'] === '1107px');
+  check('own mode: scrolled-off container tops are corrected by the page scroll',
+    own.v['--z2m-top'] === '0px' && own.v['--z2m-bottom'] === '0px');
+  check('the container is watched for resizes', observed.has(resolver));
+  const hasVv = (t) => !!(vvListeners[t] && vvListeners[t].size);
+  check('and the visible viewport for rotation, toolbars and the keyboard',
+    hasVv('resize') && hasVv('scroll'));
+
+  resolver.rect = rect(0, 0, 800, 700); // the sidebar closed
+  fireObserver();
+  check('a container resize re-pins', own.v['--z2m-left'] === '0px' && own.v['--z2m-width'] === '800px');
+
+  window.visualViewport.height = 400; // on-screen keyboard
+  fireObserver();
+  check('the on-screen keyboard lifts the bottom edge above it', own.v['--z2m-bottom'] === '376px');
+  window.visualViewport.scale = 2; // pinch-zoomed: the viewport is smaller but nothing covers it
+  fireObserver();
+  check('a pinch-zoom is not mistaken for a keyboard', own.v['--z2m-bottom'] === '0px');
+  window.visualViewport.scale = 1;
+  window.visualViewport.height = 776;
+
+  resolver.rect = rect(0, 0, 0, 0); // a hidden panel measures nothing
+  fireObserver();
+  check('a container with no width keeps the last fit', own.v['--z2m-width'] === '800px');
+
+  own.q.disconnectedCallback();
+  check('leaving stops observing the container', observed.size === 0);
+  check('and drops the viewport listeners',
+    !hasVv('resize') && !hasVv('scroll'));
+  const before = JSON.stringify(own.v);
+  resolver.rect = rect(10, 0, 500, 700);
+  window.dispatchEvent({ type: 'resize' });
+  check('a window resize after leaving changes nothing', JSON.stringify(own.v) === before);
+
+  // Padded: Home Assistant pads ha-panel-custom itself, so that is the box, and the
+  // panel sits inside its padding.
+  resolver.rect = rect(256, 0, 1107, 776);
+  const padded = mount(
+    { display: 'block', paddingLeft: '0px', paddingRight: '0px', paddingTop: '59px', paddingBottom: '34px' },
+    rect(256, -96, 1107, 872), // scrolled up by the same oversized document
+    { paddingTop: 'var(--safe-area-inset-top, 0px)', paddingBottom: 'var(--safe-area-inset-bottom, 0px)' });
+  check('padded mode is detected', padded.q.getAttribute('data-safe') === 'padded');
+  check('padded mode: the box inside the container\u2019s padding',
+    padded.v['--z2m-top'] === '59px' && padded.v['--z2m-bottom'] === '34px'
+    && padded.v['--z2m-left'] === '256px' && padded.v['--z2m-width'] === '1107px');
+  padded.q.disconnectedCallback();
+  check('both modes release their observers', observed.size === 0 && !hasVv('resize'));
+  check('the stylesheet pins the host to the visible viewport and sizes it from those values',
+    /:host\s*\{[^}]*position:fixed/.test(own.q._styles())
+    && /--z2m-left/.test(own.q._styles()) && /--z2m-width/.test(own.q._styles()));
+
+  delete globalThis.ResizeObserver;
+  delete globalThis.getComputedStyle;
+  delete window.visualViewport;
+  delete window.innerHeight;
+  delete window.scrollY;
 }
 
 console.log('=== connection: losing Home Assistant is not Zigbee2MQTT going offline ===');
