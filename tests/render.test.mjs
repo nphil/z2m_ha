@@ -1870,7 +1870,12 @@ check('each test sends three small messages', sent.filter((m) => m.type === 'z2m
 check('the summary counts devices and the offline one that was skipped',
   html().includes('Tested 2 devices: 2 answered every time.')
   && html().includes('1 offline device was skipped.'));
-check('the numbers are re-read when the run ends', sent.at(-1).type === 'z2m/latency');
+// The re-read follows the end of the run on a later turn of the event loop; wait
+// for it (bounded) rather than for a fixed delay a busy machine can outlast.
+const rereadAfterRun = () =>
+  sent.findLastIndex((m) => m.type === 'z2m/latency') > sent.findLastIndex((m) => m.type === 'z2m/latency/probe');
+for (let i = 0; i < 100 && !rereadAfterRun(); i++) await tick(20);
+check('the numbers are re-read when the run ends', rereadAfterRun());
 await act('latclear');
 check('Clear removes the results', !html().includes('Tested 2 devices'));
 lat.probeResults[D(1)] = [{ ok: true, ms: 40 }, { ok: false, error: 'timeout' }, { ok: true, ms: 60 }];
