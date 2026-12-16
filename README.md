@@ -208,9 +208,12 @@ router that handed the frame to the coordinator last, and the radius (the hop bu
 the frame still had on arrival. The extension reads them from the raw stream beside the
 adapter and counts, per device, `hops = starting radius − arriving radius + 1` (1 is
 direct) and which router was last. A frame the device sent itself shows its exact
-starting radius; until one has been heard the starting radius is estimated from the
-largest arriving radius plus the route's relay count, else the default of 30, and the
-counts say `assumed`. Broadcasts are left out of both counts (they are sent on at a
+starting radius; until one has been heard the starting radius is taken to be 30 (what
+nearly every Zigbee stack uses) and the counts say `assumed`. The route record's relay
+count replaces that guess only when 30 would put the device three or more hops further
+than the record does, which means the device starts well below 30; a record that is one
+relay off (it describes the path to the device, at another moment) changes nothing.
+Broadcasts are left out of both counts (they are sent on at a
 different radius); a firmware that does not append the bytes makes `caps.hops` false
 and the fields `null`.
 

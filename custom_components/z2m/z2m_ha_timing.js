@@ -75,9 +75,10 @@
  * parsed `received` event is only used as long as the stream has delivered nothing.
  * Hops = initial radius - radius on arrival + 1. A frame whose `macsrc` is its own
  * sender is direct (1 hop) and shows the device's exact initial radius (usually
- * 30). Until one is seen the initial radius is estimated from the largest radius
- * seen plus the relay count of the route record, or 30 without a route, and
- * `hops_assumed` is true. Broadcast frames are not used (their radius cannot be
+ * 30). Until one is seen the initial radius is taken to be 30, the value nearly every
+ * stack uses, and `hops_assumed` is true; the route record's relay count replaces
+ * that guess only when 30 would put the device 3 or more hops further than the
+ * record does (a device that starts well below 30). Broadcast frames are not used (their radius cannot be
  * compared). `caps.hops` is false, and `hops`/`via` are left out, unless the raw
  * stream is readable and every frame seen so far carried the three bytes.
  *
@@ -114,7 +115,7 @@
  */
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
-const VERSION = "2";
+const VERSION = "3";
 const WINDOW_TOPIC = "bridge/z2m_timing";
 const REQUEST_TOPIC = "bridge/request/z2m_timing";
 const RESPONSE_TOPIC = "bridge/response/z2m_timing";
@@ -143,6 +144,7 @@ const UNPI_SOF = 0xfe;
 const AF_INCOMING_FIXED = 17; // bytes of AF_INCOMING_MSG before the ZCL payload
 const AF_INCOMING_TRAILER = 3; // macsrc (2) + radius (1) after it, on this firmware
 const DEFAULT_RADIUS = 30;
+const LOW_RADIUS_MARGIN = 3; // 30 vs the route record: this many hops apart means the device starts lower
 const MAX_HOPS = 32;
 const VIA_KEEP = 6;
 const VIA_MAX_KEYS = 16;
@@ -1239,7 +1241,14 @@ export default class Z2MHomeAssistantTiming {
             }
             let init = st.init;
             if (!st.exact) {
-                init = st.maxK !== null ? st.maxR + st.maxK : Math.max(DEFAULT_RADIUS, st.maxR + 1);
+                // Nearly every stack starts at 30, so that is the guess. The route record
+                // describes the path TO the device at another moment; a frame coming back
+                // by a path one relay shorter or longer would shift a guess built on it by
+                // one hop. It is only believed when 30 would put the device several hops
+                // further than the record does: a device that starts well below 30.
+                const standard = Math.max(DEFAULT_RADIUS, st.maxR + 1);
+                const recorded = st.maxK !== null ? st.maxR + st.maxK : standard;
+                init = standard - recorded >= LOW_RADIUS_MARGIN ? recorded : standard;
                 assumed = true;
             }
             hops = Math.min(MAX_HOPS, Math.max(2, init - p.radius + 1));
