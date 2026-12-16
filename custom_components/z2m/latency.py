@@ -33,13 +33,22 @@ exact maximum is kept), `radio_to_z2m_ms` only counts frames received after the
 extension's radio clock had locked, and a hop count is only exact once the device's
 initial radio radius has been seen on a direct frame (`rx.hops.assumed` says when it
 has not).
+
+Two further things are counted per device, and both are judged conservatively
+because they sit next to a live network. Report numbering (`rx.seq`): the extension
+follows each device's own ZCL sequence number and counts frames that followed on,
+repeats, gaps (and how many frames a gap hides) and jumps; `rx.reports` only
+reports the missed count when the counter is shown to be a plain one, and
+`losing_reports` needs a clear, repeated loss on top. The wake-up test of a battery
+device (`wake`): its answers are kept in their own bucket and never feed a flag.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+import contextlib
 import json
 import logging
 import math
@@ -71,6 +80,8 @@ from .const import (
     LATENCY_HELD_BACK_P50_MS,
     LATENCY_HOURLY_BUCKETS,
     LATENCY_LAST_RELAY_SHARE,
+    LATENCY_LOSING_MIN_MISSED,
+    LATENCY_LOSING_MIN_PCT,
     LATENCY_MIN_SAMPLES,
     LATENCY_MINUTE_WINDOWS,
     LATENCY_MQTT_MS_MAX,
@@ -81,6 +92,9 @@ from .const import (
     LATENCY_PATH_VARIES_SHARE,
     LATENCY_PROBE_MARGIN,
     LATENCY_PROBE_PING_TIMEOUT,
+    LATENCY_REPORTS_MIN_COUNTED,
+    LATENCY_REPORTS_MIN_OK_SHARE,
+    LATENCY_ROUTE_EVENTS_MIN,
     LATENCY_ROUTE_EVENTS_PER_HOUR,
     LATENCY_SAVE_DELAY,
     LATENCY_SLOW_P50_MS,
@@ -90,6 +104,8 @@ from .const import (
     LATENCY_UNRELIABLE_FAIL_RATIO,
     LATENCY_UNRELIABLE_MIN_ATTEMPTS,
     LATENCY_UNRELIABLE_RETRY_RATIO,
+    LATENCY_WAKE_ARM_TIMEOUT,
+    LATENCY_WAKE_MARGIN,
     LATENCY_WATCH_P50_MS,
     LATENCY_WATCH_P95_MS,
     LATENCY_WINDOWS,
@@ -113,16 +129,22 @@ VIA_LIMIT = 16
 HOUR = 3600
 DAY = 86400
 
-# Device flags, most important first; also the order they are listed in.
+# Device flags (problems that need a person), most important first; also the order
+# they are listed in.
 DEVICE_FLAGS = (
     "slow",
     "watch",
     "failing",
     "unreliable",
-    "route_unstable",
-    "path_varies",
+    "losing_reports",
     "held_back",
     "slow_route",
+)
+# Device notes: observations that are normal on their own (a healthy mesh alternates
+# between equally good relays), listed in this order.
+DEVICE_NOTES = (
+    "route_unstable",
+    "path_varies",
     "far",
 )
 # A relay carrying these flags is what makes the devices behind it `slow_route`.
@@ -292,6 +314,20 @@ def _merge_rt(into: dict[str, Any], add: dict[str, Any]) -> None:
         into["last_at"] = add["last_at"]
 
 
+SEQ_KEYS = ("ok", "repeat", "gap", "missed", "other")
+
+
+def _empty_seq() -> dict[str, int]:
+    return dict.fromkeys(SEQ_KEYS, 0)
+
+
+def _clean_seq(raw: Any) -> dict[str, int]:
+    """The five report-numbering counts of a window, each a non-negative whole number."""
+    if not isinstance(raw, dict):
+        return _empty_seq()
+    return {key: _int(raw.get(key)) for key in SEQ_KEYS}
+
+
 def _empty_rx() -> dict[str, Any]:
     return {
         "n": 0,
@@ -301,6 +337,7 @@ def _empty_rx() -> dict[str, Any]:
         "hops": {},  # hop count (str) -> frames; empty when the extension cannot tell
         "assumed": False,  # an initial radius was guessed for some of those counts
         "via": {},  # last relay -> frames: "self" (direct), an IEEE address, or "unknown"
+        "seq": _empty_seq(),  # report numbering: ok / repeat / gap / missed / other counts
     }
 
 
@@ -355,6 +392,7 @@ def _rx_from_window(raw: Any) -> dict[str, Any] | None:
     rx["hops"] = _clean_hops(raw.get("hops"))
     rx["assumed"] = bool(rx["hops"]) and raw.get("hops_assumed") is True
     rx["via"] = _clean_via(raw.get("via"))
+    rx["seq"] = _clean_seq(raw.get("seq"))
     return rx
 
 
@@ -375,6 +413,10 @@ def _merge_rx(into: dict[str, Any], add: dict[str, Any]) -> None:
     _add_counts(into.setdefault("via", {}), add.get("via"))
     _cap_via(into["via"])
     into["assumed"] = bool(into.get("assumed")) or bool(add.get("assumed"))
+    # Buckets saved before report numbering existed have no `seq`, on either side.
+    seq = into.setdefault("seq", _empty_seq())
+    for key, count in _clean_seq(add.get("seq")).items():
+        seq[key] = seq.get(key, 0) + count
 
 
 def _hops_view(rx: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
@@ -430,6 +472,64 @@ def _merge_route(into: dict[str, Any], add: dict[str, Any]) -> None:
         into["at"] = add["at"]
 
 
+def _reports_view(rx: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    """`rx.reports` and whether the device is `losing_reports`.
+
+    The frames counted are those that followed the one before (`ok`), repeats, gap
+    events and jumps; `missed` are the frames the gaps hide. A device's counter is
+    only believed when it behaves like a plain counter in this window: enough frames
+    and nearly all of them `ok`. Otherwise (some devices number frames from a counter
+    shared with other traffic, or at random) the missed count would be noise, so it
+    is withheld (`missed`, `missed_pct` None) and no flag can come from it.
+    """
+    seq = rx.get("seq") or {}
+    ok, repeat, gap, missed, other = (_int(seq.get(key)) for key in SEQ_KEYS)
+    counted = ok + repeat + gap + other
+    if not counted:
+        return None, False
+    reliable = counted >= LATENCY_REPORTS_MIN_COUNTED and ok / counted >= LATENCY_REPORTS_MIN_OK_SHARE
+    pct = missed / (counted + missed) * 100
+    reports = {
+        "counted": counted,
+        "missed": missed if reliable else None,
+        "missed_pct": round(pct, 1) if reliable else None,
+        "repeats": repeat,
+        "reliable": reliable,
+    }
+    losing = reliable and missed >= LATENCY_LOSING_MIN_MISSED and pct >= LATENCY_LOSING_MIN_PCT
+    return reports, losing
+
+
+def _empty_wake() -> dict[str, Any]:
+    return {"h": {}, "n": 0, "fail": 0, "max": None, "last": None, "last_at": None}
+
+
+def _wake_from_window(raw: Any) -> dict[str, Any] | None:
+    """A battery device's wake-up test answers (kept apart from `rt` on purpose)."""
+    if not isinstance(raw, dict):
+        return None
+    wake = _empty_wake()
+    wake["h"] = _clean_hist(raw.get("h"))
+    wake["n"] = sum(wake["h"].values())
+    wake["fail"] = _int(raw.get("fail"))
+    wake["max"] = _num(raw.get("max"))
+    wake["last"] = _num(raw.get("last"))
+    wake["last_at"] = _ms_to_s(raw.get("last_at"))
+    return wake
+
+
+def _merge_wake(into: dict[str, Any], add: dict[str, Any]) -> None:
+    for key, count in add["h"].items():
+        into["h"][key] = into["h"].get(key, 0) + count
+    for field in ("n", "fail"):
+        into[field] += add[field]
+    if add["max"] is not None and (into["max"] is None or add["max"] > into["max"]):
+        into["max"] = add["max"]
+    if add["last_at"] is not None and (into["last_at"] is None or add["last_at"] >= into["last_at"]):
+        into["last"] = add["last"]
+        into["last_at"] = add["last_at"]
+
+
 def _empty_bucket(start: float, end: float) -> dict[str, Any]:
     return {
         "t": start,  # when the bucket starts (epoch seconds)
@@ -438,7 +538,7 @@ def _empty_bucket(start: float, end: float) -> dict[str, Any]:
         "tr": _empty_hist(),  # all-device radio -> Zigbee2MQTT delay above baseline
         "ha": _empty_hist(),  # Zigbee2MQTT -> Home Assistant, one sample per window
         "loop": {"w": 0.0, "p50": 0.0, "p99": 0.0, "max": 0.0},  # sums weighted by seconds
-        "dev": {},  # ieee -> {"rt": ..., "rx": ..., "route": ...}
+        "dev": {},  # ieee -> {"rt": ..., "rx": ..., "route": ..., "wake": ...}
     }
 
 
@@ -467,8 +567,9 @@ def bucket_from_window(window: dict[str, Any], mqtt_ms: float | None) -> dict[st
                 continue
             rt, rx = _rt_from_window(entry.get("rt")), _rx_from_window(entry.get("rx"))
             route = _route_from_window(entry.get("route"))
-            if rt or rx or route:
-                bucket["dev"][ieee] = {"rt": rt, "rx": rx, "route": route}
+            wake = _wake_from_window(entry.get("wake"))
+            if rt or rx or route or wake:
+                bucket["dev"][ieee] = {"rt": rt, "rx": rx, "route": route, "wake": wake}
     return bucket
 
 
@@ -482,19 +583,94 @@ def merge_bucket(into: dict[str, Any], add: dict[str, Any]) -> None:
         loop[key] += other[key]
     loop["max"] = max(loop["max"], other["max"])
     for ieee, entry in add["dev"].items():
-        mine = into["dev"].setdefault(ieee, {"rt": None, "rx": None, "route": None})
+        mine = into["dev"].setdefault(ieee, {"rt": None, "rx": None, "route": None, "wake": None})
+        mine.setdefault("wake", None)  # entries saved before the wake-up test have none
         for field, empty, merge in (
             ("rt", _empty_rt, _merge_rt),
             ("rx", _empty_rx, _merge_rx),
             ("route", _empty_route, _merge_route),
+            ("wake", _empty_wake, _merge_wake),
         ):
-            if entry[field] is not None:
+            if entry.get(field) is not None:
                 if mine[field] is None:
                     mine[field] = empty()
                 merge(mine[field], entry[field])
 
 
 # ------------------------------------------------------------------ the engine
+
+
+def _wake_event(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """An extension wake-up message as a websocket event: `{"type": armed|sample|done, ...}`."""
+    kind = msg.get("event")
+    if kind not in ("armed", "sample", "done"):
+        return None
+    event = {key: value for key, value in msg.items() if key not in ("transaction", "event")}
+    event["type"] = kind
+    if kind == "done" and not isinstance(event.get("results"), list):
+        event["results"] = []
+    return event
+
+
+class WakeTest:
+    """One running wake-up test: what the extension confirmed, then its events.
+
+    The extension only speaks when the battery device does, so the events arrive
+    minutes apart; `events()` ends after the single `done`.
+    """
+
+    def __init__(
+        self,
+        engine: Z2MLatency,
+        transaction: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        armed: dict[str, Any],
+        wait_s: int,
+    ) -> None:
+        self._engine = engine
+        self._transaction = transaction
+        self._queue = queue
+        self.armed = armed
+        self.finished = False
+        self._deadline = engine.hass.loop.time() + wait_s + LATENCY_WAKE_MARGIN
+
+    async def events(self) -> AsyncIterator[dict[str, Any]]:
+        """The `sample` events, then one `done`. Raises LatencyError if the extension goes silent."""
+        try:
+            while True:
+                try:
+                    async with asyncio.timeout_at(self._deadline):
+                        msg = await self._queue.get()
+                except TimeoutError:
+                    raise LatencyError(
+                        "Zigbee2MQTT stopped reporting on the wake-up test."
+                        " It may have restarted; the test has been cancelled."
+                    ) from None
+                if msg.get("stopped"):
+                    raise LatencyError("The Zigbee integration is shutting down.")
+                if msg.get("error") and "event" not in msg:
+                    raise LatencyError(str(msg["error"]))
+                event = _wake_event(msg)
+                if event is None:
+                    continue
+                if event["type"] == "done":
+                    self.finished = True
+                yield event
+                if self.finished:
+                    return
+        finally:
+            self._engine._streams.pop(self._transaction, None)  # noqa: SLF001
+
+    async def cancel(self) -> None:
+        """Stop the test now (a no-op once it has ended)."""
+        if self.finished:
+            return
+        self.finished = True
+        self._engine._streams.pop(self._transaction, None)  # noqa: SLF001
+        try:
+            await self._engine.async_wake_cancel()
+        except LatencyError as err:
+            _LOGGER.debug("Could not cancel the wake-up test: %s", err)
 
 
 class Z2MLatency:
@@ -530,6 +706,8 @@ class Z2MLatency:
         self._config_sent_at = 0.0
         self._transaction = 0
         self._waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # Running wake-up tests: transaction -> every message the extension sends on it.
+        self._streams: dict[str, asyncio.Queue[dict[str, Any]]] = {}
 
     # ------------------------------------------------------------- lifecycle
 
@@ -570,6 +748,10 @@ class Z2MLatency:
             if not waiter.done():
                 waiter.set_exception(LatencyError("The Zigbee integration is shutting down."))
         self._waiters.clear()
+        for stream in self._streams.values():
+            with contextlib.suppress(asyncio.QueueFull):
+                stream.put_nowait({"stopped": True})
+        self._streams.clear()
 
     async def async_flush(self) -> None:
         """Write the history now (unload / shutdown)."""
@@ -741,17 +923,25 @@ class Z2MLatency:
             return
         if not isinstance(payload, dict) or not isinstance(payload.get("transaction"), str):
             return
-        waiter = self._waiters.get(payload["transaction"])
+        transaction = payload["transaction"]
+        stream = self._streams.get(transaction)
+        if stream is not None:
+            try:
+                stream.put_nowait(payload)
+            except asyncio.QueueFull:
+                _LOGGER.debug("Dropping a wake-up message; nobody is reading them")
+            return
+        waiter = self._waiters.get(transaction)
         if waiter is None or waiter.done():
-            _LOGGER.debug("Ignoring unclaimed response-time reply %s", payload["transaction"])
+            _LOGGER.debug("Ignoring unclaimed response-time reply %s", transaction)
             return
         waiter.set_result(payload)
 
-    async def _request(self, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _next_transaction(self) -> str:
         self._transaction += 1
-        transaction = f"{DOMAIN}-latency-{self._transaction}"
-        waiter: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
-        self._waiters[transaction] = waiter
+        return f"{DOMAIN}-latency-{self._transaction}"
+
+    async def _publish(self, transaction: str, body: dict[str, Any]) -> None:
         try:
             await mqtt.async_publish(
                 self.hass,
@@ -760,11 +950,18 @@ class Z2MLatency:
                 qos=0,
                 retain=False,
             )
-            async with asyncio.timeout(timeout):
-                return await waiter
         except HomeAssistantError as err:
             # The broker went away underneath us: say so instead of a traceback.
             raise LatencyError(f"Home Assistant could not reach the MQTT broker: {err}") from err
+
+    async def _request(self, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+        transaction = self._next_transaction()
+        waiter: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        self._waiters[transaction] = waiter
+        try:
+            await self._publish(transaction, body)
+            async with asyncio.timeout(timeout):
+                return await waiter
         except TimeoutError:
             raise LatencyError(
                 "Zigbee2MQTT did not answer the response-time request in time."
@@ -794,6 +991,69 @@ class Z2MLatency:
         if not isinstance(results, list):
             raise LatencyError("The extension sent no probe results.")
         return {"results": results, "name": reply.get("name"), "type": reply.get("type")}
+
+    async def async_wake_start(self, ident: str, count: int, wait_s: int) -> WakeTest:
+        """Arm the wake-up test of one battery device; the returned test streams its events.
+
+        Arming sends nothing to the device. The extension asks it (at most `count`
+        times, 20 s apart, never retried) only in direct reaction to its own messages.
+        """
+        self._require_supported()
+        caps = self.caps or {}
+        if "wake" not in caps:
+            raise LatencyError(
+                "The installed timing extension is too old for the wake-up test."
+                " Reload the Zigbee integration so it can update it."
+            )
+        if caps["wake"] is not True:
+            raise LatencyError("No battery device can be asked on this Zigbee adapter.")
+        ieee = self.resolve(ident)
+        if ieee is None:
+            raise LatencyError(f"Unknown device '{ident}'")
+        transaction = self._next_transaction()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
+        self._streams[transaction] = queue
+        try:
+            await self._publish(
+                transaction, {"action": "wake_probe", "ieeeAddr": ieee, "count": count, "wait_s": wait_s}
+            )
+            async with asyncio.timeout(LATENCY_WAKE_ARM_TIMEOUT):
+                first = await queue.get()
+        except TimeoutError:
+            self._streams.pop(transaction, None)
+            # It may have armed after all; make sure nothing stays armed unseen.
+            self.hass.async_create_task(self._async_quiet_cancel(), f"{DOMAIN} wake-up cancel")
+            raise LatencyError(
+                "Zigbee2MQTT did not confirm the wake-up test in time."
+                " The extension may be stopped or Zigbee2MQTT may be busy."
+            ) from None
+        except BaseException:
+            self._streams.pop(transaction, None)
+            raise
+        if first.get("stopped"):
+            raise LatencyError("The Zigbee integration is shutting down.")
+        if first.get("error") and "event" not in first:
+            self._streams.pop(transaction, None)
+            raise LatencyError(str(first["error"]))
+        armed = _wake_event(first)
+        if armed is None or armed["type"] != "armed":
+            self._streams.pop(transaction, None)
+            raise LatencyError("The extension did not confirm the wake-up test.")
+        return WakeTest(self, transaction, queue, armed, int(armed.get("wait_s") or wait_s))
+
+    async def async_wake_cancel(self) -> dict[str, Any]:
+        """Cancel whatever wake-up test is armed; `cancelled` says whether there was one."""
+        self._require_supported()
+        reply = await self._request({"action": "wake_cancel"}, LATENCY_CONFIG_TIMEOUT)
+        if reply.get("error"):
+            raise LatencyError(str(reply["error"]))
+        return {"cancelled": reply.get("cancelled") is True}
+
+    async def _async_quiet_cancel(self) -> None:
+        try:
+            await self.async_wake_cancel()
+        except LatencyError as err:
+            _LOGGER.debug("Could not cancel the wake-up test: %s", err)
 
     async def async_set_config(self, background: bool) -> dict[str, Any]:
         """Store the background-probing preference and push it to the extension."""
@@ -884,7 +1144,7 @@ class Z2MLatency:
         if ieee is None:
             raise LatencyError(f"Unknown device '{ident}'")
         now = self._time() if now is None else now
-        view: dict[str, Any] = {"flags": [], "via": None, "rt": None, "rx": None, "route": None}
+        view: dict[str, Any] = {"flags": [], "notes": [], "via": None, "rt": None, "rx": None, "route": None, "wake": None}
         series: list[dict[str, Any]] = []
         rx_series: list[dict[str, Any]] = []
         if self.status(now)[0]:
@@ -987,7 +1247,8 @@ class Z2MLatency:
 
     def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
         flags: list[str] = []
-        rt_out = rx_out = route_out = None
+        notes: list[str] = []
+        rt_out = rx_out = route_out = wake_out = None
 
         rt = entry["rt"]
         if rt is not None and (rt["n"] or rt["fail"] or rt["probes"]):
@@ -1035,6 +1296,7 @@ class Z2MLatency:
             transport, proc = rx["tr"], rx["proc"]
             tr_n, proc_n = sum(transport["h"].values()), sum(proc["h"].values())
             hops_out, last_hop_out = _hops_view(rx)
+            reports, losing = _reports_view(rx)
             rx_out = {
                 "n": rx["n"],
                 "lqi": rx["lqi"],
@@ -1044,6 +1306,7 @@ class Z2MLatency:
                 "z2m_proc_ms": _summary(proc["h"], proc["max"], (0.5, 0.95)) if proc_n else None,
                 "hops": hops_out,
                 "last_hop": last_hop_out,
+                "reports": reports,
             }
             if (
                 proc_n >= LATENCY_HELD_BACK_MIN_SAMPLES
@@ -1055,14 +1318,16 @@ class Z2MLatency:
                 and hops_out["typical"] >= LATENCY_FAR_HOPS
                 and sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES
             ):
-                flags.append("far")
+                notes.append("far")
             if last_hop_out is not None:
                 heard = sum(entry["n"] for entry in last_hop_out)
                 if (
                     heard >= LATENCY_PATH_VARIES_MIN_SAMPLES
                     and last_hop_out[0]["n"] / heard < LATENCY_PATH_VARIES_SHARE
                 ):
-                    flags.append("path_varies")
+                    notes.append("path_varies")
+            if losing:
+                flags.append("losing_reports")
 
         merged_route = entry["route"] or _empty_route()
         known = self.routes.get(ieee)
@@ -1075,8 +1340,21 @@ class Z2MLatency:
                 "at": known["at"] if known else merged_route["at"],
             }
             events = max(merged_route["changes"], merged_route["discoveries"])
-            if events / hours >= LATENCY_ROUTE_EVENTS_PER_HOUR:
-                flags.append("route_unstable")
+            if events >= LATENCY_ROUTE_EVENTS_MIN and events / hours >= LATENCY_ROUTE_EVENTS_PER_HOUR:
+                notes.append("route_unstable")
+
+        # The wake-up test is shown, never judged: no flag can come from it.
+        wake = entry.get("wake")
+        if wake is not None and (wake["n"] or wake["fail"]):
+            wake_out = {
+                "n": wake["n"],
+                "fail": wake["fail"],
+                "p50": _r1(percentile(wake["h"], 0.5, wake["max"])),
+                "max": _r1(wake["max"]),
+                "last": _r1(wake["last"]),
+                "last_at": wake["last_at"],
+            }
 
         flags.sort(key=DEVICE_FLAGS.index)
-        return {"flags": flags, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out}
+        notes.sort(key=DEVICE_NOTES.index)
+        return {"flags": flags, "notes": notes, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out, "wake": wake_out}

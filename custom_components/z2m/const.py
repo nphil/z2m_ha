@@ -326,6 +326,25 @@ LATENCY_CONFIG_TIMEOUT = 10.0
 # apart, and may queue behind another probe.
 LATENCY_PROBE_PING_TIMEOUT = 11.0
 LATENCY_PROBE_MARGIN = 15.0
+# The wake-up test of a battery device (`z2m/latency/wake_test`): the extension must
+# confirm it armed within ARM_TIMEOUT; after that the events come only when the
+# device itself speaks, so the stream is given the test's own `wait_s` plus a margin
+# (the last question can take its 4 s timeout) before it is declared silent.
+LATENCY_WAKE_COUNT_MAX = 3
+LATENCY_WAKE_WAIT_MIN = 60
+LATENCY_WAKE_WAIT_MAX = 900
+LATENCY_WAKE_WAIT_DEFAULT = 600
+LATENCY_WAKE_ARM_TIMEOUT = 10.0
+LATENCY_WAKE_MARGIN = 30.0
+# Report numbering (`rx.reports`): the count is trusted only with at least
+# REPORTS_MIN_COUNTED counted frames of which at least REPORTS_MIN_OK_SHARE followed
+# on from the one before. `losing_reports` needs that, plus at least LOSING_MIN_MISSED
+# missing frames that are at least LOSING_MIN_PCT percent of the frames the device
+# sent (counted plus missed).
+LATENCY_REPORTS_MIN_COUNTED = 50
+LATENCY_REPORTS_MIN_OK_SHARE = 0.9
+LATENCY_LOSING_MIN_MISSED = 3
+LATENCY_LOSING_MIN_PCT = 2.0
 # Installed and answering is decided by the first window: if none has arrived this
 # long after the install, say so instead of showing an empty page forever.
 LATENCY_FIRST_WINDOW_GRACE = 180.0
@@ -343,9 +362,12 @@ LATENCY_FAILING_MIN_ATTEMPTS = 4
 LATENCY_UNRELIABLE_FAIL_RATIO = 0.10
 LATENCY_UNRELIABLE_RETRY_RATIO = 0.20
 LATENCY_UNRELIABLE_MIN_ATTEMPTS = 5
-# Route changes (or route discoveries) per hour of the selected window; the window
-# is never counted as less than one hour so a minute of data cannot trip it.
-LATENCY_ROUTE_EVENTS_PER_HOUR = 3
+# `route_unstable` (a note, not a problem): route changes (or route discoveries) per
+# hour of the selected window AND in total. The window is never counted as less than
+# one hour. A healthy mesh alternates between equally good relays, so only real churn
+# counts.
+LATENCY_ROUTE_EVENTS_PER_HOUR = 20
+LATENCY_ROUTE_EVENTS_MIN = 12
 LATENCY_HELD_BACK_P50_MS = 100.0
 LATENCY_HELD_BACK_MIN_SAMPLES = 5
 LATENCY_BRIDGE_LATE_P95_MS = 50.0

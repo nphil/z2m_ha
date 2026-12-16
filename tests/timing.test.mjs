@@ -200,11 +200,12 @@ function unpi(cmd0, cmd1, data) {
  * bytes after the payload (3 = macsrc uint16 LE + radius; any other count is
  * written as zeros, which is what a firmware with another layout would look like).
  */
-function incomingFrame({ nwk, ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], cluster = 6, macsrc = nwk, radius = 30, broadcast = 0, trailer = 3 }) {
+function incomingFrame({ nwk, ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], cluster = 6, macsrc = nwk, radius = 30, broadcast = 0, trailer = 3, srcEp = 1, groupid = 0 }) {
     const d = Buffer.alloc(17 + data.length + trailer);
+    d.writeUInt16LE(groupid, 0);
     d.writeUInt16LE(cluster, 2);
     d.writeUInt16LE(nwk, 4);
-    d[6] = 1;
+    d[6] = srcEp;
     d[7] = 1;
     d[8] = broadcast;
     d[9] = lqi;
@@ -307,10 +308,10 @@ function world({ adapterName = "ZStackAdapter", withAdapter = true, extra = {}, 
             }
         },
         /** One frame heard from `nwk`: on the raw stream (`raw`) or as herdsman's parsed event. */
-        report: (nwk, { ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], macsrc = nwk, radius = 30, broadcast = 0, trailer = 3 } = {}) =>
+        report: (nwk, { ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], macsrc = nwk, radius = 30, broadcast = 0, trailer = 3, cluster = 6, srcEp = 1, groupid = 0 } = {}) =>
             raw
-                ? adapter.znp.transport.emit("data", incomingFrame({ nwk, ts, lqi, data, macsrc, radius, broadcast, trailer }))
-                : adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: nwk, linkquality: lqi, timestamp: ts, clusterid: 6, data: Buffer.from(data) } }),
+                ? adapter.znp.transport.emit("data", incomingFrame({ nwk, ts, lqi, data, macsrc, radius, broadcast, trailer, cluster, srcEp, groupid }))
+                : adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: nwk, linkquality: lqi, timestamp: ts, clusterid: cluster, srcendpoint: srcEp, groupid, wasbroadcast: broadcast, data: Buffer.from(data) } }),
         route: (nwk, relays) =>
             raw
                 ? adapter.znp.transport.emit("data", srcRtgFrame(nwk, relays))
@@ -663,7 +664,7 @@ await test("another adapter, or missing methods, only switch features off in cap
     await plugRound(w, 55);
     await w.clock.advance(60_000);
     const [window] = w.windows();
-    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, hops: false, probe: true });
+    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, hops: false, seq: false, wake: false, probe: true });
     assert.equal(window.devices[IEEE.plug].rt.n, 1);
     assert.equal(window.devices[IEEE.plug].rt.queue_max, null);
     assert.equal(window.bridge.clock.state, "unavailable");
@@ -726,7 +727,7 @@ await eachMode("a full window: round trips, failures, retries, queue wait, rx, p
     assert.ok(win.sent_at >= win.t1);
     assert.equal(win.boot, w.clock.epoch + 1000);
     assert.deepEqual(win.config, { background: true, interval: 300 });
-    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, hops: raw, probe: true });
+    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, hops: raw, seq: raw, wake: false, probe: true });
     assert.deepEqual(win.bridge.loop_lag_ms, { p50: 0.4, p99: 3.1, max: 12 });
     assert.deepEqual(win.bridge.clock.state, "learning");
     assert.deepEqual(win.bridge.transport, { n: 0, h: {}, max: null }, "no transport before the clock locks");
@@ -1385,6 +1386,626 @@ await test("stop() cancels every timer, and a probe still in flight finishes wit
     assert.equal(w.clock.timers.length, 0, "a finished probe does not re-arm anything");
     assert.equal(w.windows().length, 0);
     assert.deepEqual(unhandled, []);
+});
+
+/* ------------------------------------------------------------------ wake-up test */
+//
+// The test sits on a live network, so most of what follows is about what it must NOT
+// do. Each hard limit in the contract (Addendum 2) has its own test below.
+
+/** A ZCL frame: frame control, [manufacturer code], TSN, command, two payload bytes. */
+function zcl({ tsn, cmd = 0x0a, fc = 0x18, manufacturer = null, body = [0, 0] }) {
+    const head = manufacturer === null ? [fc] : [fc | 0x04, manufacturer & 0xff, manufacturer >> 8];
+    return [...head, tsn, cmd, ...body];
+}
+
+/** Give a device a herdsman-shaped `read` that goes through the adapter's send path, like the real one. */
+function readable(w, device) {
+    const ask = { calls: [], delay: 466, fail: null, tsn: 0 };
+    const endpoint = device.zh.endpoints[0];
+    endpoint.inputClusters = [0];
+    endpoint.read = async (cluster, attributes, options) => {
+        ask.calls.push({ cluster, attributes, options, at: w.clock.now });
+        w.adapter.script.push(ask.fail ? { delay: ask.delay, error: ask.fail } : { delay: ask.delay, value: { data: 1 } });
+        const frame = { cluster: { ID: 0 }, command: { ID: 0, name: "read" }, header: { transactionSequenceNumber: ++ask.tsn }, payload: [{ attrId: 0 }] };
+        return await w.adapter.sendZclFrameToEndpoint(device.ieeeAddr, device.zh.networkAddress, 1, frame, options.timeout, false, options.disableRecovery);
+    };
+    return ask;
+}
+
+const wakeArm = async (w, body = {}) => {
+    await w.request({ transaction: "w1", action: "wake_probe", ieeeAddr: IEEE.sensor, ...body });
+    return w.responses().at(-1);
+};
+const wakeEvents = (w, transaction = "w1") =>
+    w.responses()
+        .filter((r) => r.transaction === transaction)
+        .map(({ transaction: _ignored, ...rest }) => rest);
+const samples = (w) => wakeEvents(w).filter((e) => e.event === "sample");
+const dones = (w) => wakeEvents(w).filter((e) => e.event === "done");
+/** The sensor says something of its own (a temperature report on cluster 6 by default). */
+const heard = async (w, over = {}) => {
+    w.report(0x2222, { data: zcl({ tsn: 9 }), ...over });
+    await flush(); // let the extension's microtask (the question) run before the clock moves
+};
+const snap = async (w) => {
+    await w.request({ transaction: "f", action: "flush" });
+    return w.windows().at(-1);
+};
+
+await eachMode("wake-up test: arming sends nothing; the device's own report gets ONE read with the safe options, kept apart from round trips", async (raw) => {
+    const w = world({ raw });
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    const armed = await wakeArm(w);
+    assert.deepEqual(armed, { transaction: "w1", event: "armed", ieeeAddr: IEEE.sensor, name: "Hall sensor", count: 3, wait_s: 600 });
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 0, "armed, but nothing is sent");
+    assert.equal(w.adapter.calls.length, 0);
+    const t0 = w.clock.now;
+    await heard(w);
+    await flush();
+    assert.equal(ask.calls.length, 1, "asked in direct reaction, before the clock moved");
+    assert.equal(ask.calls[0].at, t0);
+    assert.equal(ask.calls[0].cluster, "genBasic");
+    assert.deepEqual(ask.calls[0].attributes, ["zclVersion"]);
+    assert.deepEqual(ask.calls[0].options, { disableRecovery: true, sendPolicy: "immediate", timeout: 4000 });
+    await w.clock.advance(1000);
+    assert.deepEqual(wakeEvents(w).at(-1), { event: "sample", index: 1, ok: true, ms: 466, trigger: "0x0006/report" });
+    assert.equal(w.adapter.calls.length, 1);
+    assert.equal(w.adapter.calls[0].ieee, IEEE.sensor, "nothing is ever sent to another device");
+    const win = await snap(w);
+    const dev = win.devices[IEEE.sensor];
+    assert.equal(dev.rt, undefined, "a wake-up answer is not a round trip, so it cannot raise a delivery flag");
+    assert.equal(dev.rx.n, 1);
+    assert.equal(dev.wake.n, 1);
+    assert.equal(dev.wake.fail, 0);
+    assert.equal(dev.wake.max, 466);
+    assert.equal(dev.wake.last, 466);
+    assert.equal(typeof dev.wake.last_at, "number");
+    assert.equal(Object.values(dev.wake.h).reduce((a, b) => a + b, 0), 1);
+    assert.equal(win.caps.wake, true);
+    await w.ext.stop();
+});
+
+await test("wake-up test: only a fresh, unicast message FROM the armed device makes a question", async () => {
+    const w = world({ raw: true });
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await wakeArm(w);
+    for (const nwk of [0x1111, 0x3333, 0x4444]) w.report(nwk, { data: zcl({ tsn: 3 }) }); // other devices
+    await heard(w, { broadcast: 1 });
+    await heard(w, { groupid: 0x0102 });
+    await heard(w, { cluster: 0x0021 }); // Green Power
+    await heard(w, { cluster: 0x0019 }); // OTA
+    for (const cmd of [0x01, 0x04, 0x07, 0x09, 0x0b, 0x0d, 0x10, 0x12, 0x14, 0x16]) await heard(w, { data: zcl({ tsn: 5, cmd }) }); // global responses
+    await heard(w, { data: zcl({ tsn: 5, fc: 0x1a }) }); // reserved frame types
+    await heard(w, { data: zcl({ tsn: 5, fc: 0x1b }) });
+    await heard(w, { data: [0x18, 1] }); // truncated
+    await heard(w, { data: [] });
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 0);
+    assert.equal(w.adapter.calls.length, 0);
+    await w.clock.advance(120_000); // and time passing on its own never asks either
+    assert.equal(ask.calls.length, 0);
+    await heard(w, { data: zcl({ tsn: 6, fc: 0x19, cmd: 0x01 }), cluster: 0x0006 }); // a button press: cluster-specific
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1, "and a real message does ask");
+    assert.equal(samples(w)[0].trigger, "0x0006/command-0x01");
+    await w.ext.stop();
+});
+
+await eachMode("wake-up test: at most 3 questions, at least 20 s apart, then it ends by itself", async (raw) => {
+    const w = world({ raw });
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await wakeArm(w);
+    const t0 = w.clock.now;
+    await heard(w);
+    await w.clock.advance(10_000);
+    await heard(w);
+    await w.clock.advance(9_999); // t0 + 19.999 s
+    await heard(w);
+    await w.clock.advance(0);
+    assert.equal(ask.calls.length, 1, "a message 1 ms too early is not a reason to ask");
+    await w.clock.advance(1); // exactly 20 s after the first question
+    await heard(w);
+    await w.clock.advance(100);
+    assert.equal(ask.calls.length, 2);
+    assert.equal(ask.calls[1].at - ask.calls[0].at, 20_000);
+    assert.equal(ask.calls[0].at, t0);
+    await w.clock.advance(19_899); // 19.999 s after the second question
+    await heard(w);
+    await w.clock.advance(0);
+    assert.equal(ask.calls.length, 2);
+    await w.clock.advance(1);
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 3);
+    assert.equal(dones(w).length, 1);
+    assert.equal(dones(w)[0].reason, "complete");
+    assert.deepEqual(dones(w)[0].results.map((r) => r.index), [1, 2, 3]);
+    await heard(w);
+    await w.clock.advance(60_000);
+    await heard(w);
+    await w.clock.advance(60_000);
+    assert.equal(ask.calls.length, 3, "never a fourth question");
+    assert.equal(dones(w).length, 1);
+    assert.deepEqual([...new Set(w.adapter.calls.map((c) => c.ieee))], [IEEE.sensor]);
+    await w.ext.stop();
+});
+
+await test("wake-up test: `count` is honoured", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    assert.equal((await wakeArm(w, { count: 1 })).count, 1);
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1);
+    assert.equal(dones(w)[0].reason, "complete");
+    assert.equal(dones(w)[0].results.length, 1);
+    await heard(w);
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 1);
+    await w.ext.stop();
+});
+
+await eachMode("wake-up test: the device's answer to our question never triggers another question", async (raw) => {
+    const w = world({ raw });
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await wakeArm(w);
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1);
+    await w.clock.advance(25_000); // well past the 20 s spacing
+    // What a real answer looks like on the air: read response (0x01), default response
+    // (0x0b), and a cluster frame carrying OUR sequence number (1).
+    w.report(0x2222, { data: zcl({ tsn: 1, cmd: 0x01 }), cluster: 0 });
+    w.report(0x2222, { data: zcl({ tsn: 1, cmd: 0x0b }), cluster: 0 });
+    w.report(0x2222, { data: zcl({ tsn: 1, cmd: 0x00, fc: 0x19 }), cluster: 0 });
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1);
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 2, "while the device's own message does");
+    await w.ext.stop();
+});
+
+await test("wake-up test: one question in flight; a silent adapter is cut off after 6 s and its late answer is dropped", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    ask.delay = 100_000; // the adapter answers after 100 s
+    await w.ext.start();
+    await wakeArm(w, { wait_s: 900 });
+    await heard(w);
+    await w.clock.advance(5_999);
+    assert.equal(samples(w).length, 0);
+    await w.clock.advance(1);
+    assert.equal(samples(w).length, 1);
+    assert.equal(samples(w)[0].ok, false);
+    assert.equal(samples(w)[0].error, "no_answer");
+    assert.match(samples(w)[0].message, /Timeout/);
+    await w.clock.advance(20_000); // 26 s: spacing allows another question, but the first read is still outstanding
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1, "never two reads at once");
+    await w.clock.advance(80_000); // the old read finally succeeds
+    assert.equal(samples(w).length, 1, "a late answer adds nothing");
+    ask.delay = 466;
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 2);
+    assert.deepEqual(samples(w).map((s) => [s.index, s.ok]), [[1, false], [2, true]]);
+    await snap(w);
+    const mine = w.windows().map((x) => x.devices[IEEE.sensor]).filter(Boolean);
+    assert.ok(mine.every((d) => d.rt === undefined));
+    assert.equal(mine.reduce((a, d) => a + (d.wake?.n ?? 0), 0), 1);
+    assert.equal(mine.reduce((a, d) => a + (d.wake?.fail ?? 0), 0), 1);
+    await w.ext.stop();
+});
+
+await test("wake-up test: a failed question is not repeated; busy is told apart from silence; no answers end the test early", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await wakeArm(w);
+    ask.delay = 30;
+    ask.fail = new Error("Data request failed with error: 'MAC_NO_ACK' (0xe9)");
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 1);
+    assert.equal(w.adapter.calls.length, 1, "no retry, no second attempt");
+    assert.equal(w.adapter.calls[0].responseAttempt, 0);
+    assert.deepEqual(samples(w)[0], { event: "sample", index: 1, ok: false, error: "no_answer", message: "Data request failed with error: 'MAC_NO_ACK' (0xe9)", trigger: "0x0006/report" });
+    await w.clock.advance(20_000);
+    ask.fail = new Error("Data request failed with error: 'MAC_CHANNEL_ACCESS_FAILURE' (0xe1)");
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(samples(w)[1].error, "other", "a busy radio is not the device's silence");
+    await w.clock.advance(20_000);
+    ask.fail = null;
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(dones(w)[0].reason, "complete", "an answer or a non-silence in between resets the early stop");
+    assert.deepEqual(dones(w)[0].results.map((r) => r.ok), [false, false, true]);
+    const dev = (await snap(w)).devices[IEEE.sensor];
+    assert.equal(dev.rt, undefined);
+    assert.equal(dev.wake.fail, 2);
+    assert.equal(dev.wake.n, 1);
+    await w.ext.stop();
+});
+
+await test("wake-up test: three questions in a row without an answer end it as no_answer", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    ask.delay = 30;
+    ask.fail = new Error("Timeout - 0x00158d00000000b2 - 1 - 0 - 0 - 0 after 4000ms");
+    await w.ext.start();
+    await wakeArm(w);
+    for (let i = 0; i < 3; i++) {
+        await heard(w);
+        await w.clock.advance(20_000);
+    }
+    assert.equal(ask.calls.length, 3);
+    assert.equal(dones(w).length, 1);
+    assert.equal(dones(w)[0].reason, "no_answer");
+    assert.deepEqual(dones(w)[0].results.map((r) => r.error), ["no_answer", "no_answer", "no_answer"]);
+    await heard(w);
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 3);
+    await w.ext.stop();
+});
+
+await test("wake-up test: it ends at the deadline (default 600 s, `wait_s` otherwise) and then nothing is asked", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await wakeArm(w, { wait_s: 60 });
+    await w.clock.advance(59_999);
+    assert.equal(dones(w).length, 0);
+    await w.clock.advance(1);
+    assert.deepEqual(dones(w), [{ event: "done", reason: "deadline", results: [] }]);
+    await heard(w);
+    await w.clock.advance(1000);
+    assert.equal(ask.calls.length, 0);
+    const again = await wakeArm(w, { transaction: "w2" });
+    assert.equal(again.event, "armed");
+    assert.equal(again.wait_s, 600);
+    await w.clock.advance(599_999);
+    assert.equal(dones(w).length, 1, "only the first test has ended");
+    await w.clock.advance(1);
+    assert.equal(w.responses().filter((r) => r.event === "done").length, 2);
+    await w.ext.stop();
+});
+
+await test("wake-up test: cancel ends it, a question in flight is dropped, a new one waits for the adapter to settle", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    ask.delay = 3000;
+    await w.ext.start();
+    await wakeArm(w);
+    await heard(w);
+    await w.clock.advance(1000);
+    await w.request({ transaction: "c1", action: "wake_cancel" });
+    assert.deepEqual(w.responses().at(-1), { transaction: "c1", cancelled: true });
+    assert.deepEqual(dones(w), [{ event: "done", reason: "cancelled", results: [] }]);
+    await w.request({ transaction: "c2", action: "wake_cancel" });
+    assert.deepEqual(w.responses().at(-1), { transaction: "c2", cancelled: false });
+    assert.equal(dones(w).length, 1);
+    assert.match((await wakeArm(w, { transaction: "w2" })).error, /has not finished yet/);
+    await w.clock.advance(3000);
+    assert.equal(samples(w).length, 0, "the answer that arrives after the cancel is dropped");
+    await heard(w);
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 1, "nothing is armed any more");
+    assert.equal((await snap(w)).devices[IEEE.sensor].wake, undefined);
+    assert.equal((await wakeArm(w, { transaction: "w3" })).event, "armed");
+    await w.ext.stop();
+});
+
+await test("wake-up test: stop() ends it and leaves no timer or hook behind", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    ask.delay = 3000;
+    await w.ext.start();
+    await wakeArm(w);
+    await heard(w);
+    await w.clock.advance(500);
+    await w.ext.stop();
+    assert.deepEqual(dones(w), [{ event: "done", reason: "cancelled", results: [] }]);
+    await w.clock.advance(10_000);
+    assert.equal(samples(w).length, 0);
+    assert.equal(w.clock.timers.length, 0);
+    await heard(w);
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 1);
+    assert.equal(w.windows().length, 0);
+    assert.deepEqual(unhandled, []);
+});
+
+await test("wake-up test: a newer copy of the extension retires the old copy's test", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    const a = w.create();
+    await a.start();
+    await wakeArm(w);
+    const bBus = new FakeBus();
+    const b = new Timing(w.zigbee, w.mqtt, {}, () => {}, bBus, () => {}, () => {}, () => {}, { get: () => ({ mqtt: { base_topic: "zigbee2mqtt" } }) }, { info() {}, warning() {}, debug() {}, error() {} }, {
+        now: w.clock.monotonic,
+        wall: w.clock.wall,
+        setTimeout: w.clock.setTimeout,
+        clearTimeout: w.clock.clearTimeout,
+        loopMonitor: () => ({ enable() {}, disable() {}, reset() {}, percentile: () => 0, max: 0 }),
+        startDelayMs: 1e9,
+    });
+    await b.start();
+    assert.deepEqual(dones(w), [{ event: "done", reason: "cancelled", results: [] }]);
+    await heard(w);
+    await w.clock.advance(30_000);
+    assert.equal(ask.calls.length, 0);
+    await b.stop();
+    await a.stop();
+});
+
+await test("wake-up test: the device leaving ends it (leave event, removal event, or gone from the device list)", async () => {
+    for (const how of ["leave", "removed", "housekeeping"]) {
+        const w = world();
+        const ask = readable(w, w.by("Hall sensor"));
+        await w.ext.start();
+        await wakeArm(w);
+        if (how === "leave") await w.bus.emit("leave", { ieeeAddr: IEEE.sensor });
+        else if (how === "removed") await w.bus.emit("removed", { id: IEEE.sensor });
+        else {
+            w.list.splice(w.list.indexOf(w.by("Hall sensor")), 1);
+            await w.clock.advance(60_000);
+        }
+        assert.deepEqual(dones(w), [{ event: "done", reason: "left", results: [] }], how);
+        await heard(w);
+        await w.clock.advance(1000);
+        assert.equal(ask.calls.length, 0, how);
+        await w.ext.stop();
+    }
+});
+
+await test("wake-up test: only end devices, only one at a time, with plain refusals; nothing is sent for a refusal", async () => {
+    const w = world();
+    const ask = readable(w, w.by("Hall sensor"));
+    const more = (name, ieee, nwk, opts = {}) => {
+        const d = makeDevice(w.adapter, { ieee, nwk, name, type: "EndDevice", powerSource: "Battery", ...opts });
+        w.list.push(d);
+        return d;
+    };
+    readable(w, more("Second sensor", "0x00158d00000000e5", 0x5555));
+    readable(w, more("Off sensor", "0x00158d00000000e6", 0x5556, { disabled: true }));
+    readable(w, more("New sensor", "0x00158d00000000e7", 0x5557, { interviewed: false }));
+    more("Mute sensor", "0x00158d00000000e8", 0x5558); // no `read` on its endpoint
+    await w.ext.start();
+    const refused = async (body) => {
+        const reply = await wakeArm(w, body);
+        assert.equal(reply.event, undefined, JSON.stringify(body));
+        return reply.error;
+    };
+    assert.match(await refused({ ieeeAddr: IEEE.plug }), /Kitchen plug is mains powered and always awake \(Router\); use the normal probe instead/);
+    assert.match(await refused({ ieeeAddr: IEEE.coordinator }), /coordinator/);
+    assert.match(await refused({ ieeeAddr: "0x00158d00000000ff" }), /not a known device/);
+    assert.match(await refused({ ieeeAddr: "nope" }), /not an ieee address/);
+    assert.equal(await refused({ ieeeAddr: "0x00158d00000000e6" }), "Off sensor is disabled");
+    assert.equal(await refused({ ieeeAddr: "0x00158d00000000e7" }), "New sensor has not been interviewed");
+    assert.match(await refused({ ieeeAddr: "0x00158d00000000e8" }), /cannot be asked on this adapter/);
+    for (const count of [0, 4, 1.5, "2", null, -1]) assert.match(await refused({ count }), /count must be a whole number from 1 to 3/, `count ${count}`);
+    for (const wait_s of [59, 59.9, 901, "600", null, 0, -5]) assert.match(await refused({ wait_s }), /wait_s must be a number of seconds from 60 to 900/, `wait_s ${wait_s}`);
+    await heard(w);
+    await w.clock.advance(60_000);
+    assert.equal(ask.calls.length, 0, "no refusal armed anything");
+    assert.equal(w.adapter.calls.length, 0);
+    // The accepted edges.
+    assert.equal((await wakeArm(w, { wait_s: 60, count: 1 })).event, "armed");
+    assert.match(await refused({ ieeeAddr: "0x00158d00000000e5", transaction: "w2" }), /Hall sensor is already being tested; only one battery device can be tested at a time/);
+    assert.match(await refused({ transaction: "w3" }), /already being tested/);
+    await w.request({ action: "wake_cancel" });
+    assert.equal((await wakeArm(w, { wait_s: 900, count: 3 })).wait_s, 900);
+    await w.ext.stop();
+});
+
+await test("wake-up test: background probing of mains devices is paused while it is armed, and resumes after", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    readable(w, w.by("Hall sensor"));
+    await w.ext.start();
+    await w.clock.advance(500); // before the first background tick
+    await wakeArm(w, { wait_s: 900 });
+    await w.clock.advance(600_000);
+    assert.equal(conc.log.length, 0, "no background ping while armed");
+    await w.request({ transaction: "c1", action: "wake_cancel" });
+    await w.clock.advance(300_000);
+    assert.ok(conc.log.length >= 3, "background probing is back");
+    await w.ext.stop();
+});
+
+await test("wake-up test: windows carry `wake` only for a device that has some, and caps.wake says whether it is possible", async () => {
+    const w = world();
+    await w.ext.start();
+    await heard(w);
+    const win = await snap(w);
+    assert.equal(win.caps.wake, false, "no device can be read");
+    assert.equal(win.devices[IEEE.sensor].wake, undefined);
+    assert.equal((await wakeArm(w)).error, "Hall sensor cannot be asked on this adapter");
+    readable(w, w.by("Hall sensor")); // a readable device appears after the start
+    assert.equal((await snap(w)).caps.wake, true);
+    await w.ext.stop();
+});
+
+/* ------------------------------------------------------------------ report numbering */
+
+const feed = (w, nwk, tsns, over = {}) => {
+    for (const tsn of tsns) w.report(nwk, { data: zcl({ tsn }), ...over });
+};
+/** Everything counted for a device over all published windows plus the open one. */
+const seqTotal = async (w, ieee = IEEE.sensor) => {
+    await w.request({ transaction: "f", action: "flush" });
+    const total = { ok: 0, repeat: 0, gap: 0, missed: 0, other: 0 };
+    for (const win of w.windows()) for (const [k, v] of Object.entries(win.devices[ieee]?.rx?.seq ?? {})) total[k] += v;
+    return total;
+};
+
+await test("report numbering: a clean counter with one gap", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [10, 11, 12, 13, 14, 15, 18, 19, 20]);
+    assert.deepEqual(await seqTotal(w), { ok: 7, repeat: 0, gap: 1, missed: 2, other: 0 });
+    const win = w.windows().at(-1);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 9, "rx.n still counts every frame");
+    assert.equal(win.caps.seq, true);
+    await w.ext.stop();
+});
+
+await test("report numbering: the counter wraps from 255 to 0", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [253, 254, 255, 0, 1, 3]);
+    assert.deepEqual(await seqTotal(w), { ok: 4, repeat: 0, gap: 1, missed: 1, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: a repeated frame is a repeat, not a gap, and does not move the counter", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [5, 6, 6, 7, 7, 7, 8]);
+    assert.deepEqual(await seqTotal(w), { ok: 3, repeat: 3, gap: 0, missed: 0, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: a gap of 16 is lost frames, 17 or a step back is another counter", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [10, 26]); // +16: 15 missed
+    feed(w, 0x2222, [43]); // +17
+    feed(w, 0x2222, [42]); // -1
+    assert.deepEqual(await seqTotal(w), { ok: 0, repeat: 0, gap: 1, missed: 15, other: 2 });
+    await w.ext.stop();
+});
+
+await test("report numbering: a device whose numbers are random shows up as `other`, not as missed frames", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    const rng = mulberry32(7);
+    feed(w, 0x2222, Array.from({ length: 200 }, () => Math.floor(rng() * 256)));
+    const c = await seqTotal(w);
+    assert.equal(c.ok + c.repeat + c.gap + c.other, 199);
+    assert.ok(c.other >= 150 && c.ok <= 5, JSON.stringify(c));
+    await w.ext.stop();
+});
+
+await test("report numbering: a restarted device (counter jumps back) is one `other`, then counts on", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 3, 4, 5]);
+    assert.deepEqual(await seqTotal(w), { ok: 12, repeat: 0, gap: 0, missed: 0, other: 1 });
+    await w.ext.stop();
+});
+
+await test("report numbering: two endpoints of one device count independently", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    for (const [ep, tsn] of [[1, 10], [2, 100], [1, 11], [2, 101], [1, 12], [2, 103]]) w.report(0x2222, { srcEp: ep, data: zcl({ tsn }) });
+    assert.deepEqual(await seqTotal(w), { ok: 3, repeat: 0, gap: 1, missed: 1, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: at most 16 endpoints per device are followed", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    for (let ep = 1; ep <= 20; ep++) w.report(0x2222, { srcEp: ep, data: zcl({ tsn: 1 }) });
+    for (let ep = 1; ep <= 20; ep++) w.report(0x2222, { srcEp: ep, data: zcl({ tsn: 2 }) });
+    assert.equal((await seqTotal(w)).ok, 16);
+    await w.ext.stop();
+});
+
+await test("report numbering: manufacturer-specific frames carry the TSN after the 2-byte code", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    // 0x115f has a low byte of 0x5f: reading the TSN from the wrong place would give 95.
+    for (const [tsn, manufacturer] of [[10, null], [11, 0x115f], [12, null], [13, 0x1234], [14, 0x115f]]) w.report(0x2222, { data: zcl({ tsn, manufacturer }) });
+    assert.deepEqual(await seqTotal(w), { ok: 4, repeat: 0, gap: 0, missed: 0, other: 0 });
+    w.report(0x2222, { data: [0x1c, 0x5f, 0x11, 15] }); // truncated: no command byte, so not a frame we can use
+    assert.deepEqual(await seqTotal(w), { ok: 4, repeat: 0, gap: 0, missed: 0, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: the first frame, and the first after 30 minutes of silence, only seed the counter", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [10]);
+    assert.equal((await seqTotal(w)).ok, 0);
+    assert.equal(w.windows().at(-1).devices[IEEE.sensor].rx.seq, undefined, "a window with nothing counted has no `seq`");
+    await w.clock.advance(29 * 60_000);
+    feed(w, 0x2222, [11]); // 29 minutes: still the same counter
+    await w.clock.advance(31 * 60_000);
+    feed(w, 0x2222, [200]); // 31 minutes: a new start, not 189 lost frames
+    feed(w, 0x2222, [201]);
+    assert.deepEqual(await seqTotal(w), { ok: 2, repeat: 0, gap: 0, missed: 0, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: broadcasts, group frames, Green Power and truncated frames are not counted", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [10]);
+    feed(w, 0x2222, [99], { broadcast: 1 });
+    feed(w, 0x2222, [98], { groupid: 5 });
+    feed(w, 0x2222, [97], { cluster: 0x0021 });
+    w.report(0x2222, { data: [0x18, 1] });
+    w.report(0x2222, { data: zcl({ tsn: 96, fc: 0x1a }) });
+    feed(w, 0x2222, [11]);
+    assert.deepEqual(await seqTotal(w), { ok: 1, repeat: 0, gap: 0, missed: 0, other: 0 });
+    assert.equal(w.windows().at(-1).devices[IEEE.sensor].rx.n, 7, "every frame still counts as received");
+    await w.ext.stop();
+});
+
+await test("report numbering: answers to requests (global responses) are not counted, but a device's write-without-response is", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    feed(w, 0x2222, [10]);
+    for (const cmd of [0x01, 0x04, 0x07, 0x09, 0x0b, 0x0d, 0x10, 0x12, 0x14, 0x16]) w.report(0x2222, { data: zcl({ tsn: 200, cmd }) });
+    feed(w, 0x2222, [11]);
+    w.report(0x2222, { data: zcl({ tsn: 12, cmd: 0x05 }) });
+    feed(w, 0x2222, [13]);
+    assert.deepEqual(await seqTotal(w), { ok: 3, repeat: 0, gap: 0, missed: 0, other: 0 });
+    await w.ext.stop();
+});
+
+await test("report numbering: a cluster frame that answers OUR request carries our TSN and is skipped, once, for 30 s", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    const plug = w.by("Kitchen plug");
+    const frame = (tsn) => ({ cluster: { ID: 6 }, command: { ID: 2, name: "toggle" }, header: { transactionSequenceNumber: tsn }, payload: [] });
+    const answer = (tsn) => w.report(0x1111, { data: zcl({ tsn, cmd: 0x00, fc: 0x19 }), cluster: 6 });
+    feed(w, 0x1111, [10]);
+    await w.send(plug, [{ delay: 30, value: { data: 1 } }], { frame: frame(77) });
+    answer(77);
+    feed(w, 0x1111, [11]);
+    assert.deepEqual(await seqTotal(w, IEEE.plug), { ok: 1, repeat: 0, gap: 0, missed: 0, other: 0 });
+    answer(77); // the same number again is not ours any more
+    assert.equal((await seqTotal(w, IEEE.plug)).other, 1);
+    await w.send(plug, [{ delay: 30, value: { data: 1 } }], { frame: frame(90) });
+    await w.clock.advance(31_000);
+    answer(90); // too late to be an answer (77 -> 90 is a gap)
+    const c = await seqTotal(w, IEEE.plug);
+    assert.equal(c.other + c.gap, 2);
+    await w.ext.stop();
+});
+
+await test("report numbering: without the raw stream nothing is counted and caps.seq is false", async () => {
+    const w = world({ raw: false });
+    await w.ext.start();
+    feed(w, 0x2222, [10, 11, 12]);
+    const win = await snap(w);
+    assert.equal(win.caps.seq, false);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 3);
+    assert.equal(win.devices[IEEE.sensor].rx.seq, undefined);
+    await w.ext.stop();
 });
 
 console.log(failures ? `\n${failures} TEST(S) FAILED` : "\nALL TESTS PASSED");

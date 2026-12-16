@@ -25,6 +25,10 @@ from .const import (
     DOMAIN,
     LATENCY_DEFAULT_WINDOW,
     LATENCY_WINDOWS,
+    LATENCY_WAKE_COUNT_MAX,
+    LATENCY_WAKE_WAIT_DEFAULT,
+    LATENCY_WAKE_WAIT_MAX,
+    LATENCY_WAKE_WAIT_MIN,
     OTA_ACCEPT_WINDOW,
     REQUEST_TIMEOUT,
     SIGNAL_DEVICE_LIST,
@@ -80,6 +84,8 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         ws_latency_probe,
         ws_latency_config,
         ws_latency_subscribe,
+        ws_latency_wake_test,
+        ws_latency_wake_cancel,
         ws_energy_scan_run,
         ws_energy_scan_status,
         ws_energy_scan_list,
@@ -581,6 +587,66 @@ async def ws_latency_subscribe(hass, connection, msg, data) -> None:
         hass, SIGNAL_LATENCY, _forward
     )
     connection.send_result(msg["id"])
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "z2m/latency/wake_test",
+        vol.Required("device"): str,
+        vol.Optional("count", default=LATENCY_WAKE_COUNT_MAX): vol.All(
+            int, vol.Range(min=1, max=LATENCY_WAKE_COUNT_MAX)
+        ),
+        vol.Optional("wait_s", default=LATENCY_WAKE_WAIT_DEFAULT): vol.All(
+            int, vol.Range(min=LATENCY_WAKE_WAIT_MIN, max=LATENCY_WAKE_WAIT_MAX)
+        ),
+    }
+)
+@websocket_api.async_response
+@_guard
+async def ws_latency_wake_test(hass, connection, msg, data) -> None:
+    """Test how a battery device answers when it wakes up. A subscription.
+
+    Arming sends nothing to the device; the extension asks it a question (at most
+    `count`, 20 s apart) only in reaction to the device's own messages, so the events
+    come minutes apart. They are forwarded as they arrive: `{"type": "armed"}` first,
+    then one `{"type": "sample", ...}` per question, then a single `{"type": "done",
+    "reason": ..., "results": [...]}`. If the extension goes silent a final
+    `{"type": "error", "message": ...}` ends the stream instead. A refusal (a mains
+    device, another test already armed, ...) is a websocket error with the plain reason.
+    Unsubscribing, or the connection closing, cancels the test.
+    """
+    test = await data.latency.async_wake_start(msg["device"], msg["count"], msg["wait_s"])
+
+    async def _forward() -> None:
+        try:
+            async for event in test.events():
+                connection.send_message(websocket_api.event_message(msg["id"], event))
+        except LatencyError as err:
+            connection.send_message(
+                websocket_api.event_message(msg["id"], {"type": "error", "message": str(err)})
+            )
+
+    task = hass.async_create_background_task(_forward(), "z2m latency wake-up test")
+
+    @callback
+    def _unsubscribe() -> None:
+        task.cancel()
+        if not test.finished:
+            hass.async_create_task(test.cancel(), "z2m latency wake-up cancel")
+
+    connection.subscriptions[msg["id"]] = _unsubscribe
+    connection.send_result(msg["id"])
+    connection.send_message(websocket_api.event_message(msg["id"], test.armed))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "z2m/latency/wake_cancel"})
+@websocket_api.async_response
+@_guard
+async def ws_latency_wake_cancel(hass, connection, msg, data) -> None:
+    """Cancel whatever wake-up test is armed (`cancelled` is false if none was)."""
+    connection.send_result(msg["id"], await data.latency.async_wake_cancel())
 
 
 # ------------------------------------------------------------------ energy scan

@@ -35,6 +35,9 @@ from custom_components.z2m.latency import (
     percentile,
 )
 
+# Observations that are normal on their own: listed in `notes`, never in `flags`.
+NOTES = ("route_unstable", "path_varies", "far")
+
 INTEGRATION = Path(__file__).parent.parent / "custom_components" / "z2m"
 BASE = "zigbee2mqtt"
 
@@ -68,6 +71,8 @@ CAPS = {
     "routes": True,
     "hops": True,
     "probe": True,
+    "seq": True,
+    "wake": True,
 }
 
 
@@ -106,6 +111,32 @@ def rt(
         "probes": probes,
         "unconfirmed": 0,
         "queue_max": queue_max,
+    }
+
+
+def rx_seq(**counts: int) -> dict:
+    """An `rx` block that carries report numbering (`ok`, `repeat`, `gap`, `missed`, `other`)."""
+    seq = {"ok": 0, "repeat": 0, "gap": 0, "missed": 0, "other": 0, **counts}
+    heard = seq["ok"] + seq["repeat"] + seq["gap"] + seq["other"] + 1
+    return {"n": heard, "lqi": 120, "transport": None, "proc": None, "seq": seq}
+
+
+def wake(
+    counts: dict[int, int],
+    maximum: float | None,
+    *,
+    fail: int = 0,
+    last: float | None = None,
+    last_at: int | None = None,
+) -> dict:
+    """A battery device's wake-up test block, as the extension publishes it."""
+    return {
+        "n": sum(counts.values()),
+        "h": {str(k): v for k, v in counts.items()},
+        "max": maximum,
+        "last": maximum if last is None else last,
+        "last_at": last_at,
+        "fail": fail,
     }
 
 
@@ -256,9 +287,10 @@ def test_over_the_last_bound_the_exact_maximum_is_the_only_upper_end() -> None:
         ("a sixth needed a retry", {"rt": rt({1: 6}, 10.0, retried=1)}, []),
         ("failing replaces unreliable", {"rt": rt({1: 2}, 10.0, fail=2, retried=3)}, ["failing"]),
         # Routing
-        ("three route changes in the window", {"route": route([], changes=3)}, ["route_unstable"]),
-        ("two are fine", {"route": route([], changes=2)}, []),
-        ("three discoveries count too", {"route": route([], discoveries=3)}, ["route_unstable"]),
+        ("twenty route changes in an hour", {"route": route([], changes=20)}, ["route_unstable"]),
+        ("nineteen are fine", {"route": route([], changes=19)}, []),
+        ("ten is what a healthy mesh does", {"route": route([], changes=10)}, []),
+        ("twenty discoveries count too", {"route": route([], discoveries=20)}, ["route_unstable"]),
         # Zigbee2MQTT sitting on a report before publishing it
         (
             "held back at the line",
@@ -298,7 +330,7 @@ def test_over_the_last_bound_the_exact_maximum_is_the_only_upper_end() -> None:
         # Several at once, listed most important first
         (
             "slow, unreliable and unstable together",
-            {"rt": rt({10: 5}, 500.0, fail=1), "route": route([], changes=3)},
+            {"rt": rt({10: 5}, 500.0, fail=1), "route": route([], changes=20)},
             ["slow", "unreliable", "route_unstable"],
         ),
     ],
@@ -306,7 +338,20 @@ def test_over_the_last_bound_the_exact_maximum_is_the_only_upper_end() -> None:
 def test_a_device_flag_appears_at_its_threshold_and_not_just_below(
     engine: Z2MLatency, clock: Clock, label: str, entry: dict, flags: list[str]
 ) -> None:
-    assert plug_view(engine, clock, entry)["flags"] == flags, label
+    view = plug_view(engine, clock, entry)
+    # `far`, `path_varies` and `route_unstable` are notes: normal on their own.
+    assert view["flags"] == [f for f in flags if f not in NOTES], label
+    assert view["notes"] == [f for f in flags if f in NOTES], label
+
+
+def test_a_healthy_mesh_that_alternates_between_two_relays_needs_nobody(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    """Live pattern: 52/48 between two relays and 10 route changes in an hour."""
+    entry = {"rx": rx_hops({2: 25}, {RELAY: 26, FAR: 24}), "route": route([RELAY], changes=10)}
+    view = plug_view(engine, clock, entry)
+    assert view["flags"] == []
+    assert view["notes"] == ["path_varies"]
 
 
 def test_a_device_behind_a_bad_relay_is_flagged_with_the_relay_named(
@@ -885,9 +930,11 @@ def test_a_device_with_nothing_in_the_window_still_answers(
 
     assert engine.device_report(SENSOR, "24h", now=clock.now) == {
         "flags": [],
+        "notes": [],
         "via": None,
         "rt": None,
         "rx": None,
+        "wake": None,
         "route": None,
         "series": [],
         "rx_series": [],
@@ -945,7 +992,8 @@ async def test_hop_counts_survive_a_restart_and_merge_into_the_restored_hour(
         "dist": {"2": 5, "4": 12},
         "assumed": True,
     }
-    assert view["flags"] == ["far"]
+    assert view["flags"] == []
+    assert view["notes"] == ["far"]
 
     deliver(reloaded, clock, window(NOON + 60, {PLUG: {"rx": rx_hops({4: 3}, {RELAY: 3})}}, boot="boot-2"))
     again = reloaded.report("24h", now=clock.now)["devices"][PLUG]["rx"]
@@ -1383,6 +1431,8 @@ async def test_reading_is_open_to_everyone_but_probing_and_configuring_need_an_a
         (
             {"type": "z2m/latency/probe", "device": PLUG},
             {"type": "z2m/latency/config", "background": False},
+            {"type": "z2m/latency/wake_test", "device": SENSOR},
+            {"type": "z2m/latency/wake_cancel"},
         ),
         start=10,
     ):
@@ -1629,3 +1679,463 @@ async def test_the_map_extension_being_refused_does_not_stop_response_times(
     data = hass.data[DOMAIN][loaded.entry_id]
     assert data.stream_ready is False
     assert data.latency.installed is True
+
+
+# ------------------------------------------------------------- report numbering
+
+
+def reports(ok=0, repeat=0, gap=0, missed=0, other=0):
+    return rx_seq(ok=ok, repeat=repeat, gap=gap, missed=missed, other=other)
+
+
+def _reports_block(counted, missed, pct, repeats, reliable):
+    return {
+        "counted": counted,
+        "missed": missed,
+        "missed_pct": pct,
+        "repeats": repeats,
+        "reliable": reliable,
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "seq", "block", "flags"),
+    [
+        # The count is trusted from 50 counted frames, nine in ten of them following on.
+        ("49 counted is too few to trust", {"ok": 49}, _reports_block(49, None, None, 0, False), []),
+        ("50 counted is enough", {"ok": 50}, _reports_block(50, 0, 0.0, 0, True), []),
+        ("nine in ten following on is enough", {"ok": 90, "other": 10}, _reports_block(100, 0, 0.0, 0, True), []),
+        ("just under nine in ten is not", {"ok": 89, "other": 11}, _reports_block(100, None, None, 0, False), []),
+        ("repeats are counted and shown", {"ok": 45, "repeat": 5}, _reports_block(50, 0, 0.0, 5, True), []),
+        # `losing_reports`: trusted, at least 3 missed, at least 2 % of what the device sent.
+        (
+            "three missed in a trusted count",
+            {"ok": 49, "gap": 1, "missed": 3},
+            _reports_block(50, 3, 5.7, 0, True),
+            ["losing_reports"],
+        ),
+        (
+            "two missed is not enough",
+            {"ok": 49, "gap": 1, "missed": 2},
+            _reports_block(50, 2, 3.8, 0, True),
+            [],
+        ),
+        (
+            "exactly 2 %",
+            {"ok": 146, "gap": 1, "missed": 3},
+            _reports_block(147, 3, 2.0, 0, True),
+            ["losing_reports"],
+        ),
+        (
+            "just under 2 % (shown rounded, judged exactly)",
+            {"ok": 147, "gap": 1, "missed": 3},
+            _reports_block(148, 3, 2.0, 0, True),
+            [],
+        ),
+        (
+            "a counter that is not a plain one never raises the flag, however much it seems to miss",
+            {"ok": 40, "gap": 10, "other": 30, "missed": 50},
+            _reports_block(80, None, None, 0, False),
+            [],
+        ),
+        (
+            "the share is of frames sent: counted plus missed",
+            {"ok": 96, "gap": 4, "missed": 12},
+            _reports_block(100, 12, 10.7, 0, True),
+            ["losing_reports"],
+        ),
+    ],
+)
+def test_report_numbering_is_only_believed_for_a_plain_counter_and_the_flag_needs_a_clear_loss(
+    engine: Z2MLatency, clock: Clock, label: str, seq: dict, block: dict, flags: list[str]
+) -> None:
+    view = plug_view(engine, clock, {"rx": reports(**seq)})
+
+    assert view["rx"]["reports"] == block, label
+    assert view["flags"] == flags, label
+
+
+def test_no_numbering_data_means_no_reports_block_and_no_flag(engine: Z2MLatency, clock: Clock) -> None:
+    assert plug_view(engine, clock, {"rx": rx_hops({1: 80})})["rx"]["reports"] is None
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"rx": reports()}}))
+    view = engine.report("24h", now=clock.now)["devices"][PLUG]
+    assert view["rx"]["reports"] is None
+    assert "losing_reports" not in view["flags"]
+
+
+def test_losing_reports_is_listed_after_unreliable_and_notes_are_kept_apart(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {
+        "rt": rt({10: 5}, 500.0, fail=1),
+        "rx": {**reports(ok=49, gap=1, missed=3), **{"hops": {"4": 60}, "via": {RELAY: 30, FAR: 30}}},
+        "route": route([], changes=20),
+    }
+    view = plug_view(engine, clock, entry)
+    assert view["flags"] == ["slow", "unreliable", "losing_reports"]
+    assert view["notes"] == ["route_unstable", "path_varies", "far"]
+
+
+def test_report_counts_add_up_across_windows_and_the_trust_is_judged_on_the_chosen_window(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON - 7200, {PLUG: {"rx": reports(ok=30)}}))
+    deliver(engine, clock, window(NOON, {PLUG: {"rx": reports(ok=29, gap=1, missed=5)}}))
+
+    last_hour = engine.report("1h", now=clock.now)["devices"][PLUG]
+    assert last_hour["rx"]["reports"] == _reports_block(30, None, None, 0, False)
+    assert last_hour["flags"] == []
+
+    for span in ("24h", "7d", "14d"):
+        both = engine.report(span, now=clock.now)["devices"][PLUG]
+        assert both["rx"]["reports"] == _reports_block(60, 5, 7.7, 0, True), span
+        assert both["flags"] == ["losing_reports"], span
+
+    detail = engine.device_report(PLUG, "24h", now=clock.now)
+    assert detail["rx"]["reports"]["counted"] == 60
+    assert detail["flags"] == ["losing_reports"]
+
+
+def test_garbage_in_the_numbering_fields_is_ignored(engine: Z2MLatency, clock: Clock) -> None:
+    messy = reports(ok=60)
+    messy["seq"].update({"repeat": -3, "gap": "many", "missed": True, "other": 2.9})
+    view = plug_view(engine, clock, {"rx": messy})
+    assert view["rx"]["reports"] == _reports_block(62, 0, 0.0, 0, True)
+    broken = plug_view(engine, clock, {"rx": {**reports(), "seq": "nonsense"}})
+    assert broken["rx"]["reports"] is not None  # the earlier window still counts
+
+
+async def test_report_numbering_and_wake_results_survive_a_restart_and_old_history_still_loads(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {"rx": reports(ok=49, gap=1, missed=3), "wake": wake({10: 2}, 480.0, fail=1, last_at=NOON * 1000)}
+    deliver(engine, clock, window(NOON, {PLUG: entry}))
+    await engine.async_flush()
+
+    reloaded = Z2MLatency(hass, BASE, lambda: DEVICES)
+    reloaded._time = clock
+    await reloaded.async_load()
+    view = reloaded.report("24h", now=clock.now)["devices"][PLUG]
+    assert view["rx"]["reports"] == _reports_block(50, 3, 5.7, 0, True)
+    assert view["wake"]["n"] == 2
+    assert view["wake"]["fail"] == 1
+
+    deliver(reloaded, clock, window(NOON + 60, {PLUG: entry}, boot="boot-2"))
+    again = reloaded.report("24h", now=clock.now)["devices"][PLUG]
+    assert again["rx"]["reports"]["counted"] == 100
+    assert again["wake"]["n"] == 4
+    assert len(reloaded.hourly) == 1
+
+    # History saved before either existed: no `seq` in `rx`, no `wake` in the device entry.
+    saved = hass_storage["z2m.latency"]["data"]
+    for tier in ("hourly", "daily"):
+        for bucket in saved[tier].values():
+            del bucket["dev"][PLUG]["rx"]["seq"]
+            del bucket["dev"][PLUG]["wake"]
+    old = Z2MLatency(hass, BASE, lambda: DEVICES)
+    old._time = clock
+    await old.async_load()
+    quiet = old.report("24h", now=clock.now)["devices"][PLUG]
+    assert quiet["rx"]["reports"] is None
+    assert quiet["wake"] is None
+    assert quiet["rx"]["n"] > 0
+
+    deliver(old, clock, window(NOON + 120, {PLUG: entry}, boot="boot-3"))
+    fresh = old.report("24h", now=clock.now)["devices"][PLUG]
+    assert fresh["rx"]["reports"] == _reports_block(50, 3, 5.7, 0, True)
+    assert fresh["wake"]["n"] == 2
+
+
+# ---------------------------------------------------------------- wake-up results
+
+
+def test_wake_up_results_are_shown_but_never_judged(engine: Z2MLatency, clock: Clock) -> None:
+    # A battery device that never answers its wake-up questions ...
+    view = plug_view(engine, clock, {"wake": wake({10: 5}, 500.0, fail=50, last=480.0, last_at=NOON * 1000 - 5000)})
+    assert view["wake"] == {"n": 5, "fail": 50, "p50": 400.0, "max": 500.0, "last": 480.0, "last_at": NOON - 5.0}
+    assert view["flags"] == [], "wake-up answers can never raise slow, failing or unreliable"
+    assert view["rt"] is None
+
+
+def test_wake_up_results_stay_apart_from_round_trips(engine: Z2MLatency, clock: Clock) -> None:
+    """A healthy round trip next to a wake-up test that failed every time: two separate blocks."""
+    both = plug_view(engine, clock, {"rt": rt({1: 20}, 9.0), "wake": wake({12: 3}, 1200.0, fail=9)})
+    assert both["flags"] == []
+    assert both["rt"]["n"] == 20
+    assert both["rt"]["fail"] == 0
+    assert both["wake"]["fail"] == 9
+
+
+def test_an_empty_wake_block_is_not_a_result(engine: Z2MLatency, clock: Clock) -> None:
+    assert plug_view(engine, clock, {"wake": wake({}, None)})["wake"] is None
+    assert plug_view(engine, clock, {"rt": rt({1: 3}, 4.0)}, boot="boot-2")["wake"] is None
+
+
+def test_wake_up_results_add_up_across_windows_keeping_the_newest_last_and_the_largest_max(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON - 7200, {PLUG: {"wake": wake({10: 2}, 480.0, last=470.0, last_at=(NOON - 7200) * 1000)}}))
+    deliver(engine, clock, window(NOON, {PLUG: {"wake": wake({11: 1}, 650.0, fail=2, last=650.0, last_at=NOON * 1000)}}))
+
+    for span in ("24h", "7d", "14d"):
+        view = engine.report(span, now=clock.now)["devices"][PLUG]["wake"]
+        assert view["n"] == 3, span
+        assert view["fail"] == 2, span
+        assert view["max"] == 650.0, span
+        assert view["last"] == 650.0, span
+    assert engine.report("1h", now=clock.now)["devices"][PLUG]["wake"]["n"] == 1
+    assert engine.device_report(PLUG, "24h", now=clock.now)["wake"]["n"] == 3
+
+
+# ------------------------------------------------------------ the wake-up command
+
+WAKE_TOPIC = "bridge/request/z2m_timing"
+
+
+def ready(hass: HomeAssistant, loaded: MockConfigEntry, **caps) -> Z2MLatency:
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+    engine.caps = {**CAPS, **caps}
+    return engine
+
+
+def timing_requests(mqtt, action: str | None = None) -> list[dict]:
+    found = [
+        json.loads(call.args[1])
+        for call in mqtt.async_publish.call_args_list
+        if call.args[0] == f"{BASE}/{WAKE_TOPIC}"
+    ]
+    return [r for r in found if action is None or r.get("action") == action]
+
+
+ARMED = {"event": "armed", "ieeeAddr": SENSOR, "name": "Door sensor", "count": 2, "wait_s": 120}
+
+
+async def start_wake_test(hass, client, mqtt, number: int = 1, **message) -> dict:
+    """Send `z2m/latency/wake_test` for the Door sensor and return the request the extension got."""
+    await client.send_json({"id": number, "type": "z2m/latency/wake_test", "device": "Door sensor", **message})
+    return await published(mqtt, WAKE_TOPIC)
+
+
+async def test_a_wake_up_test_forwards_what_the_extension_reports_and_ends_after_done(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+
+    request = await start_wake_test(hass, client, mqtt, count=2, wait_s=120)
+    assert request["action"] == "wake_probe"
+    assert request["ieeeAddr"] == SENSOR
+    assert request["count"] == 2
+    assert request["wait_s"] == 120
+    reply(hass, request["transaction"], **ARMED)
+
+    started = await client.receive_json()
+    assert started["id"] == 1 and started["type"] == "result" and started["success"], started
+    armed = await client.receive_json()
+    assert armed == {
+        "id": 1,
+        "type": "event",
+        "event": {"type": "armed", "ieeeAddr": SENSOR, "name": "Door sensor", "count": 2, "wait_s": 120},
+    }
+
+    sample = {"index": 1, "ok": True, "ms": 466.0, "trigger": "0x0006/report"}
+    reply(hass, request["transaction"], event="sample", **sample)
+    assert (await client.receive_json())["event"] == {"type": "sample", **sample}
+
+    failed = {"index": 2, "ok": False, "error": "no_answer", "message": "Timeout", "trigger": "0x0402/report"}
+    reply(hass, request["transaction"], event="sample", **failed)
+    assert (await client.receive_json())["event"] == {"type": "sample", **failed}
+
+    reply(hass, request["transaction"], event="done", reason="complete", results=[{**sample}, {**failed}])
+    done = await client.receive_json()
+    assert done["event"] == {"type": "done", "reason": "complete", "results": [sample, failed]}
+    assert "transaction" not in done["event"]
+    await settle()
+    assert engine._streams == {}
+
+    # The test is over: letting go of the subscription cancels nothing.
+    await client.send_json({"id": 2, "type": "unsubscribe_events", "subscription": 1})
+    assert (await client.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert timing_requests(mqtt, "wake_cancel") == []
+
+
+async def test_a_wake_up_test_the_extension_refuses_is_an_error_in_its_own_words(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+
+    request = await start_wake_test(hass, client, mqtt)
+    assert request["count"] == 3
+    assert request["wait_s"] == 600, "the defaults are the extension's own"
+    message = "Kitchen plug is mains powered and always awake (Router); use the normal probe instead"
+    reply(hass, request["transaction"], error=message)
+    answer = await client.receive_json()
+
+    assert answer["success"] is False
+    assert answer["error"] == {"code": "z2m_error", "message": message}
+    assert engine._streams == {}
+    assert timing_requests(mqtt, "wake_cancel") == []
+
+
+async def test_letting_go_of_a_wake_up_test_cancels_it_and_a_late_message_is_ignored(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+    request = await start_wake_test(hass, client, mqtt)
+    reply(hass, request["transaction"], **ARMED)
+    await client.receive_json()  # result
+    await client.receive_json()  # armed
+
+    await client.send_json({"id": 2, "type": "unsubscribe_events", "subscription": 1})
+    assert (await client.receive_json())["success"]
+    cancel = await published(mqtt, WAKE_TOPIC, 1)
+    assert cancel["action"] == "wake_cancel"
+    assert cancel["transaction"] != request["transaction"]
+    reply(hass, cancel["transaction"], cancelled=True)
+    await settle()
+    assert engine._streams == {}
+    assert engine._waiters == {}
+
+    # What the extension still says about the old test goes nowhere.
+    reply(hass, request["transaction"], event="done", reason="cancelled", results=[])
+    await hass.async_block_till_done()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            await client.receive_json()
+
+
+async def test_wake_cancel_asks_the_extension_and_says_whether_anything_was_armed(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    ready(hass, loaded)
+
+    for number, armed in ((1, True), (2, False)):
+        await client.send_json({"id": number, "type": "z2m/latency/wake_cancel"})
+        request = await published(mqtt, WAKE_TOPIC, number - 1)
+        assert request["action"] == "wake_cancel"
+        reply(hass, request["transaction"], cancelled=armed)
+        answer = await client.receive_json()
+        assert answer["result"] == {"cancelled": armed}
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        ({"count": 0}, "invalid_format"),
+        ({"count": 4}, "invalid_format"),
+        ({"count": "2"}, "invalid_format"),
+        ({"wait_s": 59}, "invalid_format"),
+        ({"wait_s": 901}, "invalid_format"),
+        ({"wait_s": "600"}, "invalid_format"),
+        ({"device": "Nobody"}, "z2m_error"),
+    ],
+)
+async def test_a_wake_up_test_is_refused_before_anything_is_sent(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, message: dict, code: str
+) -> None:
+    client = await hass_ws_client(hass)
+    ready(hass, loaded)
+    mqtt.async_publish.reset_mock()
+
+    answer = await ask(client, 1, {"type": "z2m/latency/wake_test", "device": "Door sensor", **message})
+
+    assert answer["error"]["code"] == code
+    assert timing_requests(mqtt) == []
+
+
+@pytest.mark.parametrize(
+    ("caps", "words"),
+    [
+        ({"wake": False}, "No battery device can be asked on this Zigbee adapter"),
+        ({"wake": None}, "too old"),
+    ],
+)
+async def test_a_wake_up_test_says_why_when_the_extension_cannot_do_it(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, caps: dict, words: str
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded, **caps)
+    if caps["wake"] is None:
+        del engine.caps["wake"]  # an extension from before the test existed does not say
+    mqtt.async_publish.reset_mock()
+
+    answer = await ask(client, 1, {"type": "z2m/latency/wake_test", "device": "Door sensor"})
+
+    assert answer["error"]["code"] == "z2m_error"
+    assert words in answer["error"]["message"]
+    assert timing_requests(mqtt) == []
+
+
+async def test_a_wake_up_test_without_the_extension_says_why(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    latency_of(hass, loaded).set_installed(False, "Zigbee2MQTT has external extensions turned off.")
+
+    answer = await ask(client, 1, {"type": "z2m/latency/wake_test", "device": "Door sensor"})
+    assert answer["error"]["message"] == "Zigbee2MQTT has external extensions turned off."
+    cancel = await ask(client, 2, {"type": "z2m/latency/wake_cancel"})
+    assert cancel["error"]["message"] == "Zigbee2MQTT has external extensions turned off."
+
+
+async def test_an_arming_nobody_confirms_fails_in_plain_words_and_asks_the_extension_to_stand_down(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, monkeypatch
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+    monkeypatch.setattr("custom_components.z2m.latency.LATENCY_WAKE_ARM_TIMEOUT", 0.05)
+
+    answer = await ask(client, 1, {"type": "z2m/latency/wake_test", "device": "Door sensor"})
+
+    assert answer["error"]["code"] == "z2m_error"
+    assert "did not confirm" in answer["error"]["message"]
+    assert engine._streams == {}
+    # It may have armed anyway, so nothing is left armed unseen.
+    cancel = await published(mqtt, WAKE_TOPIC, 1)
+    assert cancel["action"] == "wake_cancel"
+    reply(hass, cancel["transaction"], cancelled=False)
+    await settle()
+
+
+async def test_a_test_whose_extension_goes_quiet_ends_with_an_error_event(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, monkeypatch
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+    # The shortest test is 60 s; a margin of -59.95 s turns that into 50 ms of silence.
+    monkeypatch.setattr("custom_components.z2m.latency.LATENCY_WAKE_MARGIN", -59.95)
+    request = await start_wake_test(hass, client, mqtt, wait_s=60)
+    reply(hass, request["transaction"], **{**ARMED, "wait_s": 60})
+    await client.receive_json()
+    await client.receive_json()
+
+    async with asyncio.timeout(5):
+        event = await client.receive_json()
+
+    assert event["event"]["type"] == "error"
+    assert "stopped reporting" in event["event"]["message"]
+    await settle()
+    assert engine._streams == {}
+
+
+async def test_shutting_down_ends_a_running_wake_up_test(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = ready(hass, loaded)
+    request = await start_wake_test(hass, client, mqtt)
+    reply(hass, request["transaction"], **ARMED)
+    await client.receive_json()
+    await client.receive_json()
+
+    engine.async_stop()
+    async with asyncio.timeout(5):
+        event = await client.receive_json()
+
+    assert event["event"] == {"type": "error", "message": "The Zigbee integration is shutting down."}
+    assert engine._streams == {}
