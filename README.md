@@ -141,6 +141,18 @@ empty) and turns them into percentiles and plain-language flags. It needs
 `z2m/latency` answers `supported: false` with the reason (a probe fails with the same
 reason), instead of showing stale or empty numbers as if they were real.
 
+**Where it shows.** *Diagnostics → Mesh health* is one card for all of it. *Needs
+attention* lists only devices with a real problem (a flag, or one of Zigbee2MQTT's own
+health reasons: left and rejoined, changed address, a silent router), each with the
+numbers, what the failure means and what to try first. *Worth a look*, collapsed by
+default, lists devices without a fault whose messages take four or more hops or whose
+route changes very often. Messages arriving by two relays are stated as a fact, not a
+concern. *All devices* is the comparable list (filter and sort), *Test now* checks
+every mains-powered device one at a time, and a switch turns the background check
+off. A device's own page has a *Responsiveness* section with the trend, the route,
+missed reports, *Test response time* for mains devices and *Test when it next
+reports* (the wake-up test) for battery devices.
+
 **What is measured**
 
 | | What it is | Depends on |
