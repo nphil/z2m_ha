@@ -1748,6 +1748,7 @@ class Z2MPanel extends HTMLElement {
   disconnectedCallback() {
     this._leavePairing();
     Object.keys(this._subs).forEach((k) => this._unsub(k));
+    this._latWakeStop();
     this._stopTicker();
     this._stopEnergyPoll();
     this._clearWaitTimer();
@@ -2675,6 +2676,7 @@ class Z2MPanel extends HTMLElement {
                font-size:var(--ha-font-size-s, 13px); }
       .lrow-main .lhelp { margin-top:var(--ha-space-2, 8px); padding-left:var(--ha-space-3, 12px);
                border-left:2px solid var(--divider-color); }
+      .lrow.attn.calm ha-svg-icon { color:var(--secondary-text-color); }
       .lat-bg { margin-top:var(--ha-space-3, 12px);
                 border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
       .lat-bg ha-control-switch { height:44px; min-width:44px; }
@@ -4322,7 +4324,10 @@ class Z2MPanel extends HTMLElement {
     }
     if (this._view.name === 'diagnostics') this._stopEnergyPoll();
     if (this._view.name === 'diagnostics') this._leaveLatency();
-    if (this._view.name === 'device') this._lat.dev = this._newLatDev(null);
+    if (this._view.name === 'device') {
+      this._latWakeStop();
+      this._lat.dev = this._newLatDev(null);
+    }
     this._stopTicker();
   }
 
@@ -8603,6 +8608,7 @@ class Z2MPanel extends HTMLElement {
       ieee, window: null, data: null, loaded: false, loading: false, again: false,
       error: null, missing: false,
       test: { running: false, results: null, error: null },
+      wake: null,
     };
   }
 
@@ -8711,7 +8717,10 @@ class Z2MPanel extends HTMLElement {
       // Silence is only evidence for a ROUTER: mains powered, always listening and
       // relaying for others. Battery devices sleep through whole health windows.
       const silent = !!h && m.mains && !(hc && (hc.messages || 0) > 0);
-      m.reasons = this._latReasons(m, all, silent, this._lat.window);
+      const found = this._latReasons(m, all, silent, this._lat.window);
+      // Problems need a person; notes are normal on their own (see _latWorth).
+      m.reasons = found.filter((r) => !r.note);
+      m.notes = found.filter((r) => r.note);
       m.help = this._latFailHelp(m, false);
       m.weight = m.reasons.reduce((a, r) => Math.max(a, r.w), 0);
       rows.push(m);
@@ -8730,7 +8739,15 @@ class Z2MPanel extends HTMLElement {
     const busyRows = attn.filter((m) => m.help.some((x) => x.kind === 'busy'));
     const busyShared = busyRows.length >= 2 ? busyRows.length : 0;
     if (busyShared) busyRows.forEach((m) => { m.help = m.help.filter((x) => x.kind !== 'busy'); });
-    return { sup, data, all, h, env, rows, attn, busyShared };
+    // No fault, but something worth a look: many hops or a route that keeps changing.
+    // Arriving by two relays is how a healthy mesh behaves, so it never lists a device.
+    const watch = rows
+      .filter((m) => !m.reasons.length && m.notes.some((n) => n.kind !== 'path_varies'))
+      .sort((a, b) => {
+        const w = (m) => m.notes.reduce((x, n) => Math.max(x, n.w), 0);
+        return (w(b) - w(a)) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      });
+    return { sup, data, all, h, env, rows, attn, watch, busyShared };
   }
 
   /**
@@ -8742,7 +8759,7 @@ class Z2MPanel extends HTMLElement {
   _latReasons(m, all, silent, winKey) {
     const win = latWindow(winKey).phrase;
     const out = [];
-    const add = (w, text) => out.push({ w, text });
+    const add = (w, text, extra) => out.push({ w, text, ...extra });
     const lat = m.lat || {};
     const flags = new Set(lat.flags || []);
     const rt = lat.rt || null;
@@ -8791,21 +8808,37 @@ class Z2MPanel extends HTMLElement {
           : `${what} travel through ${viaName}, ${tail}.`);
       }
     }
-    if (flags.has('route_unstable')) {
+    if (flags.has('losing_reports')) {
+      const rp = this._latReports(m);
+      add(65, rp && rp.missed > 0
+        ? `It is losing reports: ${rp.text}.` : 'It is losing some of its reports.', { kind: 'losing_reports' });
+    }
+    // Since the backend splits flags from notes, these three are only observations; an
+    // older backend still sends them as flags, which keeps the earlier wording and tier.
+    const notes = new Set(lat.notes || []);
+    const seen = (k) => flags.has(k) || notes.has(k);
+    const soft = (k) => notes.has(k) && !flags.has(k);
+    if (seen('route_unstable')) {
       const ch = route ? num(route.changes) : null;
       const di = route ? num(route.discoveries) : null;
-      if (ch) add(35, `Its route keeps changing: ${timesText(ch)} in ${win}.`);
-      else if (di) add(35, `The coordinator keeps searching for a route to it: ${timesText(di)} in ${win}.`);
-      else add(35, 'Its route keeps changing.');
+      const text = ch ? `Its route keeps changing: ${timesText(ch)} in ${win}.`
+        : di ? `The coordinator keeps searching for a route to it: ${timesText(di)} in ${win}.`
+          : 'Its route keeps changing.';
+      add(35, text, { kind: 'route_unstable', note: soft('route_unstable') });
     }
-    if (flags.has('far')) {
+    if (seen('far')) {
       const n = path ? path.hops : null;
       add(45, `Its messages take ${n ? `${path.assumed ? 'about ' : ''}${n} hops` : 'many hops'} to arrive; `
-        + 'each hop adds delay and a chance of loss.');
+        + 'each hop adds delay and a chance of loss.', { kind: 'far', note: soft('far') });
     }
-    if (flags.has('path_varies')) {
-      const mix = path && path.by.length > 1 ? this._latBreakdown(path, 3) : null;
-      add(38, `Its messages keep arriving by different relays${mix ? `: ${mix}` : ''}.`);
+    if (seen('path_varies')) {
+      if (soft('path_varies')) {
+        const by = this._latArrivesBy(path);
+        add(38, by ? `${by}.` : 'Its messages arrive by more than one relay.', { kind: 'path_varies', note: true });
+      } else {
+        const mix = path && path.by.length > 1 ? this._latBreakdown(path, 3) : null;
+        add(38, `Its messages keep arriving by different relays${mix ? `: ${mix}` : ''}.`, { kind: 'path_varies' });
+      }
     }
     if (flags.has('held_back')) {
       const debounce = m.dev && m.dev.option_values ? num(m.dev.option_values.debounce) : null;
@@ -8830,6 +8863,34 @@ class Z2MPanel extends HTMLElement {
     }
     if (silent) add(70, 'Router silent since the last health reset.');
     return out.sort((a, b) => b.w - a.w);
+  }
+
+  /**
+   * Reports a device sent that never arrived, from the numbering on its own messages.
+   * Null unless the backend says the count can be trusted (`reliable`), so a number is
+   * only ever shown as a fact. Total = those that arrived plus those that did not.
+   */
+  _latReports(m) {
+    const r = m.lat && m.lat.rx && m.lat.rx.reports;
+    if (!r || r.reliable !== true || !this._latCap('seq')) return null;
+    const counted = num(r.counted);
+    const missed = num(r.missed);
+    if (counted === null || missed === null) return null;
+    const total = counted + missed;
+    const raw = num(r.missed_pct) ?? (total ? (missed / total) * 100 : 0);
+    const pct = String(Math.round(raw * 10) / 10);
+    return {
+      counted, missed, total,
+      text: `${missed} of ${total} ${total === 1 ? 'report' : 'reports'} never arrived (${pct} %)`,
+    };
+  }
+
+  /** "Arrives by two relays: A 52 %, B 48 %", or null when only one device delivers. */
+  _latArrivesBy(p) {
+    if (!p || p.by.length < 2) return null;
+    const words = { 2: 'two', 3: 'three', 4: 'four' };
+    const noun = p.by.some((e) => !e.ieee) ? 'paths' : 'relays';
+    return `Arrives by ${words[p.by.length] || p.by.length} ${noun}: ${this._latBreakdown(p, 3)}`;
   }
 
   /**
@@ -9037,10 +9098,30 @@ class Z2MPanel extends HTMLElement {
       `<div class="lrow attn" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
         ${icon(MDI.alert, '')}
         <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.reasons.map(
-          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}${
+          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}${m.notes.map(
+          (r) => `<div class="lreason lnote">${esc(r.text)}</div>`).join('')}${
           this._latHelpHtml(m.help, 'lhelp')}</div>
         <ha-icon-next></ha-icon-next>
       </div>`).join('')}${more}`;
+  }
+
+  /**
+   * The calmer second tier: devices with no fault whose messages take many hops or whose
+   * route keeps changing. Collapsed, and counted in its own heading, so the first list
+   * stays "things to fix". Empty when the backend sends no notes (older versions).
+   */
+  _latWorth(model) {
+    const list = model.watch || [];
+    if (!list.length) return '';
+    const body = `<div class="note">These devices have no fault. Their messages take many hops, or
+        their route keeps changing, which can add delay.</div>${list.map((m) =>
+      `<div class="lrow attn calm" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
+        ${icon(MDI.info, '')}
+        <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.notes.map(
+          (r) => `<div class="lreason lnote">${esc(r.text)}</div>`).join('')}</div>
+        <ha-icon-next></ha-icon-next>
+      </div>`).join('')}`;
+    return this._latFold('worth', `Worth a look (${list.length})`, body);
   }
 
   /** "3 hops via Hall plug (38 ms), Attic repeater", or null when the route is unknown. */
@@ -9086,10 +9167,11 @@ class Z2MPanel extends HTMLElement {
   }
 
   /** "Direct to the coordinator", or "Usually 3 hops, delivered by Hall plug and 2 others". */
-  _latPathText(p, all, withTimes) {
+  _latPathText(p, all, withTimes, leadOnly) {
     if (!p) return null;
     if (p.hops <= 1) return 'Direct to the coordinator';
     const lead = `${p.assumed ? 'About' : 'Usually'} ${p.hops} hops`;
+    if (leadOnly) return lead;
     const main = p.by.find((e) => e.ieee);
     if (!main) return lead;
     const r = withTimes && all[main.ieee] && all[main.ieee].rt;
@@ -9128,9 +9210,19 @@ class Z2MPanel extends HTMLElement {
     const sent = rt ? num(rt.attempts) : null;
     const okp = rt ? num(rt.ok_pct) : null;
     if (okp !== null && sent) facts.push(`${Math.round(okp)}% delivered`);
-    const route = this._latPathText(this._latPath(m), all, !m.mains)
+    // A device whose messages split between relays has them named once, as a plain
+    // fact, not as "delivered by A and 1 other" plus a second sentence.
+    const varies = (m.notes || []).some((n) => n.kind === 'path_varies');
+    const pth = this._latPath(m);
+    const route = this._latPathText(pth, all, !m.mains, varies)
       || this._latRouteText(m, all, !m.mains);
     if (route) facts.push(route);
+    if (varies) {
+      const by = this._latArrivesBy(pth);
+      if (by) facts.push(by);
+    }
+    const rp = this._latReports(m);
+    if (rp && rp.missed > 0) facts.push(rp.text);
     const lqi = rx ? num(rx.lqi) : null;
     if (lqi !== null) facts.push(`signal ${Math.round(lqi)} of 255`);
     const msgs = num(rx && rx.n) ?? num(m.hc && m.hc.messages);
@@ -9225,6 +9317,9 @@ class Z2MPanel extends HTMLElement {
         card shows the route instead, and how quickly the routers on it respond.</div>
       <div class="note">How many hops a message took, and which device handed it to the
         coordinator, is read from every message.</div>
+      <div class="note">Missed reports are counted from the running number most devices put on
+        their own messages. Devices that do not number them steadily are left out, because
+        a gap in their numbers would prove nothing.</div>
       <div class="note">Typical is the middle value. Worst is the slowest one seen in the period.</div>`);
   }
 
@@ -9266,7 +9361,7 @@ class Z2MPanel extends HTMLElement {
     }
     const stale = !!L.data && !!L.data.window && L.data.window !== L.window;
     parts.push(`<div class="lat-body${stale ? ' stale' : ''}">${this._latStrip(model)}${
-      this._latAttention(model)}${this._latAllDevices(model)}</div>`);
+      this._latAttention(model)}${this._latWorth(model)}${this._latAllDevices(model)}</div>`);
     parts.push(this._latBackground(model));
     if (sup.ok) parts.push(this._latHonesty());
     const env = model.env;
@@ -9445,7 +9540,10 @@ class Z2MPanel extends HTMLElement {
   _latDevEnter() {
     const L = this._lat;
     const ieee = this._view.ieee;
-    if (L.dev.ieee !== ieee) L.dev = this._newLatDev(ieee);
+    if (L.dev.ieee !== ieee) {
+      this._latWakeStop();
+      L.dev = this._newLatDev(ieee);
+    }
     if (!L.loading && (!L.loaded || Date.now() - (L.at || 0) > 30000)) this._loadLatency();
     const V = L.dev;
     if (!V.loading && !V.loaded) this._loadLatencyDevice();
@@ -9510,6 +9608,211 @@ class Z2MPanel extends HTMLElement {
     this._loadLatency();
   }
 
+  /** Missed-report and repeat lines for the device page (see _latReports). */
+  _latReportLines(m, reasons) {
+    const rx = m.lat && m.lat.rx;
+    // Older backends send neither the field nor the capability: say nothing then.
+    if (!rx || !('reports' in rx) || !this._latCap('seq')) return [];
+    const out = [];
+    const rp = this._latReports(m);
+    if (!rp) {
+      out.push('<div class="lat-line quiet">Missed reports cannot be counted for this device.</div>');
+    } else if (rp.missed > 0) {
+      // The warning above already says it when the backend flagged it.
+      if (!reasons.some((r) => r.kind === 'losing_reports')) out.push(`<div class="lat-line">${esc(rp.text)}.</div>`);
+    } else {
+      out.push(`<div class="lat-line quiet">All ${rp.counted} ${rp.counted === 1 ? 'report' : 'reports'} arrived.</div>`);
+    }
+    const rep = rx.reports ? num(rx.reports.repeats) : null;
+    if (rep > 0) {
+      out.push(`<div class="lat-line quiet">${rep === 1 ? '1 message was' : `${rep} messages were`} sent more than once.</div>`);
+    }
+    return out;
+  }
+
+  /** "42 s" or "1 min 12 s". */
+  _latElapsed(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+  }
+
+  /** "10 minutes" for a whole number of minutes, else seconds. */
+  _latSpan(sec) {
+    const m = sec / 60;
+    return Number.isInteger(m) ? `${m} ${m === 1 ? 'minute' : 'minutes'}` : `${sec} seconds`;
+  }
+
+  /**
+   * The wake-up test, for a sleeping device. Nothing is sent when it is started: the
+   * backend waits for the device to report on its own, asks it a tiny question each time
+   * (at most three), and stops by itself. Leaving the page or pressing Cancel drops the
+   * subscription, which cancels it. Only one test can run on the whole network; the
+   * backend's refusal is shown as it is worded.
+   */
+  _latWakeInner(data) {
+    const W = this._lat.dev.wake;
+    const busy = !!W && (W.state === 'arming' || W.state === 'waiting');
+    const out = ['<div class="lsub">Wake-up test</div>'];
+    const stored = data && data.wake;
+    if (stored && num(stored.n) > 0) {
+      const tile = (v, label, extra) => (fmtMs(v)
+        ? `<div class="sens"><div class="sens-v">${esc(fmtMs(v))}</div><div class="sens-l">${label}</div>${
+          extra ? `<div class="sens-t">${esc(extra)}</div>` : ''}</div>` : '');
+      const at = num(stored.last_at);
+      const when = at ? this._age(new Date(at * 1000).toISOString()) : '';
+      out.push(`<div class="sens-grid">${tile(stored.p50, 'Typical answer')}${tile(stored.max, 'Worst answer')}${
+        tile(stored.last, 'Latest answer', when)}</div>`);
+      if (num(stored.fail) > 0) {
+        out.push(`<div class="lat-line quiet">It gave no answer ${timesText(num(stored.fail))} when asked.</div>`);
+      }
+      out.push(`<div class="note">These times include the short wait until a sleeping device collects the
+        question, so they are not comparable with mains devices.</div>`);
+    }
+    out.push(`<div class="lat-act"><ha-button appearance="filled" size="m" class="lat-primary" data-act="latwake"
+      data-fk="wake"${busy ? ' disabled' : ''}>Test when it next reports</ha-button>${
+      busy ? `<ha-button appearance="plain" size="m" data-act="latwakecancel" data-fk="wakecancel">Cancel</ha-button>` : ''}</div>`);
+    out.push(`<div class="note">Nothing is sent now. The next time this device reports on its own it is asked one
+      tiny question and the answer is timed, up to three times, then the test stops by itself.</div>`);
+    if (W && W.error && W.state !== 'done') {
+      out.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(W.error)}</ha-alert></div>`);
+    }
+    if (W && W.state === 'arming') out.push('<div class="lat-line">Starting\u2026</div>');
+    if (W && W.state === 'waiting') {
+      const secs = (Date.now() - W.armedAt) / 1000;
+      out.push(`<div class="lat-line">Waiting for the device to report on its own, for up to ${esc(this._latSpan(W.waitS))}:
+        <span data-wake-elapsed>${esc(this._latElapsed(secs))}</span> so far.</div>`);
+    }
+    if (W && W.samples.length) {
+      out.push(`<ol class="lpings" aria-live="polite">${W.samples.map((x) => {
+        const ok = x.ok && fmtMs(x.ms);
+        const text = ok ? `Answered in ${fmtMs(x.ms)}` : x.error === 'other' ? 'Did not get through' : 'No answer';
+        return `<li${ok ? '' : ' class="warn"'}>${esc(text)}</li>`;
+      }).join('')}</ol>`);
+    }
+    if (W && W.state === 'done') out.push(`<div class="lat-line">${esc(this._latWakeEndText(W))}</div>`);
+    return out.join('');
+  }
+
+  _latWakeEndText(W) {
+    const n = W.samples.length;
+    const ok = W.samples.filter((x) => x.ok && fmtMs(x.ms));
+    switch (W.reason) {
+      case 'complete': {
+        if (!n) return 'Finished.';
+        const ms = ok.map((x) => x.ms).sort((a, b) => a - b);
+        const half = ms.length / 2;
+        const med = ms.length % 2 ? ms[(ms.length - 1) / 2] : (ms[half - 1] + ms[half]) / 2;
+        const mid = ms.length ? fmtMs(med) : null;
+        if (ok.length === n) {
+          return n === 1 ? `Finished. It answered in ${mid}.` : `Finished. It answered all ${n} questions, typically ${mid}.`;
+        }
+        return ok.length
+          ? `Finished. It answered ${ok.length} of ${n} questions, typically ${mid}.`
+          : `Finished. It did not answer ${n === 1 ? 'the question' : `any of the ${n} questions`}.`;
+      }
+      case 'deadline': {
+        const span = this._latSpan(W.waitS || 600);
+        return n
+          ? `It did not report often enough in ${span}; here is what was measured.`
+          : `It did not report in ${span}, so nothing could be measured.`;
+      }
+      case 'cancelled':
+        return n ? 'The test was cancelled; here is what was measured.' : 'The test was cancelled.';
+      case 'no_answer':
+        return 'It does not listen after reporting, so it cannot be timed this way.';
+      case 'left':
+        return 'The device left the network, so the test stopped.';
+      case 'error':
+        return W.error || 'The test stopped because Zigbee2MQTT stopped reporting on it.';
+      default:
+        return 'The test ended.';
+    }
+  }
+
+  _latWakeStart(ieee) {
+    const V = this._lat.dev;
+    if (!ieee || V.ieee !== ieee) return;
+    if (V.wake && (V.wake.state === 'arming' || V.wake.state === 'waiting')) return;
+    const W = { state: 'arming', samples: [], reason: null, error: null, armedAt: null, waitS: null };
+    V.wake = W;
+    this._syncLatDevice();
+    const pending = this._sub('wake', { type: 'z2m/latency/wake_test', device: ieee },
+      (ev) => this._latWakeEvent(V, W, ev));
+    pending.catch((err) => {
+      if (this._subs.wake === pending) delete this._subs.wake;
+      if (V.wake !== W) return;
+      V.wake = {
+        state: 'idle', samples: [], reason: null, waitS: null, armedAt: null,
+        error: this._latMissing(err)
+          ? 'This version of the integration cannot run this test yet.'
+          : this._feedMessage(err, 'The test could not start.'),
+      };
+      this._syncLatDevice();
+    });
+  }
+
+  _latWakeEvent(V, W, ev) {
+    if (!ev || V.wake !== W || this._lat.dev !== V) return;
+    if (ev.type === 'armed') {
+      W.state = 'waiting';
+      W.armedAt = Date.now();
+      W.waitS = num(ev.wait_s) || 600;
+      this._latWakeTimer();
+    } else if (ev.type === 'sample') {
+      if (W.state === 'arming') {
+        W.state = 'waiting';
+        W.armedAt = Date.now();
+        this._latWakeTimer();
+      }
+      W.samples.push({ ok: ev.ok === true, ms: num(ev.ms), error: ev.error || null });
+    } else if (ev.type === 'done') {
+      if (Array.isArray(ev.results) && ev.results.length >= W.samples.length) {
+        W.samples = ev.results.map((x) => ({ ok: !!(x && x.ok), ms: num(x && x.ms), error: (x && x.error) || null }));
+      }
+      this._latWakeEnd(V, W, ev.reason || 'complete');
+      return;
+    } else if (ev.type === 'error') {
+      W.error = ev.message || null;
+      this._latWakeEnd(V, W, 'error');
+      return;
+    }
+    this._syncLatDevice();
+  }
+
+  /** The test is over (finished, cancelled or failed): free the slot and re-read the numbers. */
+  _latWakeEnd(V, W, reason) {
+    W.state = 'done';
+    W.reason = reason;
+    this._latWakeStop();
+    this._syncLatDevice();
+    this._loadLatencyDevice();
+    this._loadLatency();
+  }
+
+  _latWakeCancel() {
+    const V = this._lat.dev;
+    const W = V.wake;
+    if (!W || (W.state !== 'arming' && W.state !== 'waiting')) return;
+    this._latWakeEnd(V, W, 'cancelled');
+  }
+
+  /** Stop the clock and drop the subscription (which cancels a test that is still armed). */
+  _latWakeStop() {
+    clearInterval(this._wakeTimer);
+    this._wakeTimer = null;
+    this._unsub('wake');
+  }
+
+  /** Once a second, only the elapsed time changes, so a click on Cancel is never swallowed by a redraw. */
+  _latWakeTimer() {
+    clearInterval(this._wakeTimer);
+    this._wakeTimer = setInterval(() => {
+      const W = this._lat.dev.wake;
+      const el = this.shadowRoot && this.shadowRoot.querySelector('[data-wake-elapsed]');
+      if (el && W && W.armedAt) el.textContent = this._latElapsed((Date.now() - W.armedAt) / 1000);
+    }, 1000);
+  }
+
   _latDeviceCard(d) {
     const inner = this._latDevInner(d);
     this._lastLatDev = inner;
@@ -9556,9 +9859,16 @@ class Z2MPanel extends HTMLElement {
       const env = this._diag.mesh;
       const hc = env && env.health && env.health.devices ? env.health.devices[d.ieee_address] : null;
       const m = { ieee: d.ieee_address, dev: d, hc: hc || null, lat: data, name: d.friendly_name, mains };
-      const reasons = this._latReasons(m, all, false, L.window);
+      const found = this._latReasons(m, all, false, L.window);
+      const reasons = found.filter((r) => !r.note);
+      const calm = found.filter((r) => r.note && r.kind !== 'path_varies');
+      const varies = found.some((r) => r.note && r.kind === 'path_varies');
       if (reasons.length) {
         parts.push(`<div class="lat-alerts"><ha-alert alert-type="warning">${reasons.map(
+          (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
+      }
+      if (calm.length) {
+        parts.push(`<div class="lat-alerts"><ha-alert alert-type="info">${calm.map(
           (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
       }
       const help = this._latFailHelp(m, true);
@@ -9592,15 +9902,20 @@ class Z2MPanel extends HTMLElement {
       }
       const lqi = rx ? num(rx.lqi) : null;
       if (lqi !== null) parts.push(`<div class="lat-line quiet">Signal ${Math.round(lqi)} of 255.</div>`);
+      parts.push(...this._latReportLines(m, reasons));
       const path = this._latPath(m);
       if (path) {
         parts.push(`<div class="lat-line">${esc(this._latPathText(path, all, false))}.</div>`);
         if (path.by.length > 1) {
-          parts.push(`<div class="lat-line quiet">Delivered by: ${esc(this._latBreakdown(path))}.</div>`);
+          parts.push(varies
+            ? `<div class="lat-line quiet">${esc(this._latArrivesBy(path))}. This is normal.</div>`
+            : `<div class="lat-line quiet">Delivered by: ${esc(this._latBreakdown(path))}.</div>`);
         }
         if (path.hops > 1 && path.min !== null && path.max !== null && path.min !== path.max) {
           parts.push(`<div class="lat-line quiet">Messages took between ${path.min} and ${path.max} hops.</div>`);
         }
+      } else if (varies) {
+        parts.push('<div class="lat-line quiet">Its messages arrive by more than one relay. This is normal.</div>');
       }
 
       if (this._latCap('round_trips')) parts.push(this._latChart(data.series, L.window));
@@ -9651,9 +9966,14 @@ class Z2MPanel extends HTMLElement {
         }).join('')}</ol>`);
       }
     } else if (!mains) {
-      parts.push(`<div class="note">This device runs on a battery and sleeps most of the time, so it cannot
-        answer a test on demand: a test would only measure when it next wakes up. The numbers above come from
-        what it sends by itself and from the routers it talks through.</div>`);
+      const caps = L.data && L.data.caps;
+      if (d.type === 'EndDevice' && caps && caps.wake === true) {
+        parts.push(this._latWakeInner(data));
+      } else {
+        parts.push(`<div class="note">This device runs on a battery and sleeps most of the time, so it cannot
+          answer a test on demand: a test would only measure when it next wakes up. The numbers above come from
+          what it sends by itself and from the routers it talks through.</div>`);
+      }
     }
     return parts.join('');
   }
@@ -10578,6 +10898,10 @@ class Z2MPanel extends HTMLElement {
         return this._syncLatDevice();
       case 'latdevtest':
         return this._latRunDevTest(this._view.ieee);
+      case 'latwake':
+        return this._latWakeStart(this._view.ieee);
+      case 'latwakecancel':
+        return this._latWakeCancel();
 
       case 'coordcheck':
         this._diag.routers = null;
