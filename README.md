@@ -97,7 +97,7 @@ watch it happen.
 Streaming it needs a per-device neighbour-table query, which Zigbee2MQTT's
 first-party endpoint does not offer — that one walks every router inside a single
 request and answers once, at the end. So the integration installs an extension
-(`z2m_ha_lqi.js`, ~180 lines, in this repository) into Zigbee2MQTT **once, on setup,
+(`z2m_ha_lqi.js`, ~180 lines, in this repository; a second one, `z2m_ha_timing.js`, is described under *Response times* below) into Zigbee2MQTT **once, on setup,
 and leaves it installed**. That is the opposite of what the integration this replaces
 did: it saved its extension when the panel opened and removed it when the panel
 closed, so every visit re-walked every router. Persisting one file is what removes
@@ -126,6 +126,114 @@ title: Zigbee mesh # optional
 
 No resource registration is needed — the integration serves the file and registers it
 with the frontend itself. The card reads the cached scan and will never trigger one.
+
+## Response times
+
+Zigbee2MQTT does not record how long devices take to answer, so the integration
+installs a second extension, `z2m_ha_timing.js`, beside the map one — also **once, on
+setup, left installed**. It watches the traffic Zigbee2MQTT already sends and
+receives and publishes one summary a minute to `<base_topic>/bridge/z2m_timing`
+(not retained). The integration keeps those summaries (one-minute resolution for the
+last hour, hourly for 24 hours, daily for 14 days; the hourly and daily history and
+each device's last route are saved and survive a restart, the one-hour view starts
+empty) and turns them into percentiles and plain-language flags. It needs
+`advanced.enable_external_js`, like the map. Without it, nothing is installed:
+`z2m/latency` answers `supported: false` with the reason (a probe fails with the same
+reason), instead of showing stale or empty numbers as if they were real.
+
+**What is measured**
+
+| | What it is | Depends on |
+| --- | --- | --- |
+| Round trip, `rt` | A request Zigbee2MQTT sends a device, until the device's reply arrives: queue wait and radio retries included. p50, p95, max; failures by reason (`timeout`, `no_route`, `no_ack`, `expired`, `busy`, `other`); how many needed a retry | Any adapter; retries and queue time only on Z-Stack |
+| Radio to Zigbee2MQTT, `rx.radio_to_z2m_ms` | From the coordinator hearing a frame to Zigbee2MQTT receiving it: the serial or network link to the adapter | The coordinator's own clock (Z-Stack); available once the clock has *locked*, about 3 minutes after Zigbee2MQTT starts |
+| Zigbee2MQTT hold time, `rx.z2m_proc_ms` | From receiving a device's report to publishing its state: `debounce`, or a busy Zigbee2MQTT | — |
+| Zigbee2MQTT to Home Assistant, `bridge.z2m_to_ha_ms` | The MQTT hop, from the time stamp on the summary to its arrival here | Both sharing one wall clock (same machine, or NTP) |
+| Event-loop lag, `bridge.loop_lag_ms` | How long Zigbee2MQTT's process is too busy to react | — |
+| Route, `route` | The relays the coordinator last saw for the device, how often they changed, how often a route had to be rediscovered | Z-Stack |
+
+**What cannot be measured.** A battery device sleeps and sends when it wants to, so
+"event happened → frame on the radio" is invisible, and a sleeping device cannot be
+pinged: sensors get `rx` (what we heard) and never a round trip. The round trip starts
+when Zigbee2MQTT sends, so Home Assistant's own time before that is not in it.
+`rx.n` counts every frame heard from the device, not only state reports.
+
+**Round trips only exist when something is sent, so the extension also probes.** Every
+mains-powered router with no successful round trip in the last 5 minutes (real traffic
+counts) is pinged once, one device at a time, spaced so the whole fleet is covered once
+per interval and never closer than 2 seconds apart; it starts 45 seconds after
+Zigbee2MQTT does. Turn it off with `z2m/latency/config` (`background: false`); the
+choice is kept by the integration and re-sent if Zigbee2MQTT restarts with a different
+one. `z2m/latency/probe` pings one device 1 to 5 times on demand and returns each
+result.
+
+**How it stays out of the way.** It sits in the send path of a live network, so it only
+observes. Each hook calls the original with the same arguments and returns the original
+promise, observing the result without ever changing it; an error in the statistics is
+counted (it appears as `bridge.faults` in the raw summary) and logged, never thrown into
+Zigbee2MQTT. Hooks are added to the adapter *instance*, never its prototype; stopping or
+replacing the extension restores exactly what was there, and a newer copy retires an
+older copy's hooks first, so they never stack. Anything unexpected in the adapter's
+shape switches only that measurement off. There is no per-message publishing: one small
+message a minute, with fixed-size histograms in memory.
+
+**The radio clock, in three sentences.** A Z-Stack frame carries a microsecond counter
+that wraps every 71.6 minutes and runs about 29 ppm away from the host's clock. The
+extension unwraps it by comparing its steps with the host's, keeps the smallest
+`host − radio` delay in each 10-second bin for 30 minutes, and fits the drift as the
+median pairwise slope of those minima. The delay above the lowest drift-corrected
+minimum of the last 5 minutes is the radio-to-Zigbee2MQTT time, and a coordinator
+reboot or a long silence makes it relearn.
+
+**Flags** (named in the report and set at these thresholds; each needs a minimum
+number of samples so one slow answer does not cry wolf):
+
+| Flag | When |
+| --- | --- |
+| `slow` / `watch` | Round-trip median ≥ 400 ms or p95 ≥ 1000 ms / median ≥ 200 ms or p95 ≥ 500 ms (5 or more answers; `slow` replaces `watch`) |
+| `failing` | At least half of 4 or more attempts failed |
+| `unreliable` | 5 or more attempts, at least 10 % failed or 20 % needed a retry (and not `failing`) |
+| `route_unstable` | 3 or more route changes or rediscoveries per hour |
+| `held_back` | Zigbee2MQTT's hold time median ≥ 100 ms (5 or more reports) |
+| `slow_route` | A relay on the device's route is `slow`, `failing` or `unreliable`; `via` names it (the relay nearest the device first, which is inferred from the order the coordinator reports) |
+| bridge: `bridge_late` / `bridge_busy` / `mqtt_slow` | Radio-to-Zigbee2MQTT p95 ≥ 50 ms (20 frames) / event-loop p99 ≥ 100 ms / MQTT hop p95 ≥ 100 ms (5 windows) |
+
+**Reading it.** `z2m/latency` returns, for a `window` of `1h`, `24h` (default), `7d` or
+`14d`:
+
+```json
+{ "window": "24h", "supported": true, "reason": null, "received_at": 1797400000.1,
+  "caps": {"adapter": "ZStackAdapter", "round_trips": true, "attempts": true,
+           "radio_clock": true, "routes": true, "probe": true},
+  "config": {"background": true, "interval": 300},
+  "bridge": {"flags": [], "radio_to_z2m_ms": {"n": 0, "p50": null, "p95": null, "max": null},
+             "z2m_to_ha_ms": {"n": 0, "p50": null, "p95": null, "max": null},
+             "loop_lag_ms": {"p50": 0.4, "p99": 3.1, "max": 12.0}, "clock": "locked"},
+  "devices": {"0x00158d0000000001": {
+    "flags": ["watch"], "via": null,
+    "rt": {"n": 100, "fail": 2, "attempts": 102, "ok_pct": 98.0, "p50": 15.6, "p95": 600.0,
+           "max": 700.0, "last": 15.0, "last_at": 1797399995.0, "retried": 3, "probes": 4,
+           "errors": {"timeout": 2}, "queue_max": 12.0},
+    "rx": {"n": 900, "lqi": 143,
+           "radio_to_z2m_ms": {"n": 10, "p50": 6.5, "p95": 7.8, "max": 8.0},
+           "z2m_proc_ms": {"n": 4, "p50": 14.0, "p95": 17.6, "max": 18.0}},
+    "route": {"relays": ["0x00158d0000000002"], "hops": 2, "changes": 1, "discoveries": 0,
+              "at": 1797399991.0}}}}
+```
+
+`rt`, `rx` and `route` are `null` when there is nothing to say; a block's `p50`/`p95`
+are `null` with no samples. Times are epoch seconds, durations milliseconds; days and
+hours are UTC-aligned. `z2m/latency/device` (by name or address) returns the same
+entry for one device plus `series` (`{t, n, fail, p50, p95, max}` per bucket, oldest
+first, empty buckets left out) and `rx_series` (`{t, n, p50, p95, max}`).
+`z2m/latency/subscribe` pushes `{"type": "window", "received_at": …}` each time a new
+summary is merged, so a card can refetch instead of polling. Probing and changing the
+setting need an admin; reading does not. Percentiles come from fixed histogram
+buckets (5, 10, 20, 35, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000,
+5000, 10000 ms), interpolated inside a bucket and never past the real maximum seen, so
+they are accurate to within a bucket's width. The one-hour and longer views merge
+windows; the bridge event-loop figures are a time-weighted average of each window's
+own p50 and p99, with the true maximum.
 
 ## Contributed device fixes (`contrib/`)
 
@@ -202,8 +310,11 @@ the built-in `zwave_js` panel talks to its integration:
 | `z2m/device/rename`, `/options`, `/configure`, `/interview`, `/remove` | Device management |
 | `z2m/ota/check` | Firmware check |
 | `z2m/health_check`, `z2m/backup`, `z2m/restart` | Bridge actions |
+| `z2m/latency`, `z2m/latency/device` | Response-time and delivery report for all devices, or one device with its history |
+| `z2m/latency/subscribe` | Pushed whenever a new response-time summary arrives |
+| `z2m/latency/probe`, `z2m/latency/config` | Ping one device now; turn background probing on or off |
 
-All writes require an admin user.
+All writes require an admin user. That includes `z2m/latency/probe` and `z2m/latency/config`; reading response times does not.
 
 **Frontend is plain DOM, styled with Home Assistant's own CSS custom properties**
 (`--card-background-color`, `--ha-card-border-radius`, `--app-header-background-color`,
@@ -240,13 +351,20 @@ component, frontend and registries, and cover the config flow, setup and unload,
 also fails when Home Assistant reports that the integration used something it is
 retiring, because that report is only a log line until the release that removes it.
 
-The panel's JavaScript and the punctuation rules have their own checks:
+The panel's JavaScript, the Zigbee2MQTT timing extension and the punctuation rules have
+their own checks:
 
 ```sh
 node tests/render.test.mjs
 node tests/map.test.mjs
+node tests/timing.test.mjs
 python tests/naming.test.py
 ```
+
+`tests/test_latency.py` covers the history, percentiles and flags, the websocket commands
+and the installer. `timing.test.mjs` runs the extension against a fake adapter and
+Zigbee2MQTT with injected clocks: the clock lock and drift, retries and failures,
+probing, and that stopping restores exactly the original methods.
 
 `render.test.mjs` loads the panel in Node against a stubbed DOM and a synthetic fixture, then asserts
 that every view renders, that the generated settings form covers each declared option,

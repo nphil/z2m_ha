@@ -60,12 +60,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # already attached would reload the entry from inside its own setup.
     await Z2MLabels(hass, entry, data).async_start()
 
-    # Our neighbour-table extension, so the map can be streamed device by device
-    # instead of waiting on Z2M's one-shot walk. In the background: it is one MQTT
-    # round trip, but a Zigbee2MQTT that is down must not hold up setup, and the
-    # scan falls back to Z2M's own walk if this never lands. Installed once and
-    # left installed -- the integration this replaces saved and removed its
-    # extension on every panel open, re-walking every router each time.
+    # Our two extensions: the neighbour-table one, so the map can be streamed
+    # device by device instead of waiting on Z2M's one-shot walk, and the
+    # response-time one. In the background: it is a few MQTT round trips, but a
+    # Zigbee2MQTT that is down must not hold up setup, and the scan falls back to
+    # Z2M's own walk if this never lands. Installed once and left installed -- the
+    # integration this replaces saved and removed its extension on every panel
+    # open, re-walking every router each time.
     entry.async_create_background_task(
         hass, data.async_install_extension(), f"{DOMAIN} extension install"
     )
@@ -125,6 +126,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data: Z2MData | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if data is not None:
+        # The saved response-time history is written on a delay; a reload must not
+        # lose the last couple of minutes of it to the new entry's fresh read.
+        await data.latency.async_flush()
         data.async_stop()
     # The listeners are dropped by the async_on_unload hook; this only clears the
     # handle the fix flow uses to mute the watcher while it writes.

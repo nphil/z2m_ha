@@ -1,0 +1,1315 @@
+"""Response times and delivery: what the panel is told about them.
+
+The numbers themselves are measured by our extension inside Zigbee2MQTT (see
+timing.test.mjs for that side). This is the other half: merging one window a minute
+into hour/day history, turning histograms into percentiles and plain flags, keeping
+the history across a restart, installing the extension, and the websocket commands
+a card reads it through.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
+import contextlib
+import json
+from pathlib import Path
+import re
+
+import pytest
+from homeassistant.core import HomeAssistant
+from pytest_homeassistant.common import MockConfigEntry, async_fire_mqtt_message
+
+from custom_components.z2m.const import (
+    CONF_BASE_TOPIC,
+    DOMAIN,
+    EXTENSION_NAME,
+    LATENCY_CONFIG_DEFAULT,
+    LATENCY_FIRST_WINDOW_GRACE,
+    TIMING_EXTENSION_NAME,
+)
+from custom_components.z2m.latency import (
+    BOUNDS,
+    LatencyError,
+    Z2MLatency,
+    percentile,
+)
+
+INTEGRATION = Path(__file__).parent.parent / "custom_components" / "z2m"
+BASE = "zigbee2mqtt"
+
+# A UTC midnight, so hour and day boundaries are easy to see in the numbers.
+DAY0 = 20_800 * 86_400
+NOON = DAY0 + 12 * 3600
+
+COORD = "0x00124b0000abcdef"
+PLUG = "0x00158d0000000001"
+RELAY = "0x00158d0000000002"
+LEAF = "0x00158d0000000003"
+SENSOR = "0x00158d0000000004"
+FAR = "0x00158d0000000005"
+GONE = "0x00158d00000000ff"
+
+DEVICES = [
+    {"ieee_address": COORD, "friendly_name": "Coordinator", "type": "Coordinator"},
+    {"ieee_address": PLUG, "friendly_name": "Kitchen plug", "type": "Router"},
+    {"ieee_address": RELAY, "friendly_name": "Hall relay", "type": "Router"},
+    {"ieee_address": LEAF, "friendly_name": "Study lamp", "type": "Router"},
+    {"ieee_address": SENSOR, "friendly_name": "Door sensor", "type": "EndDevice"},
+    {"ieee_address": FAR, "friendly_name": "Far relay", "type": "Router"},
+]
+
+
+CAPS = {
+    "adapter": "ZStackAdapter",
+    "round_trips": True,
+    "attempts": True,
+    "radio_clock": True,
+    "routes": True,
+    "probe": True,
+}
+
+
+# ---------------------------------------------------------------------- builders
+
+
+def hist(counts: dict[int, int], maximum: float | None) -> dict:
+    return {
+        "n": sum(counts.values()),
+        "h": {str(k): v for k, v in counts.items()},
+        "max": maximum,
+    }
+
+
+def rt(
+    counts: dict[int, int],
+    maximum: float,
+    *,
+    fail: int = 0,
+    retried: int = 0,
+    probes: int = 0,
+    errors: dict | None = None,
+    last: float | None = None,
+    last_at: int | None = None,
+    queue_max: float | None = None,
+) -> dict:
+    return {
+        "n": sum(counts.values()),
+        "h": {str(k): v for k, v in counts.items()},
+        "max": maximum,
+        "last": maximum if last is None else last,
+        "last_at": last_at,
+        "fail": fail,
+        "errors": errors or {},
+        "retried": retried,
+        "probes": probes,
+        "unconfirmed": 0,
+        "queue_max": queue_max,
+    }
+
+
+def route(relays, hops=1, changes=0, discoveries=0, at=NOON * 1000) -> dict:
+    return {
+        "relays": relays,
+        "hops": hops,
+        "changes": changes,
+        "discoveries": discoveries,
+        "at": at,
+    }
+
+
+def window(
+    t1: float,
+    devices: dict | None = None,
+    *,
+    boot: str = "boot-1",
+    span: float = 60,
+    transport: dict | None = None,
+    loop: dict | None = None,
+    clock: str = "locked",
+    config: dict | None = None,
+) -> dict:
+    """One extension window ending at `t1` (epoch seconds), as published."""
+    return {
+        "v": 1,
+        "boot": boot,
+        "t0": int((t1 - span) * 1000),
+        "t1": int(t1 * 1000),
+        "sent_at": int(t1 * 1000) + 100,
+        "config": config or dict(LATENCY_CONFIG_DEFAULT),
+        "caps": dict(CAPS),
+        "bounds": list(BOUNDS),
+        "bridge": {
+            "loop_lag_ms": loop or {"p50": 0.4, "p99": 3.1, "max": 12.0},
+            "transport": transport or {"n": 0, "h": {}, "max": None},
+            "clock": {"state": clock, "drift_ppm": 29.0},
+        },
+        "devices": devices or {},
+    }
+
+
+class Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock(NOON)
+
+
+@pytest.fixture
+def engine(hass: HomeAssistant, clock: Clock) -> Z2MLatency:
+    latency = Z2MLatency(hass, BASE, lambda: DEVICES)
+    latency._time = clock
+    latency.set_installed(True)
+    return latency
+
+
+def deliver(
+    engine: Z2MLatency, clock: Clock, win: dict, delay_ms: float = 5.0
+) -> bool:
+    """Hand a window over as if it had reached Home Assistant `delay_ms` after sending."""
+    received = win["sent_at"] / 1000 + delay_ms / 1000
+    clock.now = received
+    return engine.ingest(win, received)
+
+
+def plug_view(engine: Z2MLatency, clock: Clock, entry: dict, **kwargs) -> dict:
+    """The Kitchen plug's entry after one window carrying `entry`."""
+    deliver(engine, clock, window(NOON, {PLUG: entry}, **kwargs))
+    return engine.report("24h", now=clock.now)["devices"][PLUG]
+
+
+# ------------------------------------------------------------------- percentiles
+
+
+def test_the_two_sides_agree_on_the_histogram_bounds() -> None:
+    """Merging buckets that mean different things would be silent nonsense."""
+    source = (INTEGRATION / "z2m_ha_timing.js").read_text()
+    found = re.search(r"export const BOUNDS = Object\.freeze\(\[([^\]]+)\]\)", source)
+    assert found
+    assert tuple(int(x) for x in found.group(1).split(",")) == BOUNDS
+
+
+def test_percentiles_interpolate_inside_a_bucket_and_never_past_the_real_maximum() -> None:
+    # Ten samples in (20, 35] ms; the slowest really was 30.
+    assert percentile({"3": 10}, 0.5, 30.0) == 25.0
+    assert percentile({"3": 10}, 1.0, 30.0) == 30.0
+    # One sample is exact, not a bucket edge.
+    assert percentile({"3": 1}, 0.5, 27.0) == 27.0
+    # 90 quick answers and 10 slow ones: the median is among the quick ones, the
+    # 95th is half way through the slow bucket, capped at the 700 ms really seen.
+    mixed = {"2": 90, "11": 10}
+    assert percentile(mixed, 0.5, 700.0) == pytest.approx(10 + 10 * 50 / 90)
+    assert percentile(mixed, 0.95, 700.0) == pytest.approx(600.0)
+
+
+def test_over_the_last_bound_the_exact_maximum_is_the_only_upper_end() -> None:
+    assert percentile({"18": 4}, 0.5, 12_000.0) == 11_000.0
+    assert percentile({}, 0.5, None) is None
+
+
+# -------------------------------------------------------------------- the flags
+
+
+@pytest.mark.parametrize(
+    ("label", "entry", "flags"),
+    [
+        # Round-trip time: 5 samples in (300, 500] with max 500 put the median at
+        # exactly 400 ms, the line for `slow`; one millisecond less is only `watch`.
+        ("slow at the line", {"rt": rt({10: 5}, 500.0)}, ["slow"]),
+        ("watch just under it", {"rt": rt({10: 5}, 498.0)}, ["watch"]),
+        ("slow by the tail alone", {"rt": rt({2: 90, 14: 10}, 2000.0)}, ["slow"]),
+        ("watch by the tail alone", {"rt": rt({2: 90, 11: 10}, 700.0)}, ["watch"]),
+        ("tail under a second is not slow", {"rt": rt({2: 90, 12: 10}, 1000.0)}, ["watch"]),
+        ("fast is fine", {"rt": rt({2: 90, 10: 10}, 500.0)}, []),
+        ("too few answers to judge speed", {"rt": rt({10: 4}, 500.0)}, []),
+        # Delivery
+        ("half failed", {"rt": rt({1: 2}, 10.0, fail=2)}, ["failing"]),
+        ("a quarter failed, too few tries", {"rt": rt({1: 3}, 10.0, fail=1)}, []),
+        ("a fifth failed", {"rt": rt({1: 4}, 10.0, fail=1)}, ["unreliable"]),
+        ("a fifth needed a retry", {"rt": rt({1: 5}, 10.0, retried=1)}, ["unreliable"]),
+        ("a sixth needed a retry", {"rt": rt({1: 6}, 10.0, retried=1)}, []),
+        ("failing replaces unreliable", {"rt": rt({1: 2}, 10.0, fail=2, retried=3)}, ["failing"]),
+        # Routing
+        ("three route changes in the window", {"route": route([], changes=3)}, ["route_unstable"]),
+        ("two are fine", {"route": route([], changes=2)}, []),
+        ("three discoveries count too", {"route": route([], discoveries=3)}, ["route_unstable"]),
+        # Zigbee2MQTT sitting on a report before publishing it
+        (
+            "held back at the line",
+            {"rx": {"n": 9, "lqi": 120, "transport": None, "proc": hist({7: 5}, 150.0)}},
+            ["held_back"],
+        ),
+        (
+            "not held back under it",
+            {"rx": {"n": 9, "lqi": 120, "transport": None, "proc": hist({6: 5}, 100.0)}},
+            [],
+        ),
+        (
+            "too few to say",
+            {"rx": {"n": 9, "lqi": 120, "transport": None, "proc": hist({7: 4}, 150.0)}},
+            [],
+        ),
+        # Several at once, listed most important first
+        (
+            "slow, unreliable and unstable together",
+            {"rt": rt({10: 5}, 500.0, fail=1), "route": route([], changes=3)},
+            ["slow", "unreliable", "route_unstable"],
+        ),
+    ],
+)
+def test_a_device_flag_appears_at_its_threshold_and_not_just_below(
+    engine: Z2MLatency, clock: Clock, label: str, entry: dict, flags: list[str]
+) -> None:
+    assert plug_view(engine, clock, entry)["flags"] == flags, label
+
+
+def test_a_device_behind_a_bad_relay_is_flagged_with_the_relay_named(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    quiet = rt({1: 5}, 10.0)
+    failing = rt({1: 2}, 10.0, fail=2)
+    slow = rt({10: 5}, 500.0)
+    deliver(
+        engine,
+        clock,
+        window(
+            NOON,
+            {
+                RELAY: {"rt": failing},
+                FAR: {"rt": slow},
+                PLUG: {"rt": quiet, "route": route([RELAY], hops=2)},
+                # A relay we could not name is skipped, the next one is judged.
+                LEAF: {"rt": quiet, "route": route([None, RELAY], hops=3)},
+                # Nearest relay first: the first bad one is the one named.
+                SENSOR: {"rt": quiet, "route": route([FAR, RELAY], hops=3)},
+            },
+        ),
+    )
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[PLUG]["flags"] == ["slow_route"]
+    assert devices[PLUG]["via"] == RELAY
+    assert devices[LEAF]["via"] == RELAY
+    assert devices[SENSOR]["via"] == FAR
+    # The relays themselves are not "behind a bad relay".
+    assert devices[RELAY]["flags"] == ["failing"]
+    assert devices[RELAY]["via"] is None
+    assert devices[FAR]["flags"] == ["slow"]
+
+
+def test_a_relay_that_is_only_worth_watching_does_not_condemn_what_is_behind_it(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    quiet = rt({1: 5}, 10.0)
+    deliver(
+        engine,
+        clock,
+        window(
+            NOON,
+            {FAR: {"rt": rt({10: 5}, 498.0)}, PLUG: {"rt": quiet, "route": route([FAR])}},
+        ),
+    )
+
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[FAR]["flags"] == ["watch"]
+    assert devices[PLUG]["flags"] == []
+    assert devices[PLUG]["via"] is None
+
+
+def test_the_percentiles_and_counts_a_device_is_given_are_the_merged_ones(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    view = plug_view(
+        engine,
+        clock,
+        {
+            "rt": rt(
+                {2: 90, 11: 10},
+                700.0,
+                fail=2,
+                retried=3,
+                probes=4,
+                errors={"timeout": 2},
+                last=15.0,
+                last_at=NOON * 1000 - 5000,
+                queue_max=12.0,
+            ),
+            "rx": {
+                "n": 900,
+                "lqi": 143,
+                "transport": hist({1: 10}, 8.0),
+                "proc": hist({2: 4}, 18.0),
+            },
+            "route": route([RELAY], hops=2, changes=1, at=NOON * 1000 - 9000),
+        },
+    )
+
+    assert view["rt"] == {
+        "n": 100,
+        "fail": 2,
+        "attempts": 102,
+        "ok_pct": 98.0,
+        "p50": 15.6,
+        "p95": 600.0,
+        "max": 700.0,
+        "last": 15.0,
+        "last_at": NOON - 5.0,
+        "retried": 3,
+        "probes": 4,
+        "errors": {"timeout": 2},
+        "queue_max": 12.0,
+    }
+    assert view["rx"]["n"] == 900
+    assert view["rx"]["lqi"] == 143
+    assert view["rx"]["radio_to_z2m_ms"]["n"] == 10
+    assert view["rx"]["radio_to_z2m_ms"]["max"] == 8.0
+    assert view["rx"]["z2m_proc_ms"]["max"] == 18.0
+    assert view["route"] == {
+        "relays": [RELAY],
+        "hops": 2,
+        "changes": 1,
+        "discoveries": 0,
+        "at": NOON - 9.0,
+    }
+
+
+def test_a_device_with_no_samples_has_null_blocks_not_zeros(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    view = plug_view(
+        engine,
+        clock,
+        {"rx": {"n": 7, "lqi": 90, "transport": None, "proc": None}},
+    )
+
+    assert view["rt"] is None
+    assert view["route"] is None
+    assert view["rx"]["radio_to_z2m_ms"] is None
+    assert view["rx"]["z2m_proc_ms"] is None
+
+
+# ------------------------------------------------------------------- bridge flags
+
+
+@pytest.mark.parametrize(
+    ("transport", "loop", "flags"),
+    [
+        (hist({5: 20}, 70.0), None, ["bridge_late"]),
+        (hist({5: 19}, 70.0), None, []),  # too few frames to say
+        (hist({4: 20}, 50.0), None, []),  # p95 under 50 ms
+        (None, {"p50": 1.0, "p99": 100.0, "max": 150.0}, ["bridge_busy"]),
+        (None, {"p50": 1.0, "p99": 99.9, "max": 150.0}, []),
+        (hist({5: 20}, 70.0), {"p50": 1.0, "p99": 120.0, "max": 150.0}, ["bridge_late", "bridge_busy"]),
+    ],
+)
+def test_bridge_flags(
+    engine: Z2MLatency,
+    clock: Clock,
+    transport: dict | None,
+    loop: dict | None,
+    flags: list[str],
+) -> None:
+    deliver(engine, clock, window(NOON, transport=transport, loop=loop))
+
+    assert engine.report("24h", now=clock.now)["bridge"]["flags"] == flags
+
+
+def test_a_slow_trip_to_home_assistant_is_flagged_and_implausible_clocks_are_dropped(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    # 150 ms every minute for four minutes: not enough samples yet.
+    for minute in range(4):
+        deliver(engine, clock, window(NOON + 60 * minute), delay_ms=150.0)
+    bridge = engine.report("24h", now=clock.now)["bridge"]
+    assert bridge["z2m_to_ha_ms"]["n"] == 4
+    assert bridge["flags"] == []
+
+    deliver(engine, clock, window(NOON + 240), delay_ms=150.0)
+    assert engine.report("24h", now=clock.now)["bridge"]["flags"] == ["mqtt_slow"]
+
+
+def test_the_two_clocks_can_disagree_a_little_but_not_a_lot(
+    hass: HomeAssistant, clock: Clock
+) -> None:
+    fresh = Z2MLatency(hass, BASE, lambda: DEVICES)
+    fresh._time = clock
+    fresh.set_installed(True)
+    # Slightly ahead of us: a sample of zero. Far ahead, or a minute behind: no sample.
+    for minute, delay in enumerate((12.0, -30.0, -80.0, 61_000.0)):
+        deliver(fresh, clock, window(NOON + 60 * minute), delay_ms=delay)
+
+    to_ha = fresh.report("24h", now=clock.now)["bridge"]["z2m_to_ha_ms"]
+
+    assert to_ha["n"] == 2
+    assert to_ha["max"] == 12.0
+
+
+# ------------------------------------------------------- merging, tiers, retention
+
+
+def test_windows_merge_into_the_hour_and_day_they_ended_in(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    hour = DAY0 + 10 * 3600
+    for end, n in ((hour - 30, 2), (hour + 30, 3), (hour + 90, 4)):
+        deliver(engine, clock, window(end, {PLUG: {"rt": rt({2: n}, 15.0)}}))
+    now = hour + 100
+
+    def total(name: str) -> int:
+        return engine.report(name, now=now)["devices"][PLUG]["rt"]["n"]
+
+    assert [total(name) for name in ("1h", "24h", "7d", "14d")] == [9, 9, 9, 9]
+
+    by_hour = engine.device_report(PLUG, "24h", now=now)["series"]
+    assert [(p["t"], p["n"]) for p in by_hour] == [(hour - 3600, 2), (hour, 7)]
+    by_day = engine.device_report(PLUG, "7d", now=now)["series"]
+    assert [(p["t"], p["n"]) for p in by_day] == [(DAY0, 9)]
+    by_minute = engine.device_report(PLUG, "1h", now=now)["series"]
+    assert [p["n"] for p in by_minute] == [2, 3, 4]
+    assert [p["t"] for p in by_minute] == [hour - 90, hour - 30, hour + 30]
+
+
+def test_old_data_ages_out_of_a_window_but_stays_in_the_longer_ones(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(DAY0 + 10 * 3600 + 30, {PLUG: {"rt": rt({2: 5}, 15.0)}}))
+    deliver(engine, clock, window(DAY0 + 86_400 + 11 * 3600, {PLUG: {"rt": rt({2: 1}, 15.0)}}))
+    now = DAY0 + 86_400 + 11 * 3600 + 200  # 25 hours after the first window
+
+    def count(name: str) -> int:
+        return engine.report(name, now=now)["devices"][PLUG]["rt"]["n"]
+
+    assert count("1h") == 1
+    assert count("24h") == 1
+    assert count("7d") == 6
+    assert count("14d") == 6
+    assert [p["n"] for p in engine.device_report(PLUG, "7d", now=now)["series"]] == [5, 1]
+
+
+def test_history_is_capped_at_24_hours_and_14_days(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    for day in range(16):
+        deliver(engine, clock, window(DAY0 + day * 86_400 + 600, {PLUG: {"rt": rt({2: 1}, 15.0)}}))
+
+    assert len(engine.daily) == 14
+    assert len(engine.hourly) == 1
+    assert len(engine.minute) == 16
+    assert engine.report("14d", now=clock.now)["devices"][PLUG]["rt"]["n"] == 14
+
+
+def test_the_one_minute_ring_keeps_the_last_hour_of_windows(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    for minute in range(75):
+        deliver(engine, clock, window(NOON + 60 * minute, {PLUG: {"rt": rt({2: 1}, 15.0)}}))
+
+    assert len(engine.minute) == 60
+    assert engine.report("1h", now=clock.now)["devices"][PLUG]["rt"]["n"] == 60
+
+
+def test_a_replayed_or_older_window_is_ignored_and_a_new_boot_is_not(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {PLUG: {"rt": rt({2: 3}, 15.0)}}
+    assert deliver(engine, clock, window(NOON, entry))
+    assert deliver(engine, clock, window(NOON + 60, entry))
+
+    assert not deliver(engine, clock, window(NOON + 60, entry)), "the same window twice"
+    assert not deliver(engine, clock, window(NOON, entry)), "older than one already merged"
+    assert engine.report("24h", now=clock.now)["devices"][PLUG]["rt"]["n"] == 6
+
+    # Zigbee2MQTT restarted: a different boot starts counting afresh, it does not
+    # subtract, and nothing is lost.
+    assert deliver(engine, clock, window(NOON + 120, entry, boot="boot-2"))
+    assert deliver(engine, clock, window(NOON + 180, entry, boot="boot-2"))
+    assert engine.report("24h", now=clock.now)["devices"][PLUG]["rt"]["n"] == 12
+
+
+def test_windows_that_are_not_ours_are_ignored(engine: Z2MLatency, clock: Clock) -> None:
+    good = window(NOON, {PLUG: {"rt": rt({2: 3}, 15.0)}})
+    assert not engine.ingest({**good, "v": 2}, NOON)
+    assert not engine.ingest({**good, "bounds": [5, 10]}, NOON)
+    assert not engine.ingest({**good, "t1": None}, NOON)
+    assert not engine.ingest({**good, "t0": good["t1"] + 1}, NOON)
+    assert engine.report("24h", now=NOON)["devices"] == {}
+    assert engine.received_at is None
+
+
+def test_only_devices_still_on_the_network_are_kept(engine: Z2MLatency, clock: Clock) -> None:
+    entry = {"rt": rt({2: 3}, 15.0)}
+    deliver(engine, clock, window(NOON, {PLUG: entry, GONE: entry}))
+
+    assert set(engine.report("24h", now=clock.now)["devices"]) == {PLUG}
+
+
+def test_before_the_device_list_is_known_nothing_is_thrown_away(
+    hass: HomeAssistant, clock: Clock
+) -> None:
+    early = Z2MLatency(hass, BASE, lambda: [])
+    early._time = clock
+    early.set_installed(True)
+    entry = {"rt": rt({2: 3}, 15.0)}
+    deliver(early, clock, window(NOON, {PLUG: entry}))
+
+    assert set(early.report("24h", now=clock.now)["devices"]) == {PLUG}
+
+
+def test_a_device_that_leaves_takes_its_history_with_it_and_an_empty_list_prunes_nothing(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {"rt": rt({2: 3}, 15.0), "route": route([RELAY], at=NOON * 1000)}
+    deliver(engine, clock, window(NOON, {PLUG: entry, LEAF: entry}))
+
+    engine.reconcile(set())
+    assert set(engine.report("24h", now=clock.now)["devices"]) == {PLUG, LEAF}
+
+    engine.reconcile({PLUG})
+    for tier in ("1h", "24h", "14d"):
+        assert set(engine.report(tier, now=clock.now)["devices"]) == {PLUG}, tier
+    assert LEAF not in engine.routes
+    assert PLUG in engine.routes
+
+
+def test_loop_lag_is_averaged_by_time_and_keeps_its_true_maximum(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, loop={"p50": 1.0, "p99": 10.0, "max": 20.0}, span=60))
+    deliver(engine, clock, window(NOON + 180, loop={"p50": 3.0, "p99": 30.0, "max": 90.0}, span=180))
+
+    # Weighted by the seconds each covers: 1 minute and 3 minutes.
+    assert engine.report("24h", now=clock.now)["bridge"]["loop_lag_ms"] == {
+        "p50": 2.5,
+        "p99": 25.0,
+        "max": 90.0,
+    }
+
+
+def test_the_clock_state_and_capabilities_are_those_of_the_newest_window(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, clock="learning"))
+    assert engine.report("24h", now=clock.now)["bridge"]["clock"] == "learning"
+    deliver(engine, clock, window(NOON + 60, clock="locked"))
+    report = engine.report("24h", now=clock.now)
+
+    assert report["bridge"]["clock"] == "locked"
+    assert report["caps"] == CAPS
+    assert report["received_at"] == clock.now
+    assert report["config"] == LATENCY_CONFIG_DEFAULT
+
+
+# -------------------------------------------------------- one device, and its series
+
+
+def test_a_device_can_be_asked_for_by_name_or_address_and_comes_with_its_history(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    for minute, (n, p) in enumerate(((3, 2), (5, 10))):
+        deliver(
+            engine,
+            clock,
+            window(
+                NOON + 60 * minute,
+                {PLUG: {"rt": rt({p: n}, 400.0), "rx": {"n": 4, "lqi": 100, "transport": hist({1: 4}, 7.0), "proc": None}}},
+            ),
+        )
+
+    by_name = engine.device_report("Kitchen plug", "1h", now=clock.now)
+    by_ieee = engine.device_report(PLUG, "1h", now=clock.now)
+
+    assert by_name == by_ieee
+    assert by_name["rt"]["n"] == 8
+    assert [(p["n"], p["fail"]) for p in by_name["series"]] == [(3, 0), (5, 0)]
+    assert [p["n"] for p in by_name["rx_series"]] == [4, 4]
+    assert by_name["rx_series"][0]["max"] == 7.0
+    with pytest.raises(LatencyError, match="Nobody"):
+        engine.device_report("Nobody", "1h", now=clock.now)
+
+
+def test_a_device_with_nothing_in_the_window_still_answers(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON))
+
+    assert engine.device_report(SENSOR, "24h", now=clock.now) == {
+        "flags": [],
+        "via": None,
+        "rt": None,
+        "rx": None,
+        "route": None,
+        "series": [],
+        "rx_series": [],
+    }
+
+
+# ------------------------------------------------------------------- persistence
+
+
+async def test_hourly_and_daily_history_survive_a_restart_but_the_minute_ring_does_not(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {"rt": rt({2: 3}, 15.0), "route": route([RELAY], hops=2, at=NOON * 1000)}
+    deliver(engine, clock, window(NOON, {PLUG: entry}))
+    engine.set_installed(False, "bridge unreachable")
+    await engine.async_set_config(False)  # an unreachable bridge: the choice is only stored
+    await engine.async_flush()
+    assert hass_storage["z2m.latency"]["data"]["config"]["background"] is False
+
+    reloaded = Z2MLatency(hass, BASE, lambda: DEVICES)
+    reloaded._time = clock
+    await reloaded.async_load()
+
+    again = reloaded.report("24h", now=clock.now)
+    assert again["supported"], "history restored, so there is something to show"
+    assert again["devices"][PLUG]["rt"]["n"] == 3
+    assert again["devices"][PLUG]["route"]["relays"] == [RELAY]
+    assert again["config"] == {"background": False, "interval": 300}
+    assert again["received_at"] == engine.received_at
+    assert reloaded.report("1h", now=clock.now)["devices"] == {}
+    assert reloaded.report("7d", now=clock.now)["devices"][PLUG]["rt"]["n"] == 3
+
+    # ... and keeps merging into the restored hour rather than starting a second one.
+    echo = {"background": False, "interval": 300}
+    deliver(reloaded, clock, window(NOON + 60, {PLUG: entry}, boot="boot-2", config=echo))
+    assert reloaded.report("24h", now=clock.now)["devices"][PLUG]["rt"]["n"] == 6
+    assert len(reloaded.hourly) == 1
+
+
+async def test_history_older_than_the_retention_is_dropped_when_it_is_loaded(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rt": rt({2: 3}, 15.0)}}))
+    await engine.async_flush()
+
+    later = Z2MLatency(hass, BASE, lambda: DEVICES)
+    later._time = Clock(NOON + 20 * 86_400)
+    await later.async_load()
+
+    assert later.hourly == {}
+    assert later.daily == {}
+
+
+@pytest.mark.parametrize("damage", [{"hourly": {"x": {}}}, {"hourly": [1]}, {"daily": {"1": 5}}, "text"])
+async def test_a_damaged_history_file_starts_empty_instead_of_stopping_setup(
+    hass: HomeAssistant, hass_storage: dict, clock: Clock, damage
+) -> None:
+    hass_storage["z2m.latency"] = {"version": 1, "minor_version": 1, "key": "z2m.latency", "data": damage}
+    fresh = Z2MLatency(hass, BASE, lambda: DEVICES)
+    fresh._time = clock
+
+    await fresh.async_load()
+
+    assert fresh.report("24h", now=clock.now)["devices"] == {}
+
+
+# ----------------------------------------------------------- supported, and why not
+
+
+def test_before_the_extension_is_known_to_be_there_the_answer_is_a_reason_not_an_error(
+    hass: HomeAssistant, clock: Clock
+) -> None:
+    fresh = Z2MLatency(hass, BASE, lambda: DEVICES)
+    fresh._time = clock
+
+    report = fresh.report("24h", now=clock.now)
+
+    assert report["supported"] is False
+    assert "still being set up" in report["reason"]
+    assert report["devices"] == {}
+    assert report["bridge"]["flags"] == []
+    assert report["bridge"]["radio_to_z2m_ms"] == {"n": 0, "p50": None, "p95": None, "max": None}
+    assert report["bridge"]["loop_lag_ms"] is None
+    assert report["received_at"] is None
+
+
+def test_when_the_extension_cannot_be_installed_nothing_is_shown_and_why_is_said(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rt": rt({2: 3}, 15.0)}}))
+    engine.set_installed(False, "Zigbee2MQTT has external extensions turned off.")
+
+    report = engine.report("24h", now=clock.now)
+
+    assert report["supported"] is False
+    assert report["reason"] == "Zigbee2MQTT has external extensions turned off."
+    assert report["devices"] == {}, "stale numbers are not shown beside a reason"
+    assert report["received_at"] == engine.received_at
+
+    engine.set_installed(True)
+    assert engine.report("24h", now=clock.now)["supported"] is True
+
+
+def test_an_installed_extension_that_never_reports_is_called_out_after_a_grace_period(
+    hass: HomeAssistant, clock: Clock
+) -> None:
+    fresh = Z2MLatency(hass, BASE, lambda: DEVICES)
+    fresh._time = clock
+    fresh.set_installed(True)
+
+    assert fresh.report("24h", now=clock.now + LATENCY_FIRST_WINDOW_GRACE - 1)["supported"] is True
+    late = fresh.report("24h", now=clock.now + LATENCY_FIRST_WINDOW_GRACE + 1)
+    assert late["supported"] is False
+    assert "has not reported yet" in late["reason"]
+
+
+async def test_a_broker_that_is_gone_is_reported_in_words_not_as_a_crash(
+    engine: Z2MLatency,
+) -> None:
+    # No MQTT integration is set up here, which is what a lost broker looks like.
+    with pytest.raises(LatencyError, match="MQTT broker"):
+        await engine.async_probe(PLUG, 1)
+    assert engine._waiters == {}
+
+    # A preference that cannot be sent yet is still stored, and the call succeeds.
+    assert await engine.async_set_config(False) == {"config": {"background": False, "interval": 300}}
+
+
+# ----------------------------------------------------- the integration, end to end
+
+
+@pytest.fixture
+async def loaded(hass: HomeAssistant, mqtt) -> AsyncGenerator[MockConfigEntry]:
+    entry = MockConfigEntry(domain=DOMAIN, title="Zigbee", data={CONF_BASE_TOPIC: BASE})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_mqtt_message(hass, f"{BASE}/bridge/devices", json.dumps(DEVICES))
+    await hass.async_block_till_done()
+    yield entry
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+def latency_of(hass: HomeAssistant, entry: MockConfigEntry) -> Z2MLatency:
+    return hass.data[DOMAIN][entry.entry_id].latency
+
+
+async def ask(client, number: int, message: dict) -> dict:
+    await client.send_json({"id": number, **message})
+    return await client.receive_json()
+
+
+async def published(mqtt, suffix: str, index: int = 0) -> dict:
+    """The `index`th message the integration published on `<base>/<suffix>`."""
+    for _ in range(300):
+        found = [
+            call
+            for call in mqtt.async_publish.call_args_list
+            if call.args[0] == f"{BASE}/{suffix}"
+        ]
+        if len(found) > index:
+            return json.loads(found[index].args[1])
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"nothing was published on {suffix}")
+
+
+def fire_window(hass: HomeAssistant, win: dict) -> None:
+    async_fire_mqtt_message(hass, f"{BASE}/bridge/z2m_timing", json.dumps(win))
+
+
+def reply(hass: HomeAssistant, transaction: str, **body) -> None:
+    async_fire_mqtt_message(
+        hass,
+        f"{BASE}/bridge/response/z2m_timing",
+        json.dumps({"transaction": transaction, **body}),
+    )
+
+
+async def settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_a_window_published_by_the_extension_reaches_the_card(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+
+    before = await ask(client, 1, {"type": "z2m/latency"})
+    assert before["success"], before
+    assert before["result"]["supported"] is False
+    assert before["result"]["window"] == "24h"
+
+    now = latency_of(hass, loaded)._time()
+    fire_window(
+        hass,
+        window(now - 5, {PLUG: {"rt": rt({2: 40, 3: 2}, 31.0, fail=1)}, GONE: {"rt": rt({2: 1}, 5.0)}}),
+    )
+    await settle()
+    after = await ask(client, 2, {"type": "z2m/latency", "window": "1h"})
+
+    result = after["result"]
+    assert result["supported"] is True
+    assert result["window"] == "1h"
+    assert set(result["devices"]) == {PLUG}
+    assert result["devices"][PLUG]["rt"]["n"] == 42
+    assert result["devices"][PLUG]["rt"]["fail"] == 1
+    assert result["bridge"]["clock"] == "locked"
+    assert result["received_at"] == pytest.approx(now, abs=5)
+
+    bad = await ask(client, 3, {"type": "z2m/latency", "window": "3d"})
+    assert bad["error"]["code"] == "invalid_format"
+
+
+async def test_one_device_can_be_asked_for_by_name_and_an_unknown_one_is_a_clean_error(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    now = latency_of(hass, loaded)._time()
+    fire_window(hass, window(now - 5, {PLUG: {"rt": rt({2: 6}, 15.0)}}))
+    await settle()
+
+    named = await ask(client, 1, {"type": "z2m/latency/device", "device": "Kitchen plug", "window": "1h"})
+    unknown = await ask(client, 2, {"type": "z2m/latency/device", "device": "Nobody"})
+
+    assert named["success"], named
+    assert named["result"]["rt"]["n"] == 6
+    assert [p["n"] for p in named["result"]["series"]] == [6]
+    assert unknown["success"] is False
+    assert unknown["error"]["code"] == "z2m_error"
+    assert "Nobody" in unknown["error"]["message"]
+
+
+async def test_a_device_removed_from_the_network_disappears_from_the_answer(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    now = latency_of(hass, loaded)._time()
+    entry = {"rt": rt({2: 6}, 15.0)}
+    fire_window(hass, window(now - 5, {PLUG: entry, LEAF: entry}))
+    await settle()
+    async_fire_mqtt_message(
+        hass, f"{BASE}/bridge/devices", json.dumps([d for d in DEVICES if d["ieee_address"] != LEAF])
+    )
+    await hass.async_block_till_done()
+
+    result = (await ask(client, 1, {"type": "z2m/latency"}))["result"]
+
+    assert set(result["devices"]) == {PLUG}
+
+
+async def test_a_card_that_subscribes_is_told_about_each_merged_window(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    started = await ask(client, 1, {"type": "z2m/latency/subscribe"})
+    assert started["success"], started
+
+    now = latency_of(hass, loaded)._time()
+    fire_window(hass, window(now - 5))
+    async with asyncio.timeout(5):
+        event = await client.receive_json()
+
+    assert event["id"] == 1
+    assert event["type"] == "event"
+    assert event["event"]["type"] == "window"
+    assert event["event"]["received_at"] == latency_of(hass, loaded).received_at
+
+    # The same window again is not news.
+    fire_window(hass, window(now - 5))
+    await settle()
+    await hass.async_block_till_done()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            await client.receive_json()
+
+
+async def test_a_probe_goes_to_the_extension_and_its_answer_comes_back_verbatim(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    latency_of(hass, loaded).set_installed(True)
+
+    await client.send_json({"id": 1, "type": "z2m/latency/probe", "device": "Kitchen plug"})
+    request = await published(mqtt, "bridge/request/z2m_timing")
+    assert request["action"] == "probe"
+    assert request["ieeeAddr"] == PLUG
+    assert request["count"] == 3
+    results = [{"ok": True, "ms": 38.2, "attempts": 1}, {"ok": False, "error": "timeout", "ms": 10012.0}]
+    reply(hass, request["transaction"], name="Kitchen plug", type="Router", results=results)
+    answer = await client.receive_json()
+
+    assert answer["success"], answer
+    assert answer["result"] == {"results": results, "name": "Kitchen plug", "type": "Router"}
+
+
+async def test_a_refused_probe_surfaces_the_extensions_own_words(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    latency_of(hass, loaded).set_installed(True)
+
+    await client.send_json({"id": 1, "type": "z2m/latency/probe", "device": SENSOR, "count": 5})
+    request = await published(mqtt, "bridge/request/z2m_timing")
+    assert request["count"] == 5
+    reply(hass, request["transaction"], error="Door sensor is battery powered and sleeps; it cannot be probed")
+    answer = await client.receive_json()
+
+    assert answer["success"] is False
+    assert answer["error"]["code"] == "z2m_error"
+    assert answer["error"]["message"] == "Door sensor is battery powered and sleeps; it cannot be probed"
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        ({"device": "Kitchen plug", "count": 0}, "invalid_format"),
+        ({"device": "Kitchen plug", "count": 6}, "invalid_format"),
+        ({"device": "Kitchen plug", "count": "3"}, "invalid_format"),
+        ({"count": 3}, "invalid_format"),
+        ({"device": "Nobody"}, "z2m_error"),
+    ],
+)
+async def test_a_probe_is_refused_before_anything_is_sent(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, message: dict, code: str
+) -> None:
+    client = await hass_ws_client(hass)
+    latency_of(hass, loaded).set_installed(True)
+    mqtt.async_publish.reset_mock()
+
+    answer = await ask(client, 1, {"type": "z2m/latency/probe", **message})
+
+    assert answer["error"]["code"] == code
+    assert not [c for c in mqtt.async_publish.call_args_list if c.args[0].endswith("z2m_timing")]
+
+
+async def test_a_probe_without_the_extension_says_why_instead_of_waiting(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    latency_of(hass, loaded).set_installed(False, "Zigbee2MQTT has external extensions turned off.")
+
+    answer = await ask(client, 1, {"type": "z2m/latency/probe", "device": "Kitchen plug"})
+
+    assert answer["error"]["code"] == "z2m_error"
+    assert answer["error"]["message"] == "Zigbee2MQTT has external extensions turned off."
+
+
+async def test_a_probe_that_is_never_answered_times_out_with_a_plain_message(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, monkeypatch
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+    monkeypatch.setattr("custom_components.z2m.latency.LATENCY_PROBE_PING_TIMEOUT", 0.0)
+    monkeypatch.setattr("custom_components.z2m.latency.LATENCY_PROBE_MARGIN", 0.05)
+
+    answer = await ask(client, 1, {"type": "z2m/latency/probe", "device": "Kitchen plug", "count": 1})
+
+    assert answer["error"]["code"] == "z2m_error"
+    assert "did not answer" in answer["error"]["message"]
+    assert engine._waiters == {}
+
+
+async def test_switching_background_probing_is_remembered_and_sent_to_the_extension(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+
+    await client.send_json({"id": 1, "type": "z2m/latency/config", "background": False})
+    request = await published(mqtt, "bridge/request/z2m_timing")
+    assert request["action"] == "config"
+    assert request["background"] is False
+    reply(hass, request["transaction"], config={"background": False, "interval": 300})
+    answer = await client.receive_json()
+
+    assert answer["success"], answer
+    assert answer["result"] == {"config": {"background": False, "interval": 300}}
+    assert engine.config["background"] is False
+    shown = (await ask(client, 2, {"type": "z2m/latency"}))["result"]
+    assert shown["config"] == {"background": False, "interval": 300}
+
+    bad = await ask(client, 3, {"type": "z2m/latency/config", "background": "off"})
+    assert bad["error"]["code"] == "invalid_format"
+
+
+async def test_the_preference_is_kept_even_when_the_extension_cannot_be_reached_yet(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = latency_of(hass, loaded)
+    engine.set_installed(False, "not installed")
+
+    answer = await ask(client, 1, {"type": "z2m/latency/config", "background": False})
+
+    assert answer["result"] == {"config": {"background": False, "interval": 300}}
+    assert not [c for c in mqtt.async_publish.call_args_list if c.args[0].endswith("z2m_timing")]
+
+
+async def test_reading_is_open_to_everyone_but_probing_and_configuring_need_an_admin(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client, hass_read_only_access_token
+) -> None:
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+    mqtt.async_publish.reset_mock()
+
+    for number, message in enumerate(
+        (
+            {"type": "z2m/latency"},
+            {"type": "z2m/latency/device", "device": PLUG},
+            {"type": "z2m/latency/subscribe"},
+        ),
+        start=1,
+    ):
+        assert (await ask(client, number, message))["success"], message
+    for number, message in enumerate(
+        (
+            {"type": "z2m/latency/probe", "device": PLUG},
+            {"type": "z2m/latency/config", "background": False},
+        ),
+        start=10,
+    ):
+        answer = await ask(client, number, message)
+        assert answer["error"]["code"] == "unauthorized", message
+
+    assert engine.config["background"] is True
+    assert not [c for c in mqtt.async_publish.call_args_list if c.args[0].endswith("z2m_timing")]
+
+
+async def test_when_the_extension_disagrees_with_the_saved_preference_it_is_told_again_but_not_too_often(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt
+) -> None:
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+    clock = Clock(NOON)
+    engine._time = clock
+    engine.config["background"] = False  # chosen earlier, then Z2M restarted
+    stale = {"background": True, "interval": 300}
+
+    def stale_window(minute: int) -> dict:
+        return window(NOON + 60 * minute, config=stale)
+
+    def sends() -> int:
+        return len([c for c in mqtt.async_publish.call_args_list if c.args[0].endswith("request/z2m_timing")])
+
+    clock.now = NOON + 1
+    fire_window(hass, stale_window(0))
+    request = await published(mqtt, "bridge/request/z2m_timing")
+    assert request["action"] == "config"
+    assert request["background"] is False
+    reply(hass, request["transaction"], config={"background": False, "interval": 300})
+    await settle()
+
+    clock.now = NOON + 10  # a window 10 s later still disagrees: not yet
+    fire_window(hass, stale_window(1))
+    await settle()
+    await asyncio.sleep(0.05)
+    assert sends() == 1
+
+    clock.now = NOON + 40  # past the 30 s back-off: again
+    fire_window(hass, stale_window(2))
+    second = await published(mqtt, "bridge/request/z2m_timing", 1)
+    reply(hass, second["transaction"], config={"background": False, "interval": 300})
+    await settle()
+    assert sends() == 2
+
+    clock.now = NOON + 100  # it agrees now: nothing more to say
+    fire_window(hass, window(NOON + 180, config={"background": False, "interval": 300}))
+    await settle()
+    await asyncio.sleep(0.05)
+    assert sends() == 2
+
+
+async def test_a_response_nobody_asked_for_or_garbage_on_the_topics_is_ignored(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    reply(hass, "someone-elses-transaction", config={})
+    async_fire_mqtt_message(hass, f"{BASE}/bridge/response/z2m_timing", "not json")
+    async_fire_mqtt_message(hass, f"{BASE}/bridge/response/z2m_timing", "[1, 2]")
+    for payload in ("not json", "[1, 2]", "3", "null"):
+        async_fire_mqtt_message(hass, f"{BASE}/bridge/z2m_timing", payload)
+    await hass.async_block_till_done()
+
+    answer = await ask(client, 1, {"type": "z2m/latency"})
+
+    assert answer["success"]
+    assert answer["result"]["received_at"] is None
+
+
+async def test_unloading_writes_the_history_so_a_reload_does_not_lose_the_last_minutes(
+    hass: HomeAssistant, hass_storage: dict, mqtt
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="Zigbee", data={CONF_BASE_TOPIC: BASE})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_mqtt_message(hass, f"{BASE}/bridge/devices", json.dumps(DEVICES))
+    await hass.async_block_till_done()
+    now = latency_of(hass, entry)._time()
+    fire_window(hass, window(now - 5, {PLUG: {"rt": rt({2: 7}, 15.0)}}))
+    await settle()
+    assert "z2m.latency" not in hass_storage, "saved on a delay, not on every window"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    saved = hass_storage["z2m.latency"]["data"]
+    assert saved["hourly"] and saved["daily"]
+    [bucket] = saved["daily"].values()
+    assert bucket["dev"][PLUG]["rt"]["n"] == 7
+
+
+# --------------------------------------------------------------------- installation
+
+
+def extension_sources() -> dict[str, str]:
+    return {
+        name: (INTEGRATION / name).read_text(encoding="utf8")
+        for name in (EXTENSION_NAME, TIMING_EXTENSION_NAME)
+    }
+
+
+async def announce(
+    hass: HomeAssistant, *, external_js: bool, extensions: dict[str, str] | None = None
+) -> None:
+    """What Zigbee2MQTT publishes retained: its info and the extensions it holds."""
+    async_fire_mqtt_message(
+        hass,
+        f"{BASE}/bridge/info",
+        json.dumps({"version": "2.14.4", "config": {"advanced": {"enable_external_js": external_js}}}),
+        retain=True,
+    )
+    async_fire_mqtt_message(
+        hass,
+        f"{BASE}/bridge/extensions",
+        json.dumps([{"name": n, "code": c} for n, c in (extensions or {}).items()]),
+        retain=True,
+    )
+
+
+async def serve_saves(hass: HomeAssistant, mqtt, saved: list[dict], refuse: dict[str, str]) -> None:
+    """Answer `extension/save` the way Zigbee2MQTT does, until cancelled."""
+    handled = 0
+    while True:
+        calls = [
+            c for c in mqtt.async_publish.call_args_list
+            if c.args[0] == f"{BASE}/bridge/request/extension/save"
+        ]
+        for call in calls[handled:]:
+            body = json.loads(call.args[1])
+            saved.append(body)
+            error = refuse.get(body["name"])
+            async_fire_mqtt_message(
+                hass,
+                f"{BASE}/bridge/response/extension/save",
+                json.dumps(
+                    {"transaction": body["transaction"], "status": "error", "error": error}
+                    if error
+                    else {"transaction": body["transaction"], "status": "ok", "data": {}}
+                ),
+            )
+        handled = len(calls)
+        await asyncio.sleep(0.005)
+
+
+async def install(
+    hass: HomeAssistant,
+    loaded: MockConfigEntry,
+    mqtt,
+    *,
+    external_js: bool = True,
+    held: dict[str, str] | None = None,
+    refuse: dict[str, str] | None = None,
+) -> list[dict]:
+    """Let the setup-time installer run against a Zigbee2MQTT that holds `held`."""
+    saved: list[dict] = []
+    server = asyncio.create_task(serve_saves(hass, mqtt, saved, refuse or {}))
+    try:
+        await announce(hass, external_js=external_js, extensions=held)
+        for _ in range(500):
+            if hass.data[DOMAIN][loaded.entry_id].latency.installed is not None:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the installer never finished")
+    finally:
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server
+    return saved
+
+
+async def test_both_extensions_are_installed_when_zigbee2mqtt_holds_neither(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt
+) -> None:
+    saved = await install(hass, loaded, mqtt)
+
+    assert {body["name"]: body["code"] for body in saved} == extension_sources()
+    data = hass.data[DOMAIN][loaded.entry_id]
+    assert data.stream_ready is True
+    assert data.latency.installed is True
+
+
+async def test_extensions_zigbee2mqtt_already_holds_are_left_alone(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt
+) -> None:
+    saved = await install(hass, loaded, mqtt, held=extension_sources())
+
+    assert saved == []
+    data = hass.data[DOMAIN][loaded.entry_id]
+    assert data.stream_ready is True
+    assert data.latency.installed is True
+
+
+async def test_only_the_extension_that_differs_is_replaced(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt
+) -> None:
+    held = {**extension_sources(), TIMING_EXTENSION_NAME: "// an older version\n"}
+
+    saved = await install(hass, loaded, mqtt, held=held)
+
+    assert [body["name"] for body in saved] == [TIMING_EXTENSION_NAME]
+    assert saved[0]["code"] == extension_sources()[TIMING_EXTENSION_NAME]
+
+
+async def test_with_external_extensions_switched_off_nothing_is_installed_and_the_reason_is_shown(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    saved = await install(hass, loaded, mqtt, external_js=False)
+
+    assert saved == []
+    data = hass.data[DOMAIN][loaded.entry_id]
+    assert data.stream_ready is False
+    client = await hass_ws_client(hass)
+    result = (await ask(client, 1, {"type": "z2m/latency"}))["result"]
+    assert result["supported"] is False
+    assert "enable_external_js" in result["reason"]
+    assert result["devices"] == {}
+
+
+async def test_the_timing_extension_being_refused_does_not_take_the_map_extension_with_it(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    saved = await install(
+        hass, loaded, mqtt, refuse={TIMING_EXTENSION_NAME: "SyntaxError: nope"}
+    )
+
+    assert [body["name"] for body in saved] == [EXTENSION_NAME, TIMING_EXTENSION_NAME]
+    data = hass.data[DOMAIN][loaded.entry_id]
+    assert data.stream_ready is True
+    client = await hass_ws_client(hass)
+    result = (await ask(client, 1, {"type": "z2m/latency"}))["result"]
+    assert result["supported"] is False
+    assert "SyntaxError: nope" in result["reason"]
+
+
+async def test_the_map_extension_being_refused_does_not_stop_response_times(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt
+) -> None:
+    await install(hass, loaded, mqtt, refuse={EXTENSION_NAME: "SyntaxError: nope"})
+
+    data = hass.data[DOMAIN][loaded.entry_id]
+    assert data.stream_ready is False
+    assert data.latency.installed is True

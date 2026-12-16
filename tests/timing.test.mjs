@@ -1,0 +1,1010 @@
+/**
+ * Tests for the Zigbee2MQTT timing extension (custom_components/z2m/z2m_ha_timing.js).
+ *
+ * The extension sits in the send path of a live Zigbee network, so the first group
+ * of tests is about what it must NEVER do: change the result, timing or error of a
+ * send, double-wrap, leave a hook behind, or throw out of start(). The rest checks
+ * what it measures, against fakes of the Zigbee2MQTT objects it touches and a
+ * hand-driven clock (no real sleeping anywhere).
+ *
+ * Run: node tests/timing.test.mjs
+ */
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import Timing, { BOUNDS, RadioClock, bucketIndex, classifyError } from "../custom_components/z2m/z2m_ha_timing.js";
+
+const unhandled = [];
+process.on("unhandledRejection", (reason) => unhandled.push(reason));
+
+let failures = 0;
+async function test(name, fn) {
+    try {
+        await fn();
+        console.log(`ok    ${name}`);
+    } catch (error) {
+        failures++;
+        console.log(`FAIL  ${name}\n${error?.stack ?? error}`);
+    }
+}
+
+const flush = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+};
+
+/* ------------------------------------------------------------------ fakes */
+
+class FakeClock {
+    now = 1000;
+    epoch = 1_797_390_000_000;
+    timers = [];
+    seq = 0;
+    wall = () => this.epoch + this.now;
+    monotonic = () => this.now;
+    setTimeout = (fn, ms) => {
+        const timer = { id: ++this.seq, at: this.now + ms, fn, unref: () => timer };
+        this.timers.push(timer);
+        return timer;
+    };
+    clearTimeout = (timer) => {
+        const i = this.timers.indexOf(timer);
+        if (i >= 0) this.timers.splice(i, 1);
+    };
+    sleep(ms) {
+        return new Promise((resolve) => this.setTimeout(resolve, ms));
+    }
+    async advance(ms) {
+        const end = this.now + ms;
+        for (;;) {
+            let next = null;
+            for (const t of this.timers) {
+                if (t.at <= end && (next === null || t.at < next.at || (t.at === next.at && t.id < next.id))) next = t;
+            }
+            if (next === null) break;
+            this.timers.splice(this.timers.indexOf(next), 1);
+            this.now = Math.max(this.now, next.at);
+            next.fn();
+            await flush();
+        }
+        this.now = end;
+        await flush();
+    }
+    /** Advance in small steps until `promise` settles. */
+    async until(promise, stepMs = 50, maxMs = 120_000) {
+        let done = false;
+        let value;
+        let error;
+        promise.then(
+            (v) => ((done = true), (value = v)),
+            (e) => ((done = true), (error = e)),
+        );
+        for (let spent = 0; !done && spent <= maxMs; spent += stepMs) await this.advance(stepMs);
+        assert.ok(done, "the promise never settled");
+        if (error) throw error;
+        return value;
+    }
+}
+
+class FakeBus {
+    listeners = new Map();
+    on(event, key, cb) {
+        const name = key.constructor.name;
+        if (!this.listeners.has(name)) this.listeners.set(name, []);
+        this.listeners.get(name).push({ event, cb });
+    }
+    onMQTTMessage(key, cb) {
+        this.on("message", key, cb);
+    }
+    onMQTTMessagePublished(key, cb) {
+        this.on("published", key, cb);
+    }
+    onEntityRemoved(key, cb) {
+        this.on("removed", key, cb);
+    }
+    onDeviceLeave(key, cb) {
+        this.on("leave", key, cb);
+    }
+    removeListeners(key) {
+        this.listeners.delete(key.constructor.name);
+    }
+    async emit(event, data) {
+        const all = [...this.listeners.values()].flat().filter((l) => l.event === event);
+        await Promise.all(all.map((l) => l.cb(data)));
+    }
+    count() {
+        return [...this.listeners.values()].flat().length;
+    }
+}
+
+/**
+ * A ZStack-shaped adapter: `sendZclFrameToEndpoint` queues, then calls
+ * `sendZclFrameToEndpointInternal` through `this`, which may recurse for a retry,
+ * exactly like the real one. What each internal call does is scripted.
+ */
+function makeAdapterClass(clock, name = "ZStackAdapter") {
+    const cls = class {
+        znp = new EventEmitter();
+        script = [];
+        calls = [];
+        queueMs = 0;
+        discovered = [];
+        sendZclFrameToEndpoint(ieee, nwk, ep, frame, timeout, disableResponse, disableRecovery, srcEp, profileId) {
+            const run = async () => {
+                if (this.queueMs > 0) await clock.sleep(this.queueMs);
+                return this.sendZclFrameToEndpointInternal(ieee, nwk, ep, 1, frame, timeout, disableResponse, disableRecovery, 0, 0, false, false, false, undefined);
+            };
+            const promise = run();
+            this.lastPromise = promise;
+            return promise;
+        }
+        async sendZclFrameToEndpointInternal(ieee, nwk, ep, srcEp, frame, timeout, disableResponse, disableRecovery, responseAttempt, dataRequestAttempt) {
+            this.calls.push({ ieee, responseAttempt });
+            const step = this.script.shift() ?? { delay: 1, value: { data: 1 } };
+            await clock.sleep(step.delay ?? 0);
+            if (step.error) throw step.error;
+            if (step.retry) {
+                return this.sendZclFrameToEndpointInternal(ieee, nwk, ep, srcEp, frame, timeout, disableResponse, disableRecovery, responseAttempt + 1, dataRequestAttempt, false, false, false, undefined);
+            }
+            return step.value;
+        }
+        async discoverRoute(nwk, waitSettled) {
+            this.discovered.push(nwk);
+        }
+    };
+    Object.defineProperty(cls, "name", { value: name });
+    return cls;
+}
+
+function makeDevice(adapter, { ieee, nwk, name, type = "Router", powerSource = "Mains (single phase)", interviewed = true, disabled = false }) {
+    class FakeEndpoint {
+        static adapter = adapter;
+    }
+    const device = {
+        ieeeAddr: ieee,
+        name,
+        interviewed,
+        options: { disabled },
+        isGroup: () => false,
+        zh: { type, powerSource, networkAddress: nwk, endpoints: [new FakeEndpoint()], ping: async () => {} },
+    };
+    return device;
+}
+
+const READ = { cluster: { ID: 0 }, command: { ID: 0, name: "read" } };
+const TOGGLE = { cluster: { ID: 6 }, command: { ID: 2, name: "toggle" } };
+
+const IEEE = {
+    coordinator: "0x00124b0000000001",
+    plug: "0x00158d00000000a1",
+    sensor: "0x00158d00000000b2",
+    relay: "0x00158d00000000c3",
+    bulb: "0x00158d00000000d4",
+};
+
+/** A whole fake Zigbee2MQTT around one extension instance. */
+function world({ adapterName = "ZStackAdapter", withAdapter = true, extra = {}, devices } = {}) {
+    const clock = new FakeClock();
+    const Adapter = makeAdapterClass(clock, adapterName);
+    const adapter = new Adapter();
+    const list = devices ?? [
+        makeDevice(adapter, { ieee: IEEE.coordinator, nwk: 0, name: "Coordinator", type: "Coordinator" }),
+        makeDevice(adapter, { ieee: IEEE.plug, nwk: 0x1111, name: "Kitchen plug" }),
+        makeDevice(adapter, { ieee: IEEE.sensor, nwk: 0x2222, name: "Hall sensor", type: "EndDevice", powerSource: "Battery" }),
+        makeDevice(adapter, { ieee: IEEE.relay, nwk: 0x3333, name: "Stairs relay" }),
+        makeDevice(adapter, { ieee: IEEE.bulb, nwk: 0x4444, name: "Lounge bulb" }),
+    ];
+    const by = (name) => list.find((d) => d.name === name);
+    const zigbee = {
+        devicesIterator: function* () {
+            if (withAdapter) yield* list;
+        },
+        deviceByNetworkAddress: (nwk) => list.find((d) => d.zh.networkAddress === nwk),
+        resolveEntity: (key) => (typeof key === "string" ? list.find((d) => d.name === key) : list.find((d) => d.ieeeAddr === key?.ieeeAddr)),
+    };
+    const bus = new FakeBus();
+    const published = [];
+    const mqtt = {
+        publish: async (topic, payload, options) => {
+            published.push({ topic, payload, options, at: clock.now });
+        },
+    };
+    const logs = [];
+    const logger = {};
+    for (const level of ["info", "warning", "debug", "error"]) logger[level] = (message) => logs.push(`${level}: ${message}`);
+    const settings = { get: () => ({ mqtt: { base_topic: "zigbee2mqtt" } }) };
+    const loop = {
+        enable() {},
+        disable() {},
+        reset() {},
+        percentile: (p) => (p === 50 ? 10.4e6 : 13.1e6),
+        max: 22e6,
+    };
+    const create = (options = {}) =>
+        new Timing(zigbee, mqtt, {}, () => {}, bus, () => {}, () => {}, () => {}, settings, logger, {
+            now: clock.monotonic,
+            wall: clock.wall,
+            setTimeout: clock.setTimeout,
+            clearTimeout: clock.clearTimeout,
+            loopMonitor: () => loop,
+            startDelayMs: 1e9, // background probing is off unless a test asks for it
+            probeGapMs: 200,
+            ...extra,
+            ...options,
+        });
+    const w = {
+        clock,
+        adapter,
+        Adapter,
+        list,
+        by,
+        zigbee,
+        bus,
+        mqtt,
+        published,
+        logs,
+        create,
+        ext: create(),
+        windows: () => published.filter((p) => p.topic === "bridge/z2m_timing").map((p) => JSON.parse(p.payload)),
+        responses: () => published.filter((p) => p.topic === "bridge/response/z2m_timing").map((p) => JSON.parse(p.payload)),
+        request: async (body) => bus.emit("message", { topic: "zigbee2mqtt/bridge/request/z2m_timing", message: typeof body === "string" ? body : JSON.stringify(body) }),
+        /** Send one frame through the adapter and let the clock run until it settles. */
+        send: async (device, script, { frame = TOGGLE, disableResponse = false, queueMs = 0 } = {}) => {
+            adapter.script.push(...script);
+            adapter.queueMs = queueMs;
+            const promise = adapter.sendZclFrameToEndpoint(device.ieeeAddr, device.zh.networkAddress, 1, frame, 10000, disableResponse, false);
+            try {
+                return await clock.until(promise, 5, 60_000);
+            } finally {
+                adapter.queueMs = 0;
+            }
+        },
+        report: (nwk, { ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0] } = {}) =>
+            adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: nwk, linkquality: lqi, timestamp: ts, clusterid: 6, data: Buffer.from(data) } }),
+        route: (nwk, relays) => adapter.znp.emit("received", { command: { name: "srcRtgInd" }, payload: { dstaddr: nwk, relaycount: relays.length, relaylist: relays } }),
+    };
+    return w;
+}
+
+const plugRound = (w, ms) => w.send(w.by("Kitchen plug"), [{ delay: ms, value: { data: 1 } }]);
+
+/* ------------------------------------------------------------------ pure helpers */
+
+await test("histogram bucket edges: a value on a bound belongs to that bound's bucket", () => {
+    assert.equal(bucketIndex(0), 0);
+    assert.equal(bucketIndex(5), 0);
+    assert.equal(bucketIndex(5.01), 1);
+    assert.equal(bucketIndex(10000), BOUNDS.length - 1);
+    assert.equal(bucketIndex(10000.1), BOUNDS.length);
+});
+
+await test("errors are bucketed from the messages the adapter really throws", () => {
+    assert.equal(classifyError(new Error("Timeout - 0x1 - 1 - 4 - 6 - 2 after 10000ms")), "timeout");
+    assert.equal(classifyError(new Error("Data request failed with error: 'TIMEOUT'")), "timeout");
+    assert.equal(classifyError(new Error("Data request failed with error: 'MAC_NO_ACK' (0xe9)")), "no_ack");
+    assert.equal(classifyError(new Error("Data request failed with error: 'NWK_NO_ROUTE' (0xcd)")), "no_route");
+    assert.equal(classifyError(new Error("Data request failed with error: 'MAC_TRANSACTION_EXPIRED' (0xf0)")), "expired");
+    assert.equal(classifyError(new Error("Data request failed with error: 'MAC_CHANNEL_ACCESS_FAILURE' (0xe1)")), "busy");
+    assert.equal(classifyError(new Error("Data request failed with error: 'BUFFER_FULL' (0x11)")), "busy");
+    assert.equal(classifyError(new Error("something else entirely")), "other");
+    assert.equal(classifyError(new Error("Cannot send messages while in Inter-PAN mode")), null);
+});
+
+/* ------------------------------------------------------------------ radio clock */
+
+function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+const median = (xs) => {
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+};
+
+/**
+ * Frames at about `fps` per second for `seconds`. The radio counter runs `ppm` slow
+ * against the host; each frame is delayed by 0.15 ms plus an exponential tail
+ * (mean 2 ms) on its way to the host, which is what the clock has to see through.
+ */
+function simulate(clock, { from = 0, seconds, fps = 2, ppm = 29, startTs = 777_000, seed = 1, stall = null, restartAt = null, rebootTs = 5000 }) {
+    const rnd = mulberry32(seed);
+    const out = [];
+    let prevH = -Infinity;
+    const dt = 1000 / fps;
+    for (let e = from; e < from + seconds * 1000; e += dt * (0.5 + rnd())) {
+        let delay = 0.15 + -2 * Math.log(1 - rnd());
+        if (stall && e >= stall.at && e < stall.at + stall.ms) delay = stall.at + stall.ms - e + delay;
+        const radioMs = restartAt !== null && e >= restartAt ? e - restartAt : e;
+        const base = restartAt !== null && e >= restartAt ? rebootTs : startTs;
+        const ts = (base + Math.round((radioMs * 1000) / (1 + ppm * 1e-6))) >>> 0;
+        // The host handles frames in arrival order, so its clock never steps back.
+        const h = Math.max(e + 50_000 + delay, prevH + 0.01);
+        prevH = h;
+        out.push({ h, ts, noise: delay - 0.15, stalled: !!(stall && e >= stall.at && e < stall.at + stall.ms) });
+    }
+    return out;
+}
+
+await test("radio clock: learns, locks after 3 minutes, tracks 29 ppm drift, error under half a millisecond", () => {
+    const frames = simulate(null, { seconds: 600 });
+    const clock = new RadioClock();
+    const early = [];
+    const locked = [];
+    for (const f of frames) {
+        const t = clock.observe(f.ts, f.h);
+        if (f.h < 50_000 + 170_000) early.push(t);
+        else if (f.h > 50_000 + 300_000) locked.push({ t, noise: f.noise });
+    }
+    assert.ok(early.every((t) => t === null), "nothing is reported before the clock has locked");
+    assert.equal(clock.state, "locked");
+    assert.ok(Math.abs(clock.driftPpm - 29) < 1.5, `drift ${clock.driftPpm}`);
+    assert.ok(locked.every(({ t }) => t !== null && t >= 0));
+    const err = median(locked.map((x) => x.t)) - median(locked.map((x) => x.noise));
+    assert.ok(Math.abs(err) < 0.5, `baseline error ${err} ms`);
+});
+
+await test("radio clock: the 32-bit counter wrapping mid-run does not disturb it", () => {
+    const frames = simulate(null, { seconds: 600, startTs: 4294967296 - 150_000_000 }); // wraps 150 s in
+    const clock = new RadioClock();
+    const locked = [];
+    for (const f of frames) {
+        const t = clock.observe(f.ts, f.h);
+        if (f.h > 50_000 + 300_000 && t !== null) locked.push({ t, noise: f.noise });
+    }
+    assert.equal(clock.state, "locked");
+    assert.equal(clock.relearns, 0, "a wrap is not a reboot");
+    assert.ok(locked.length > 500);
+    assert.ok(Math.abs(median(locked.map((x) => x.t)) - median(locked.map((x) => x.noise))) < 0.5);
+});
+
+await test("radio clock: a 2.4 s stall shows up as lateness and never drags the baseline", () => {
+    const stall = { at: 420_000, ms: 2400 };
+    const frames = simulate(null, { seconds: 700, stall });
+    const clock = new RadioClock();
+    const during = [];
+    const after = [];
+    for (const f of frames) {
+        const t = clock.observe(f.ts, f.h);
+        if (f.stalled && t !== null) during.push(t);
+        if (f.h > 50_000 + stall.at + stall.ms + 1000 && t !== null) after.push({ t, noise: f.noise });
+    }
+    assert.ok(during.length >= 3, "frames were stuck behind the stall");
+    assert.ok(Math.max(...during) > 1500, `the stall is visible (${Math.max(...during)} ms)`);
+    assert.ok(Math.abs(median(after.map((x) => x.t)) - median(after.map((x) => x.noise))) < 0.5, "baseline unmoved after the stall");
+    assert.equal(clock.relearns, 0);
+});
+
+await test("radio clock: a coordinator reboot is noticed, relearned, and accurate again", () => {
+    const restartAt = 400_000;
+    const frames = simulate(null, { seconds: 1000, restartAt });
+    const clock = new RadioClock();
+    let afterReboot = null;
+    const relocked = [];
+    for (const f of frames) {
+        const t = clock.observe(f.ts, f.h);
+        if (f.h > 50_000 + restartAt && afterReboot === null) {
+            afterReboot = clock.state;
+            assert.equal(t, null, "no transport is reported on the first frame after a reboot");
+        }
+        if (f.h > 50_000 + restartAt + 300_000 && t !== null) relocked.push({ t, noise: f.noise });
+    }
+    assert.equal(afterReboot, "learning");
+    assert.equal(clock.relearns, 1);
+    assert.equal(clock.state, "locked");
+    assert.ok(relocked.length > 300);
+    assert.ok(Math.abs(median(relocked.map((x) => x.t)) - median(relocked.map((x) => x.noise))) < 0.5);
+});
+
+await test("radio clock: a quiet 20 minutes is survived, 40 minutes is a fresh start", () => {
+    const gapped = (gapMinutes) => {
+        const a = simulate(null, { seconds: 400 });
+        const lateStart = 400_000 + gapMinutes * 60_000;
+        const b = simulate(null, { from: lateStart, seconds: 400 });
+        return [...a, ...b];
+    };
+    const run = (frames) => {
+        const clock = new RadioClock();
+        const tail = [];
+        for (const f of frames) {
+            const t = clock.observe(f.ts, f.h);
+            if (f.h > 50_000 + 400_000 && t !== null) tail.push({ t, noise: f.noise });
+        }
+        return { clock, tail };
+    };
+    const short = run(gapped(20));
+    assert.equal(short.clock.relearns, 0);
+    assert.ok(short.tail.length > 300);
+    assert.ok(Math.abs(median(short.tail.map((x) => x.t)) - median(short.tail.map((x) => x.noise))) < 0.5);
+    const long = run(gapped(40));
+    assert.equal(long.clock.relearns, 1);
+});
+
+await test("radio clock: ignores garbage and a single reordered frame", () => {
+    const clock = new RadioClock();
+    assert.equal(clock.observe(undefined, 1), null);
+    assert.equal(clock.observe(-5, 1), null);
+    assert.equal(clock.observe(2 ** 32, 1), null);
+    for (let i = 0; i < 20; i++) clock.observe(1_000_000 + i * 500_000, 100_000 + i * 500);
+    clock.observe(1_000_000 + 19 * 500_000 - 2000, 100_000 + 19 * 500 + 1); // 2 ms "in the past"
+    assert.equal(clock.relearns, 0);
+});
+
+/* ------------------------------------------------------------------ safety of the hooks */
+
+await test("a send passes through untouched: same promise object, same value", async () => {
+    const w = world();
+    await w.ext.start();
+    const value = { data: "reply" };
+    const promise = w.adapter.sendZclFrameToEndpoint(IEEE.plug, 0x1111, 1, TOGGLE, 10000, false, false);
+    assert.equal(promise, w.adapter.lastPromise, "the very promise the adapter made");
+    w.adapter.script.push();
+    await w.clock.until(promise, 5);
+    assert.deepEqual(await promise, { data: 1 });
+    void value;
+    await w.ext.stop();
+    assert.deepEqual(unhandled, []);
+});
+
+await test("a failed send rejects with the original error object and no stray rejection", async () => {
+    const w = world();
+    await w.ext.start();
+    const boom = new Error("Timeout - 0x00158d00000000a1 - 1 - 3 - 6 - 2 after 10000ms");
+    await assert.rejects(w.send(w.by("Kitchen plug"), [{ delay: 30, error: boom }]), (e) => e === boom);
+    assert.deepEqual(unhandled, []);
+    await w.ext.stop();
+});
+
+await test("a fault in the statistics code never reaches the send, and is counted", async () => {
+    let explode = false;
+    const w = world({ extra: {} });
+    const ext = w.create({
+        now: () => {
+            if (explode) throw new Error("stats exploded");
+            return w.clock.now;
+        },
+    });
+    await ext.start();
+    explode = true;
+    const result = await w.send(w.by("Kitchen plug"), [{ delay: 20, value: { data: 7 } }]);
+    assert.deepEqual(result, { data: 7 });
+    explode = false;
+    await assert.rejects(w.send(w.by("Kitchen plug"), [{ delay: 20, error: new Error("nope") }]), /nope/);
+    w.report(0x1111);
+    explode = true;
+    w.report(0x1111); // the znp listener must swallow it as well
+    w.adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: null });
+    explode = false;
+    await w.clock.advance(60_000);
+    assert.ok(w.logs.some((l) => l.includes("statistics fault")));
+    assert.ok(w.windows()[0].bridge.faults >= 1);
+    assert.deepEqual(unhandled, []);
+    await ext.stop();
+});
+
+await test("a synchronous throw from the adapter propagates unchanged", async () => {
+    const w = world();
+    const boom = new Error("sync");
+    w.Adapter.prototype.sendZclFrameToEndpoint = function () {
+        throw boom;
+    };
+    await w.ext.start();
+    assert.throws(() => w.adapter.sendZclFrameToEndpoint(IEEE.plug, 0x1111, 1, TOGGLE, 1, false, false), (e) => e === boom);
+    await w.ext.stop();
+});
+
+await test("start, stop, start does not stack wrappers, and stop restores what was there", async () => {
+    const w = world();
+    const proto = w.Adapter.prototype;
+    const before = {
+        send: proto.sendZclFrameToEndpoint,
+        internal: proto.sendZclFrameToEndpointInternal,
+        discover: proto.discoverRoute,
+    };
+    assert.equal(Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint"), undefined);
+    await w.ext.start();
+    assert.notEqual(w.adapter.sendZclFrameToEndpoint, before.send);
+    assert.equal(w.adapter.znp.listenerCount("received"), 1);
+    await w.ext.stop();
+    assert.equal(Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint"), undefined, "no own property left behind");
+    assert.equal(w.adapter.sendZclFrameToEndpoint, before.send);
+    assert.equal(w.adapter.sendZclFrameToEndpointInternal, before.internal);
+    assert.equal(w.adapter.discoverRoute, before.discover);
+    assert.equal(w.adapter.znp.listenerCount("received"), 0);
+    assert.equal(w.bus.count(), 0);
+    assert.equal(w.clock.timers.length, 0);
+
+    await w.ext.start();
+    await w.ext.start(); // a second start() on a running instance is a no-op
+    await plugRound(w, 40);
+    assert.equal(w.adapter.calls.length, 1, "the adapter ran the request once");
+    await w.clock.advance(60_000);
+    assert.equal(w.windows().at(-1).devices[IEEE.plug].rt.n, 1, "and it was counted once");
+    await w.ext.stop();
+});
+
+await test("a newer copy retires the old copy's hooks instead of stacking on them", async () => {
+    const w = world();
+    const a = w.create();
+    await a.start();
+    const bBus = new FakeBus(); // a second Zigbee2MQTT instance of the class, never told to stop the first
+    const b = new Timing(w.zigbee, w.mqtt, {}, () => {}, bBus, () => {}, () => {}, () => {}, { get: () => ({ mqtt: { base_topic: "zigbee2mqtt" } }) }, w.logger ?? { info() {}, warning() {}, debug() {}, error() {} }, {
+        now: w.clock.monotonic,
+        wall: w.clock.wall,
+        setTimeout: w.clock.setTimeout,
+        clearTimeout: w.clock.clearTimeout,
+        loopMonitor: () => ({ enable() {}, disable() {}, reset() {}, percentile: () => 0, max: 0 }),
+    });
+    await b.start();
+    assert.equal(w.adapter.znp.listenerCount("received"), 1, "only the newer copy listens");
+    await plugRound(w, 40);
+    assert.equal(w.adapter.calls.length, 1);
+    await b.stop();
+    assert.equal(Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint"), undefined);
+    await a.stop();
+    assert.equal(Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint"), undefined);
+});
+
+await test("a foreign wrapper that was there first is restored exactly", async () => {
+    const w = world();
+    const proto = w.Adapter.prototype.sendZclFrameToEndpoint;
+    const foreign = function (...args) {
+        return proto.apply(this, args);
+    };
+    Object.defineProperty(w.adapter, "sendZclFrameToEndpoint", { value: foreign, writable: true, configurable: true, enumerable: true });
+    const desc = Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint");
+    await w.ext.start();
+    await plugRound(w, 30);
+    await w.ext.stop();
+    assert.deepEqual(Object.getOwnPropertyDescriptor(w.adapter, "sendZclFrameToEndpoint"), desc);
+});
+
+await test("if something wrapped over us, stop() leaves their wrapper alone and ours turns into a passthrough", async () => {
+    const w = world();
+    await w.ext.start();
+    const ours = w.adapter.sendZclFrameToEndpoint;
+    let theirCalls = 0;
+    const theirs = function (...args) {
+        theirCalls++;
+        return ours.apply(this, args);
+    };
+    w.adapter.sendZclFrameToEndpoint = theirs;
+    await w.ext.stop();
+    assert.equal(w.adapter.sendZclFrameToEndpoint, theirs, "their wrapper is untouched");
+    const result = await w.send(w.by("Kitchen plug"), [{ delay: 10, value: { data: 9 } }]);
+    assert.deepEqual(result, { data: 9 });
+    assert.equal(theirCalls, 1);
+    assert.equal(w.windows().length, 0, "nothing is recorded or published after stop");
+});
+
+await test("another adapter, or missing methods, only switch features off in caps", async () => {
+    const w = world({ adapterName: "EmberAdapter" });
+    delete w.Adapter.prototype.sendZclFrameToEndpointInternal;
+    delete w.Adapter.prototype.discoverRoute;
+    w.adapter.znp = undefined;
+    w.Adapter.prototype.sendZclFrameToEndpoint = function () {
+        this.lastPromise = (async () => {
+            await w.clock.sleep(55);
+            return { data: 1 };
+        })();
+        return this.lastPromise;
+    };
+    await w.ext.start();
+    await plugRound(w, 55);
+    await w.clock.advance(60_000);
+    const [window] = w.windows();
+    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, probe: true });
+    assert.equal(window.devices[IEEE.plug].rt.n, 1);
+    assert.equal(window.devices[IEEE.plug].rt.queue_max, null);
+    assert.equal(window.bridge.clock.state, "unavailable");
+    await w.ext.stop();
+});
+
+await test("with no adapter to hook (no devices yet) start() still succeeds and answers requests", async () => {
+    const w = world({ withAdapter: false });
+    await assert.doesNotReject(w.ext.start());
+    await w.request({ transaction: "x1", action: "flush" });
+    assert.deepEqual(w.responses().at(-1), { transaction: "x1", flushed: true });
+    assert.equal(w.windows()[0].caps.round_trips, false);
+    await w.ext.stop();
+});
+
+await test("a ZStack adapter whose znp object has an unexpected shape loses only the radio features", async () => {
+    const w = world();
+    w.adapter.znp = { on: "not a function" };
+    await assert.doesNotReject(w.ext.start());
+    await plugRound(w, 30);
+    await w.clock.advance(60_000);
+    const [window] = w.windows();
+    assert.equal(window.caps.round_trips, true);
+    assert.equal(window.caps.radio_clock, false);
+    await w.ext.stop();
+});
+
+/* ------------------------------------------------------------------ what gets measured */
+
+await test("a full window: round trips, failures, retries, queue wait, rx, proc, routes, bridge", async () => {
+    const w = world();
+    await w.ext.start();
+    const plug = w.by("Kitchen plug");
+    const sensor = w.by("Hall sensor");
+
+    await w.send(plug, [{ delay: 40, value: { data: 1 } }]);
+    // 25 ms in the queue, then a retry: 25 + 10 + 30 = 65 ms round trip.
+    await w.send(plug, [{ delay: 10, retry: true }, { delay: 30, value: { data: 1 } }], { queueMs: 25 });
+    await assert.rejects(w.send(plug, [{ delay: 100, error: new Error("Timeout - 0x00158d00000000a1 - 1 - 3 - 6 - 2 after 10000ms") }]));
+    await w.send(plug, [{ delay: 5, value: undefined }], { disableResponse: true });
+
+    await w.adapter.discoverRoute(0x1111, true);
+    await w.adapter.discoverRoute(0x9999, true); // not a device we know: ignored
+
+    w.report(0x2222, { lqi: 90 });
+    w.report(0x2222, { lqi: 120 });
+    w.report(0x2222, { data: [0x18, 1, 0x01, 0, 0] }); // a read response: heard, but not a report
+    w.route(0x2222, [0x3333]);
+    await w.clock.advance(20);
+    await w.bus.emit("published", { topic: "zigbee2mqtt/Hall sensor", payload: "{}" });
+    await w.bus.emit("published", { topic: "zigbee2mqtt/Hall sensor/availability", payload: "online" });
+
+    await w.clock.advance(60_000);
+    const windows = w.windows();
+    assert.equal(windows.length, 1);
+    const [win] = windows;
+    assert.equal(win.v, 1);
+    assert.deepEqual(win.bounds, [...BOUNDS]);
+    assert.ok(win.t1 - win.t0 >= 59_000 && win.t1 - win.t0 <= 61_000);
+    assert.ok(win.sent_at >= win.t1);
+    assert.equal(win.boot, w.clock.epoch + 1000);
+    assert.deepEqual(win.config, { background: true, interval: 300 });
+    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, probe: true });
+    assert.deepEqual(win.bridge.loop_lag_ms, { p50: 0.4, p99: 3.1, max: 12 });
+    assert.deepEqual(win.bridge.clock.state, "learning");
+    assert.deepEqual(win.bridge.transport, { n: 0, h: {}, max: null }, "no transport before the clock locks");
+
+    const rt = win.devices[IEEE.plug].rt;
+    assert.equal(rt.n, 2);
+    assert.deepEqual(rt.h, { 4: 1, 5: 1 });
+    assert.equal(rt.max, 65);
+    assert.equal(rt.last, 65);
+    assert.equal(rt.fail, 1);
+    assert.deepEqual(rt.errors, { timeout: 1 });
+    assert.equal(rt.retried, 1);
+    assert.equal(rt.unconfirmed, 1);
+    assert.equal(rt.queue_max, 25);
+    assert.equal(rt.probes, 0);
+    assert.ok(rt.last_at > w.clock.epoch);
+    assert.deepEqual(win.devices[IEEE.plug].route, { relays: null, hops: null, changes: 0, discoveries: 1, at: null });
+
+    const rx = win.devices[IEEE.sensor].rx;
+    assert.equal(rx.n, 3, "every frame heard counts");
+    assert.equal(rx.lqi, 100, "the last link quality, from the last frame");
+    assert.equal(rx.transport, null);
+    assert.deepEqual(rx.proc, { h: { 2: 1 }, max: 20 });
+    assert.deepEqual(win.devices[IEEE.sensor].route, { relays: [IEEE.relay], hops: 2, changes: 0, discoveries: 0, at: win.devices[IEEE.sensor].route.at });
+    assert.ok(win.devices[IEEE.sensor].route.at > w.clock.epoch);
+    assert.equal(win.devices[IEEE.coordinator], undefined);
+    assert.equal(w.published[0].options.clientOptions.retain, false);
+
+    // An unchanged route is not repeated; a changed one is, with the change counted.
+    w.report(0x2222);
+    await w.clock.advance(60_000);
+    assert.equal(w.windows()[1].devices[IEEE.sensor].route, undefined);
+    w.route(0x2222, []);
+    w.report(0x2222);
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.windows()[2].devices[IEEE.sensor].route.relays, []);
+    assert.equal(w.windows()[2].devices[IEEE.sensor].route.changes, 1);
+    assert.equal(w.windows()[2].devices[IEEE.sensor].route.hops, 1);
+    await w.ext.stop();
+});
+
+await test("routes are re-sent at least every ten windows, and unknown relays are null", async () => {
+    const w = world();
+    await w.ext.start();
+    w.route(0x2222, [0x7777, 0x3333]);
+    w.report(0x2222);
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.windows()[0].devices[IEEE.sensor].route.relays, [null, IEEE.relay]);
+    const seen = [];
+    for (let i = 1; i <= 12; i++) {
+        w.report(0x2222);
+        await w.clock.advance(60_000);
+        seen.push(w.windows()[i].devices[IEEE.sensor].route !== undefined);
+    }
+    assert.deepEqual(seen, [false, false, false, false, false, false, false, false, false, true, false, false]);
+    await w.ext.stop();
+});
+
+await test("a route learned for a quiet device is still sent once", async () => {
+    const w = world();
+    await w.ext.start();
+    w.route(0x4444, []);
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.windows()[0].devices[IEEE.bulb].route.relays, []);
+    assert.equal(w.windows()[0].devices[IEEE.bulb].rx, undefined);
+    await w.ext.stop();
+});
+
+await test("devices that are gone, and windows with nothing in them, are handled", async () => {
+    const w = world();
+    await w.ext.start();
+    await plugRound(w, 20);
+    w.list.splice(w.list.indexOf(w.by("Kitchen plug")), 1); // removed from the network mid-window
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.windows()[0].devices, {});
+    await w.clock.advance(60_000);
+    assert.equal(w.windows().length, 2, "an empty window is still published as a heartbeat");
+    assert.equal(w.windows()[1].bridge.loop_lag_ms.p99, 3.1);
+    await w.ext.stop();
+});
+
+await test("the radio clock goes live end to end: transport is reported, drift is published", async () => {
+    const w = world();
+    await w.ext.start();
+    const rnd = mulberry32(7);
+    // 2.5 minutes of silence handling is not needed: 5 minutes of traffic at ~4 frames/s.
+    for (let step = 0; step < 1200; step++) {
+        const delay = 0.15 + -2 * Math.log(1 - rnd());
+        const ts = (123456 + Math.round((w.clock.now * 1000) / (1 + 29e-6))) >>> 0;
+        w.clock.now += delay; // the host sees the frame `delay` late
+        w.report(0x1111, { ts });
+        w.clock.now -= delay;
+        await w.clock.advance(250);
+    }
+    const windows = w.windows();
+    const last = windows.at(-1);
+    assert.equal(last.bridge.clock.state, "locked");
+    assert.ok(Math.abs(last.bridge.clock.drift_ppm - 29) < 2);
+    assert.ok(last.bridge.transport.n > 100);
+    assert.ok(last.bridge.transport.max < 50);
+    assert.ok(last.devices[IEEE.plug].rx.transport.max < 50);
+    assert.equal(windows[0].bridge.clock.state, "learning");
+    await w.ext.stop();
+});
+
+/* ------------------------------------------------------------------ requests */
+
+await test("config: applied, clamped, validated, and always answered", async () => {
+    const w = world();
+    await w.ext.start();
+    await w.request({ transaction: "c1", action: "config", background: false, interval: 120 });
+    assert.deepEqual(w.responses().at(-1), { transaction: "c1", config: { background: false, interval: 120 } });
+    await w.request({ transaction: "c2", action: "config", interval: 5 });
+    assert.deepEqual(w.responses().at(-1).config.interval, 60);
+    await w.request({ transaction: "c3", action: "config", background: "yes" });
+    assert.equal(w.responses().at(-1).transaction, "c3");
+    assert.match(w.responses().at(-1).error, /background/);
+    await w.request({ transaction: "c4", action: "config", interval: "soon" });
+    assert.match(w.responses().at(-1).error, /interval/);
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.windows()[0].config, { background: false, interval: 60 }, "the window echoes the live config");
+    await w.ext.stop();
+});
+
+await test("flush publishes the window now, before it answers", async () => {
+    const w = world();
+    await w.ext.start();
+    await plugRound(w, 33);
+    await w.request({ transaction: "f1", action: "flush" });
+    const order = w.published.map((p) => p.topic);
+    assert.deepEqual(order, ["bridge/z2m_timing", "bridge/response/z2m_timing"]);
+    assert.equal(w.windows()[0].devices[IEEE.plug].rt.n, 1);
+    assert.deepEqual(w.responses()[0], { transaction: "f1", flushed: true });
+    await w.ext.stop();
+});
+
+await test("unknown actions and bad addresses get an error reply; non-JSON is only logged", async () => {
+    const w = world();
+    await w.ext.start();
+    await w.request({ transaction: "u1", action: "dance" });
+    assert.deepEqual(w.responses().at(-1), { transaction: "u1", error: "unknown action 'dance'" });
+    await w.request({ transaction: "u2", action: "probe", ieeeAddr: "kitchen" });
+    assert.match(w.responses().at(-1).error, /not an ieee address/);
+    await w.request({ transaction: "u3", action: "probe", ieeeAddr: "0x00158d00000000ff" });
+    assert.match(w.responses().at(-1).error, /not a known device/);
+    const before = w.responses().length;
+    await w.request("not json {");
+    await w.request("[1,2]");
+    assert.equal(w.responses().length, before);
+    assert.ok(w.logs.some((l) => l.includes("not JSON")));
+    await w.bus.emit("message", { topic: "zigbee2mqtt/bridge/request/something_else", message: "{}" });
+    assert.equal(w.responses().length, before);
+    await w.ext.stop();
+});
+
+function pingVia(w, device, { delay = 40, fail = null, concurrency = null } = {}) {
+    device.zh.ping = async () => {
+        if (concurrency) {
+            concurrency.now++;
+            concurrency.max = Math.max(concurrency.max, concurrency.now);
+            concurrency.log.push({ at: w.clock.now, ieee: device.ieeeAddr });
+        }
+        try {
+            w.adapter.script.push(fail ? { delay, error: fail } : { delay, value: { data: 1 } });
+            return await w.adapter.sendZclFrameToEndpoint(device.ieeeAddr, device.zh.networkAddress, 1, READ, 10000, false, true);
+        } finally {
+            if (concurrency) concurrency.now--;
+        }
+    };
+}
+
+await test("probe: pings one after another, reports timings, and counts them in the statistics once", async () => {
+    const w = world();
+    const plug = w.by("Kitchen plug");
+    pingVia(w, plug, { delay: 40 });
+    await w.ext.start();
+    const asked = w.request({ transaction: "p1", action: "probe", ieeeAddr: IEEE.plug, count: 2 });
+    await w.clock.until(asked, 20);
+    const reply = w.responses().at(-1);
+    assert.equal(reply.transaction, "p1");
+    assert.equal(reply.name, "Kitchen plug");
+    assert.equal(reply.type, "Router");
+    assert.deepEqual(reply.results, [
+        { ok: true, ms: 40, queue_ms: 0, retried: false },
+        { ok: true, ms: 40, queue_ms: 0, retried: false },
+    ]);
+    const pings = w.adapter.calls.map((c) => c.ieee);
+    assert.equal(pings.length, 2);
+    await w.request({ transaction: "p2", action: "flush" });
+    const rt = w.windows().at(-1).devices[IEEE.plug].rt;
+    assert.equal(rt.n, 2);
+    assert.equal(rt.probes, 2);
+    await w.ext.stop();
+});
+
+await test("probe: at least 200 ms between pings, a failed ping is reported with its reason", async () => {
+    const w = world();
+    const plug = w.by("Kitchen plug");
+    const log = { now: 0, max: 0, log: [] };
+    pingVia(w, plug, { delay: 10, concurrency: log });
+    await w.ext.start();
+    const asked = w.request({ transaction: "p3", action: "probe", ieeeAddr: IEEE.plug, count: 3 });
+    await w.clock.until(asked, 5);
+    assert.ok(log.log[1].at - log.log[0].at >= 210 && log.log[2].at - log.log[1].at >= 210, JSON.stringify(log.log));
+    // Now one that never answers.
+    pingVia(w, plug, { delay: 10000, fail: new Error("Timeout - 0x00158d00000000a1 - 1 - 3 - 0 - 0 after 10000ms") });
+    const failed = w.request({ transaction: "p4", action: "probe", ieeeAddr: IEEE.plug, count: 1 });
+    await w.clock.until(failed, 500);
+    const result = w.responses().at(-1).results[0];
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "timeout");
+    assert.match(result.message, /Timeout/);
+    await w.request({ transaction: "p5", action: "flush" });
+    assert.equal(w.windows().at(-1).devices[IEEE.plug].rt.errors.timeout, 1);
+    assert.equal(w.windows().at(-1).devices[IEEE.plug].rt.probes, 4, "three good pings and the failed one");
+    await w.ext.stop();
+});
+
+await test("probe: battery devices, the coordinator, disabled and un-interviewed devices are refused with a plain reason", async () => {
+    const w = world();
+    const never = () => assert.fail("a refused device must never be pinged");
+    for (const d of w.list) d.zh.ping = never;
+    w.by("Lounge bulb").options.disabled = true;
+    await w.ext.start();
+    const ask = async (id, ieee) => {
+        await w.request({ transaction: id, action: "probe", ieeeAddr: ieee, count: 1 });
+        return w.responses().at(-1);
+    };
+    assert.equal((await ask("r1", IEEE.sensor)).error, "Hall sensor is battery powered and sleeps; it cannot be probed");
+    assert.match((await ask("r2", IEEE.coordinator)).error, /coordinator/);
+    assert.equal((await ask("r3", IEEE.bulb)).error, "Lounge bulb is disabled");
+    w.by("Stairs relay").interviewed = false;
+    assert.equal((await ask("r4", IEEE.relay)).error, "Stairs relay has not been interviewed");
+    // A mains device that reports itself as battery powered is refused too.
+    w.by("Stairs relay").interviewed = true;
+    w.by("Stairs relay").zh.powerSource = "Battery";
+    assert.match((await ask("r5", IEEE.relay)).error, /battery powered/);
+    assert.equal((await ask("r1", IEEE.sensor)).transaction, "r1");
+    assert.equal(w.adapter.calls.length, 0);
+    await w.ext.stop();
+});
+
+await test("probe: count is validated and a flood of probes is turned away", async () => {
+    const w = world();
+    pingVia(w, w.by("Kitchen plug"), { delay: 10 });
+    await w.ext.start();
+    await w.request({ transaction: "n1", action: "probe", ieeeAddr: IEEE.plug, count: 9 });
+    assert.match(w.responses().at(-1).error, /count/);
+    const first = [1, 2, 3, 4, 5, 6].map((i) => w.request({ transaction: `q${i}`, action: "probe", ieeeAddr: IEEE.plug, count: 1 }));
+    await w.clock.until(Promise.all(first), 20);
+    const replies = w.responses().filter((r) => r.transaction.startsWith("q"));
+    assert.equal(replies.length, 6, "every request is answered");
+    assert.equal(replies.filter((r) => /too many probes/.test(r.error ?? "")).length, 2);
+    assert.equal(replies.filter((r) => r.results?.[0]?.ok).length, 4);
+    await w.ext.stop();
+});
+
+/* ------------------------------------------------------------------ background probing */
+
+function routers(w) {
+    const conc = { now: 0, max: 0, log: [] };
+    for (const name of ["Kitchen plug", "Stairs relay", "Lounge bulb"]) pingVia(w, w.by(name), { delay: 50, concurrency: conc });
+    for (const d of w.list) if (d.zh.type !== "Router") d.zh.ping = () => assert.fail("only mains routers are probed");
+    return conc;
+}
+
+await test("background probing: spread over the interval, one at a time, never battery devices", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    await w.ext.start();
+    await w.clock.advance(1_000_000);
+    assert.equal(conc.max, 1, "never two pings outstanding");
+    const per = new Map();
+    for (const { ieee, at } of conc.log) per.set(ieee, [...(per.get(ieee) ?? []), at]);
+    assert.deepEqual([...per.keys()].sort(), [IEEE.plug, IEEE.relay, IEEE.bulb].sort());
+    for (const times of per.values()) {
+        for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= 299_000, `each device at most once per 300 s: ${times}`);
+        assert.ok(times.length >= 3);
+    }
+    const firstThree = conc.log.slice(0, 3).map((x) => x.at);
+    assert.ok(firstThree[1] - firstThree[0] >= 90_000 && firstThree[2] - firstThree[1] >= 90_000, `spread out: ${firstThree}`);
+    await w.ext.stop();
+});
+
+await test("background probing: a recent organic round trip counts, so that device is skipped", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    await w.ext.start();
+    await w.clock.advance(250_000); // every router probed once by now
+    const plugProbesBefore = conc.log.filter((x) => x.ieee === IEEE.plug).length;
+    await w.send(w.by("Kitchen plug"), [{ delay: 30, value: { data: 1 } }]); // real traffic at ~250 s
+    const organicAt = w.clock.now;
+    await w.clock.advance(600_000);
+    const plugTimes = conc.log.filter((x) => x.ieee === IEEE.plug).map((x) => x.at);
+    const next = plugTimes.find((t) => t > organicAt);
+    assert.ok(next - organicAt >= 299_000, `next probe of the plug came ${(next - organicAt) / 1000} s after its last round trip`);
+    assert.ok(plugProbesBefore >= 1);
+    await w.ext.stop();
+});
+
+await test("background probing: paused while an on-demand probe runs, resumes afterwards", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    pingVia(w, w.by("Kitchen plug"), { delay: 3000, concurrency: conc });
+    await w.ext.start();
+    await w.clock.advance(500); // before the first background tick (1 s)
+    const asked = w.request({ transaction: "d1", action: "probe", ieeeAddr: IEEE.plug, count: 3 });
+    await w.clock.until(asked, 100);
+    assert.equal(conc.max, 1, "background never overlapped the on-demand probe");
+    const onDemandEnd = w.clock.now;
+    assert.equal(conc.log.filter((x) => x.at < onDemandEnd).length, 3, "only the three requested pings ran meanwhile");
+    await w.clock.advance(300_000);
+    assert.ok(conc.log.some((x) => x.at > onDemandEnd), "background resumed");
+    assert.equal(conc.max, 1);
+    await w.ext.stop();
+});
+
+await test("background probing can be switched off and back on", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    await w.ext.start();
+    await w.request({ transaction: "b1", action: "config", background: false });
+    await w.clock.advance(900_000);
+    assert.equal(conc.log.length, 0);
+    await w.request({ transaction: "b2", action: "config", background: true });
+    await w.clock.advance(900_000);
+    assert.ok(conc.log.length >= 3);
+    await w.ext.stop();
+});
+
+await test("stop() cancels every timer, and a probe still in flight finishes without effect", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    await w.ext.start();
+    await w.clock.advance(1010); // the first background ping is now on the wire
+    assert.equal(conc.now, 1);
+    await w.ext.stop();
+    assert.equal(w.clock.timers.filter((t) => t.at > w.clock.now + 100).length, 0, "no window or probe timer left");
+    await w.clock.advance(5000);
+    assert.equal(conc.now, 0);
+    assert.equal(w.clock.timers.length, 0, "a finished probe does not re-arm anything");
+    assert.equal(w.windows().length, 0);
+    assert.deepEqual(unhandled, []);
+});
+
+console.log(failures ? `\n${failures} TEST(S) FAILED` : "\nALL TESTS PASSED");
+process.exit(failures ? 1 : 0);

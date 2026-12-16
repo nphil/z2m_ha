@@ -42,6 +42,8 @@ SIGNAL_GROUPS = f"{DOMAIN}_groups"
 SIGNAL_PAIRING = f"{DOMAIN}_pairing"  # one normalized snapshot/event envelope
 SIGNAL_LOG = f"{DOMAIN}_log"  # one new bridge/logging line, passed as the arg
 SIGNAL_MAP = f"{DOMAIN}_map"  # network map scan phase, passed as the arg
+# One merged response-time window, passed as {"type": "window", "received_at": ...}.
+SIGNAL_LATENCY = f"{DOMAIN}_latency"
 # One device's OTA state changed, passed as the arg. Fed from the DEVICE state
 # topics, not a bridge topic: Z2M publishes firmware progress as an `update` key on
 # `<base>/<friendly_name>` and nowhere else.
@@ -99,6 +101,12 @@ MAP_TIMEOUT = 180
 # name is distinct enough that it cannot collide with another integration's.
 EXTENSION_NAME = "z2m_ha_lqi.js"
 TOPIC_LQI = "z2m_lqi"
+# The second extension, installed the same way: response-time and delivery
+# statistics (see latency.py). Both are saved by the one installer, so
+# EXTENSION_NAMES is what it walks.
+TIMING_EXTENSION_NAME = "z2m_ha_timing.js"
+TOPIC_TIMING = "z2m_timing"
+EXTENSION_NAMES = (EXTENSION_NAME, TIMING_EXTENSION_NAME)
 TOPIC_EXTENSIONS = "bridge/extensions"
 EXTENSION_SAVE_TIMEOUT = 30
 # How long to wait for the retained bridge/extensions snapshot before deciding
@@ -280,3 +288,68 @@ LABEL_DEBOUNCE = 2.0
 # not move these identifiers.
 MQTT_IDENT_DOMAIN = "mqtt"
 MQTT_IDENT_PREFIX = "zigbee2mqtt"
+
+# ------------------------------------------------------------ response times
+#
+# Everything here is consumed by latency.py; the thresholds are the ONE place the
+# flags are defined, so the panel and any later Lovelace card agree.
+
+# Durable half of the rolling buckets: the hourly and daily ones (the one-minute
+# windows are only the last hour and are not worth a disk write each).
+LATENCY_STORE_KEY = "z2m.latency"
+LATENCY_STORE_VERSION = 1
+LATENCY_SAVE_DELAY = 120  # seconds; a window arrives every 60
+# The last 60 one-minute windows, 24 hourly buckets, 14 daily buckets. A bucket
+# belongs to the hour/day (UTC) in which its window ENDED.
+LATENCY_MINUTE_WINDOWS = 60
+LATENCY_HOURLY_BUCKETS = 24
+LATENCY_DAILY_BUCKETS = 14
+# `window` argument -> (bucket tier, how many buckets it covers).
+LATENCY_WINDOWS = {
+    "1h": ("minute", LATENCY_MINUTE_WINDOWS),
+    "24h": ("hour", LATENCY_HOURLY_BUCKETS),
+    "7d": ("day", 7),
+    "14d": ("day", LATENCY_DAILY_BUCKETS),
+}
+LATENCY_DEFAULT_WINDOW = "24h"
+# z2m_to_ha_ms = receipt wall clock - the extension's sent_at. Outside this range
+# the two clocks cannot be shared, so the sample says nothing about the broker.
+LATENCY_MQTT_MS_MIN = -50.0
+LATENCY_MQTT_MS_MAX = 60_000.0
+# What a fresh install asks the extension to do until the operator says otherwise.
+LATENCY_CONFIG_DEFAULT = {"background": True, "interval": 300}
+# Do not repeat a `config` request more often than this while the extension's echo
+# disagrees with the stored preference.
+LATENCY_CONFIG_RESEND = 30.0
+LATENCY_CONFIG_TIMEOUT = 10.0
+# A probe is count pings of up to ~10 s each (the adapter's own timeout), 200 ms
+# apart, and may queue behind another probe.
+LATENCY_PROBE_PING_TIMEOUT = 11.0
+LATENCY_PROBE_MARGIN = 15.0
+# Installed and answering is decided by the first window: if none has arrived this
+# long after the install, say so instead of showing an empty page forever.
+LATENCY_FIRST_WINDOW_GRACE = 180.0
+
+# Flag thresholds. Round-trip percentiles are interpolated from the merged
+# histograms; "n" is the number of successful round trips and "attempts" is n plus
+# failures (requests that expect no reply are in neither).
+LATENCY_MIN_SAMPLES = 5
+LATENCY_SLOW_P50_MS = 400.0
+LATENCY_SLOW_P95_MS = 1000.0
+LATENCY_WATCH_P50_MS = 200.0
+LATENCY_WATCH_P95_MS = 500.0
+LATENCY_FAILING_RATIO = 0.5
+LATENCY_FAILING_MIN_ATTEMPTS = 4
+LATENCY_UNRELIABLE_FAIL_RATIO = 0.10
+LATENCY_UNRELIABLE_RETRY_RATIO = 0.20
+LATENCY_UNRELIABLE_MIN_ATTEMPTS = 5
+# Route changes (or route discoveries) per hour of the selected window; the window
+# is never counted as less than one hour so a minute of data cannot trip it.
+LATENCY_ROUTE_EVENTS_PER_HOUR = 3
+LATENCY_HELD_BACK_P50_MS = 100.0
+LATENCY_HELD_BACK_MIN_SAMPLES = 5
+LATENCY_BRIDGE_LATE_P95_MS = 50.0
+LATENCY_BRIDGE_LATE_MIN_SAMPLES = 20
+LATENCY_BRIDGE_BUSY_P99_MS = 100.0
+LATENCY_MQTT_SLOW_P95_MS = 100.0
+LATENCY_MQTT_SLOW_MIN_SAMPLES = 5
