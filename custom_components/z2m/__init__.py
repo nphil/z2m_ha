@@ -8,6 +8,7 @@ reachable as that entry's configuration page.
 from __future__ import annotations
 
 from functools import partial
+import inspect
 import logging
 import os
 
@@ -91,6 +92,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await panel_custom.async_register_panel(
         hass,
+        **_safe_area_kwargs(),
         webcomponent_name=WEBCOMPONENT,
         frontend_url_path=PANEL_URL_PATH,
         module_url=f"/api/panel_custom/{DOMAIN}/{PANEL_JS}?v={integration.version}",
@@ -141,6 +143,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # the operator can see and use in automations is also not ours to take away
     # because a config entry happened to be reloaded.
     return True
+
+
+def _safe_area_kwargs() -> dict[str, bool]:
+    """Tell Home Assistant the panel draws its own safe-area padding.
+
+    Without this, HA pads the panel's container with the device's safe-area insets
+    (the notch / Dynamic Island strip and the home-indicator strip), and the panel's
+    own header pads for them again: an empty band above the header on an iPhone.
+
+    The option exists on every release this integration supports, but it is looked
+    up on the function rather than assumed, so a release that renamed or dropped it
+    registers the panel normally instead of failing the whole setup. The panel
+    detects at run time whether its container padded it and adapts either way.
+    """
+    params = inspect.signature(panel_custom.async_register_panel).parameters
+    return {"handle_safe_area": True} if "handle_safe_area" in params else {}
 
 
 @callback

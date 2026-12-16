@@ -232,10 +232,22 @@ Object.assign(Root.prototype, QUERYABLE);
 globalThis.HTMLElement = class {
   constructor() {
     this.shadowRoot = null;
+    this.parentElement = null;
+    this._attrs = {};
   }
   attachShadow() {
     this.shadowRoot = new Root();
     return this.shadowRoot;
+  }
+  setAttribute(name, value) {
+    this._attrs[name] = String(value);
+  }
+  getAttribute(name) {
+    return name in this._attrs ? this._attrs[name] : null;
+  }
+  closest(sel) {
+    for (let el = this; el; el = el.parentElement) if (el.localName === sel) return el;
+    return null;
   }
 };
 
@@ -330,20 +342,39 @@ globalThis.window = {
     return true;
   },
 }; // deliberately no loadCardHelpers
-let historyStack = ['/z2m'];
+// A browser's session history: entries of {url, state}, `history.state` for the
+// current one, pushState/replaceState, and a Back that fires `popstate` -- the
+// same event the iOS edge swipe, the Android back button and the browser's own
+// buttons all arrive as.
+let historyStack = [{ url: '/z2m', state: null }];
 let historyIndex = 0;
 const applyHistoryUrl = (url) => {
-  const [path, hash] = String(url).split('#');
+  const [rest, hash] = String(url).split('#');
+  const [path, search] = rest.split('?');
   window.location.pathname = path;
+  window.location.search = search ? `?${search}` : '';
   window.location.hash = hash ? `#${hash}` : '';
   window.location.href = url;
 };
 globalThis.history = {
-  pushState(_state, _title, url) {
+  get state() {
+    return historyStack[historyIndex].state;
+  },
+  get length() {
+    return historyStack.length;
+  },
+  pushState(state, _title, url) {
     historyStack = historyStack.slice(0, historyIndex + 1);
-    historyStack.push(url);
+    historyStack.push({ url, state: state === undefined ? null : state });
     historyIndex = historyStack.length - 1;
     applyHistoryUrl(url);
+  },
+  replaceState(state, _title, url) {
+    historyStack[historyIndex] = {
+      url: url === undefined ? historyStack[historyIndex].url : url,
+      state: state === undefined ? null : state,
+    };
+    applyHistoryUrl(historyStack[historyIndex].url);
   },
   // Real browsers resolve Back asynchronously; firing `popstate` synchronously
   // here is observationally equivalent for every caller in this file, which
@@ -351,7 +382,13 @@ globalThis.history = {
   back() {
     if (historyIndex <= 0) return;
     historyIndex -= 1;
-    applyHistoryUrl(historyStack[historyIndex]);
+    applyHistoryUrl(historyStack[historyIndex].url);
+    window.dispatchEvent({ type: 'popstate' });
+  },
+  forward() {
+    if (historyIndex >= historyStack.length - 1) return;
+    historyIndex += 1;
+    applyHistoryUrl(historyStack[historyIndex].url);
     window.dispatchEvent({ type: 'popstate' });
   },
 };
@@ -654,8 +691,8 @@ console.log('=== built from HA components, not lookalikes ===');
 check('renders', html().length > 800);
 check('hosted in hass-subpage', html().includes('<hass-subpage'));
 check('subpage titled Zigbee', html().includes('header="Zigbee"'));
-check('top level backs out to Settings like the Z-Wave dashboard',
-  html().includes(' back-path="/config"') && !html().includes(' main-page'));
+check('top level backs out to the integration page, never the blanket /config',
+  html().includes(' back-path="/config/integrations/integration/z2m"') && !html().includes(' main-page'));
 check('uses ha-card', html().includes('<ha-card'));
 check('uses ha-md-list', html().includes('<ha-md-list>'));
 check('uses ha-md-list-item', html().includes('<ha-md-list-item'));
@@ -671,7 +708,7 @@ check('icon paths hydrated as JS properties', (() => {
   return icons.length > 5 && icons.every((i) => typeof i.path === 'string' && i.path.startsWith('M'));
 })());
 check('hass handed to the subpage', p.shadowRoot.getElementById('page').hass === hass);
-check('top level sets no backCallback', p.shadowRoot.getElementById('page').backCallback === undefined);
+check('top level hands its back arrow to the panel', typeof p.shadowRoot.getElementById('page').backCallback === 'function');
 check('has mobile breakpoint', html().includes('@media (max-width:600px)'));
 check('uses HA card vars', html().includes('--ha-card-header-color'));
 
@@ -957,7 +994,7 @@ check('subpage titled Devices', html().includes('header="Devices"'));
 check('sub-view gets a back arrow', typeof p.shadowRoot.getElementById('page').backCallback === 'function');
 
 console.log('=== devices list: a real table at tablet width ===');
-check('the view widens its container', html().includes('class="container wide"'));
+check('the view widens its container', /class="container[^"]*\bwide\b/.test(html()));
 check('a header row names the columns',
   ['Name', 'Model', 'Area', 'Availability', 'Type'].every((c) => html().includes(`<span>${c}</span>`)));
 check('one table row per device',
@@ -3054,11 +3091,11 @@ const routeRoundtrip = [
   [{ name: 'dashboard' }, '/z2m'],
 ];
 for (const [view, path] of routeRoundtrip) {
-  const depthBefore = historyStack.length;
+  const indexBefore = historyIndex;
   p._go(view);
   await tick();
   check(`${view.name} pushes ${path}`, window.location.pathname === path);
-  check(`${view.name} grows the history stack by one`, historyStack.length === depthBefore + 1);
+  check(`${view.name} grows the history by one`, historyIndex === indexBefore + 1);
 }
 
 console.log('=== routing: the route setter drives _view for a device deep link ===');
@@ -3085,7 +3122,7 @@ await tick();
 check('the URL alone is enough to open a deep link',
   urlOnly._view.name === 'device' && urlOnly._view.ieee === deepIeee);
 urlOnly.disconnectedCallback();
-p._go({ name: 'dashboard' });
+history.back();
 await tick();
 
 console.log('=== routing: popstate walks views back without re-pushing ===');
@@ -3117,11 +3154,13 @@ p._go({ name: 'dashboard' });
 await tick();
 
 console.log('=== routing: the pairing dialog owns one history entry back can close ===');
-const depthBeforePair = historyStack.length;
+const indexBeforePair = historyIndex;
 await act('pair');
 await tick(60);
-check('opening the dialog pushes one history entry', historyStack.length === depthBeforePair + 1);
-check('tagged with the #pair marker', window.location.hash === '#pair');
+check('opening the dialog pushes one history entry', historyIndex === indexBeforePair + 1);
+check('tagged as the dialog\u2019s own, with the address unchanged',
+  history.state.z2mDialog === 'pair' && window.location.pathname === '/z2m'
+  && window.location.hash === '');
 check('and the dialog remembers it owns that entry', p._pairing.historyPushed === true);
 
 // The operator's own Back press: closes the dialog, does not leave the panel
@@ -3131,8 +3170,7 @@ history.back();
 await tick();
 check('back closes the dialog instead of leaving the panel',
   p._pairing.open === false && p._view.name === 'dashboard');
-check('leaving the address bar past the marker', window.location.hash === '');
-check('and popping only the one entry it owned', historyStack.length === depthBeforePair + 1);
+check('and the entry it pushed is gone from the stack', historyIndex === indexBeforePair);
 
 // Re-open, then close by the dialog's own button: the button pops the entry
 // itself, exactly once.
@@ -3144,10 +3182,308 @@ await tick();
 check('closing by button pops the entry it pushed on open',
   historyIndex === indexAfterReopen - 1);
 check('and the dialog is closed', p._pairing.open === false);
-check('with the marker gone from the address bar', window.location.hash === '');
+check('with the dialog marker gone from the history entry', !(history.state || {}).z2mDialog);
 
 p._go({ name: 'dashboard' });
 await tick();
+
+/* ======================================== navigation inside Home Assistant */
+// From here on the panel runs the way it does in Home Assistant: inside an
+// ha-panel-custom that offers `navigate`, with the session history that router
+// leaves behind (every entry it creates remembers the page it was opened from).
+p.disconnectedCallback();
+const INTEGRATION = '/config/integrations/integration/z2m';
+const makeHost = (style = {}) => ({
+  localName: 'ha-panel-custom',
+  parentElement: null,
+  style,
+  calls: [],
+  // Home Assistant's navigate(): a push remembers where it came from; a replace
+  // keeps what the entry already had.
+  navigate(path, opts = {}) {
+    this.calls.push({ path, replace: !!opts.replace });
+    const cur = history.state || {};
+    if (opts.replace) {
+      const kept = cur.root ? { root: true } : opts.data;
+      history.replaceState(
+        cur.from === undefined ? kept || null : { ...kept, from: cur.from }, '', path);
+    } else {
+      history.pushState({ ...opts.data, from: window.location.pathname }, '', path);
+    }
+    window.dispatchEvent({ type: 'location-changed' });
+    return Promise.resolve();
+  },
+});
+// Open the panel the way a person does: from the integration's page.
+const openInHa = async (subpath = '', style = {}) => {
+  historyStack = [{ url: INTEGRATION, state: null }];
+  historyIndex = 0;
+  applyHistoryUrl(INTEGRATION);
+  const host = makeHost(style);
+  const q = new Panel();
+  q.parentElement = host;
+  q.connectedCallback();
+  host.navigate(`/z2m${subpath}`);
+  q.hass = hass;
+  await tick();
+  return { host, q };
+};
+const headerBack = (q) => q.shadowRoot.getElementById('page').backCallback();
+const eachBackWay = [
+  ['the header arrow', (q) => headerBack(q)],
+  ['the browser Back / iOS swipe / Android back', () => history.back()],
+];
+const devA = fx.devices[0].ieee_address;
+
+console.log('=== back: every way of going back does the same thing ===');
+for (const [way, goBack] of eachBackWay) {
+  const { q } = await openInHa();
+  q._go({ name: 'diagnostics' });
+  await tick();
+  q._go({ name: 'device', ieee: devA });
+  await tick();
+  const entries = historyStack.length;
+  const at = historyIndex;
+  goBack(q);
+  await tick();
+  check(`${way}: a device opened from Diagnostics goes back to Diagnostics`,
+    q._view.name === 'diagnostics' && window.location.pathname === '/z2m/diagnostics');
+  check(`${way}: going back adds no history entry`,
+    historyStack.length === entries && historyIndex === at - 1);
+  goBack(q);
+  await tick();
+  check(`${way}: and again, to the dashboard`,
+    q._view.name === 'dashboard' && window.location.pathname === '/z2m');
+  goBack(q);
+  await tick();
+  check(`${way}: from the dashboard, to the page that opened the panel`,
+    window.location.pathname === INTEGRATION && historyStack.length === entries);
+  q.disconnectedCallback();
+}
+
+console.log('=== back: a deep link has no history, so the arrow goes up a level ===');
+{
+  historyStack = [{ url: `/z2m/device/${devA}`, state: null }];
+  historyIndex = 0;
+  applyHistoryUrl(`/z2m/device/${devA}`);
+  const host = makeHost();
+  const q = new Panel();
+  q.parentElement = host;
+  q.connectedCallback();
+  q.hass = hass;
+  await tick();
+  check('the deep link opens the device', q._view.name === 'device');
+  headerBack(q);
+  await tick();
+  check('back from a deep-linked device lands on the device list',
+    q._view.name === 'devices' && window.location.pathname === '/z2m/devices');
+  check('the parent replaces the entry, so the history does not grow', historyStack.length === 1);
+  headerBack(q);
+  await tick();
+  check('and the list goes up to the dashboard', q._view.name === 'dashboard');
+  headerBack(q);
+  await tick();
+  check('and the dashboard to the integration page, not Settings\u2019 front page',
+    window.location.pathname === INTEGRATION && historyStack.length === 1);
+  check('every step replaced the entry', host.calls.every((c) => c.replace));
+  q.disconnectedCallback();
+}
+
+console.log('=== back: the arrow\u2019s link names the parent, and the panel handles the tap ===');
+{
+  const { q } = await openInHa();
+  q._go({ name: 'devices' });
+  await tick();
+  check('the arrow points at the logical parent',
+    q.shadowRoot.innerHTML.includes(' back-path="/z2m"'));
+  q._go({ name: 'device', ieee: devA });
+  await tick();
+  check('a device points at the list', q.shadowRoot.innerHTML.includes(' back-path="/z2m/devices"'));
+  check('and the tap is the panel\u2019s own', typeof q.shadowRoot.getElementById('page').backCallback === 'function');
+  q.disconnectedCallback();
+}
+
+console.log('=== back: the pairing dialog is closed by back and leaves nothing behind ===');
+{
+  const { q } = await openInHa();
+  const base = historyIndex;
+  await q._openPairDialog();
+  await tick(60);
+  check('the dialog is open on its own history entry',
+    q._pairing.open && historyIndex === base + 1 && history.state.z2mDialog === 'pair');
+  headerBack(q);
+  await tick();
+  check('the header arrow closes the dialog and stays on the page',
+    !q._pairing.open && q._view.name === 'dashboard' && historyIndex === base);
+  check('with no dialog entry left on top', !(history.state || {}).z2mDialog);
+
+  await q._openPairDialog();
+  await tick(60);
+  history.back();
+  await tick();
+  check('the browser Back closes it the same way',
+    !q._pairing.open && q._view.name === 'dashboard' && historyIndex === base);
+  history.forward();
+  await tick();
+  check('going Forward onto the dead entry steps over it',
+    !(history.state || {}).z2mDialog && historyIndex === base && !q._pairing.open);
+
+  await q._openPairDialog();
+  await tick(60);
+  q._go({ name: 'devices' });
+  await tick();
+  check('opening another page from under the dialog replaces its entry',
+    !q._pairing.open && q._view.name === 'devices' && historyIndex === base + 1
+    && !(history.state || {}).z2mDialog);
+  headerBack(q);
+  await tick();
+  check('and Back from that page returns to where the dialog was opened',
+    q._view.name === 'dashboard' && historyIndex === base);
+  q.disconnectedCallback();
+}
+
+console.log('=== back: removing what you are looking at does not leave a dead page ===');
+{
+  const { q } = await openInHa();
+  q._go({ name: 'devices' });
+  await tick();
+  q._go({ name: 'device', ieee: devA });
+  await tick();
+  const at = historyIndex;
+  await q._dispatch('remove', null);
+  await tick();
+  check('the removed device\u2019s page is left for the list',
+    q._view.name === 'devices' && window.location.pathname === '/z2m/devices');
+  check('by stepping back onto the list, not stacking another', historyIndex === at - 1);
+  q.disconnectedCallback();
+}
+
+console.log('=== scroll: Back returns to where the page was left ===');
+{
+  const stashed = defined.get('hass-subpage');
+  defined.delete('hass-subpage'); // the plain chrome has a scroller this harness can read
+  const { q } = await openInHa();
+  const scroller = () => q.shadowRoot.getElementById('scroll');
+  scroller().scrollTop = 420;
+  q._go({ name: 'devices' });
+  await tick();
+  check('a new page starts at the top', scroller().scrollTop === 0);
+  history.back();
+  await tick();
+  check('Back restores the position the page was left at', scroller().scrollTop === 420);
+  q._summary = { ...q._summary, device_count: 99 };
+  q._render();
+  check('and a data refresh does not throw the reader back to the top',
+    scroller().scrollTop === 420);
+  q.disconnectedCallback();
+  customElements.define('hass-subpage', stashed);
+}
+
+console.log('=== safe area: counted once, whoever pads ===');
+{
+  const { q: own } = await openInHa('', {});
+  check('an unpadded container: the panel pads for the notch itself',
+    own.getAttribute('data-safe') === 'own');
+  own.disconnectedCallback();
+  const { q: padded, host } = await openInHa('', {
+    paddingTop: 'var(--safe-area-inset-top, 0px)',
+    paddingBottom: 'var(--safe-area-inset-bottom, 0px)',
+  });
+  check('a container that already pads: the panel does not pad again',
+    padded.getAttribute('data-safe') === 'padded');
+  host.style = {};
+  window.dispatchEvent({ type: 'resize' });
+  check('the choice follows the container if it changes', padded.getAttribute('data-safe') === 'own');
+  padded.disconnectedCallback();
+}
+
+console.log('=== connection: losing Home Assistant is not Zigbee2MQTT going offline ===');
+{
+  const store = new Map();
+  window.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const dead = (extra = {}) => ({
+    ...hass,
+    ...extra,
+    connected: false,
+    connection: {
+      sendMessagePromise: () => Promise.reject(new Error('Connection lost')),
+      subscribeMessage: () => Promise.reject(new Error('Connection lost')),
+    },
+  });
+  const bootWith = async (h) => {
+    historyStack = [{ url: '/z2m', state: null }];
+    historyIndex = 0;
+    applyHistoryUrl('/z2m');
+    const q = new Panel();
+    q.connectedCallback();
+    q.hass = h;
+    await tick(80);
+    return q;
+  };
+
+  const cold = await bootWith(dead());
+  const coldHtml = cold.shadowRoot.innerHTML;
+  check('no data and no connection: says it is reconnecting', coldHtml.includes('Reconnecting to Home Assistant'));
+  check('and does not claim the mesh is offline or empty',
+    !coldHtml.includes('Offline') && !/\b0 devices\b/.test(coldHtml));
+  check('and does not shout an error per feed', !coldHtml.includes('alert-type="error"'));
+  cold.disconnectedCallback();
+  check('nothing is remembered from a session that saw nothing', store.size === 0);
+
+  const first = await bootWith(hass);
+  check('a normal open shows the live mesh', first.shadowRoot.innerHTML.includes('Online'));
+  first.disconnectedCallback();
+  check('what it saw is remembered', store.size === 1);
+
+  const later = await bootWith(dead());
+  const laterHtml = later.shadowRoot.innerHTML;
+  check('opened during an outage: the last data is on screen',
+    laterHtml.includes(`${fx.info.device_count} devices`));
+  check('and is labelled as old', laterHtml.includes('Showing the last data this page received'));
+  check('and is not called offline', !laterHtml.includes('Offline'));
+  later.hass = { ...hass, connected: true };
+  check('when the connection returns the notice goes by itself',
+    await soon(() => !later.shadowRoot.innerHTML.includes('Reconnecting')));
+  check('and the data is live again',
+    await soon(() => later._live.info && later._live.devices && later._live.groups));
+  later.hass = dead();
+  check('losing it again says so without losing the data',
+    later.shadowRoot.innerHTML.includes('Reconnecting to Home Assistant')
+    && later.shadowRoot.innerHTML.includes(`${fx.info.device_count} devices`));
+  later.disconnectedCallback();
+
+  // A host that answers nothing at all, with nothing remembered.
+  store.clear();
+  const realSetTimeout = globalThis.setTimeout;
+  let fireWait = null;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 4000) {
+      fireWait = fn;
+      return 0;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  const silent = {
+    ...hass,
+    connection: {
+      sendMessagePromise: () => new Promise(() => {}),
+      subscribeMessage: () => new Promise(() => {}),
+    },
+  };
+  const quiet = await bootWith(silent);
+  globalThis.setTimeout = realSetTimeout;
+  check('before the wait runs out there is no notice yet',
+    !quiet.shadowRoot.innerHTML.includes('title="Waiting for Zigbee2MQTT"'));
+  fireWait();
+  check('after it, the page says it is waiting for Zigbee2MQTT, not that it is offline',
+    quiet.shadowRoot.innerHTML.includes('title="Waiting for Zigbee2MQTT"')
+    && !quiet.shadowRoot.innerHTML.includes('Offline'));
+  quiet.disconnectedCallback();
+  delete window.localStorage;
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) =>
