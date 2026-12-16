@@ -293,6 +293,54 @@ const rowButton = (label, act, appearance = 'plain') =>
     label
   )}</ha-button>`;
 
+/* Response-time wording. The panel never says "latency", "p95" or "round trip":
+ * "typical" is the middle value (p50) and "worst" is the largest one seen. */
+const LAT_WINDOWS = [
+  { key: '1h', label: 'Last hour', phrase: 'the last hour', ago: 'an hour ago', sec: 3600 },
+  { key: '24h', label: '24 hours', phrase: 'the last 24 hours', ago: '24 hours ago', sec: 86400 },
+  { key: '7d', label: '7 days', phrase: 'the last 7 days', ago: '7 days ago', sec: 604800 },
+  { key: '14d', label: '14 days', phrase: 'the last 14 days', ago: '14 days ago', sec: 1209600 },
+];
+const latWindow = (key) => LAT_WINDOWS.find((w) => w.key === key) || LAT_WINDOWS[1];
+
+/** A finite number, or null. A missing figure must never turn into a zero. */
+const num = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+/** Milliseconds as a person reads them: "38 ms", "1.2 s". Null when unknown. */
+const fmtMs = (v) => {
+  const n = num(v);
+  if (n === null || n < 0) return null;
+  if (n < 1) return 'under 1 ms';
+  if (n < 999.5) return `${Math.round(n)} ms`;
+  if (n < 9950) return `${Math.round(n / 100) / 10} s`;
+  return `${Math.round(n / 1000)} s`;
+};
+
+const timesText = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`);
+
+/** "every five minutes", for the background-check sentence. */
+const latEvery = (sec) => {
+  const m = Math.max(1, Math.round((num(sec) || 300) / 60));
+  const words = { 1: 'minute', 2: 'two minutes', 3: 'three minutes', 5: 'five minutes',
+    10: 'ten minutes', 15: 'fifteen minutes', 30: 'half an hour', 60: 'hour' };
+  return `every ${words[m] || `${m} minutes`}`;
+};
+
+/** What a failed test message says, without the error codes. */
+const LAT_ERRORS = {
+  no_route: 'no route found',
+  no_ack: 'not acknowledged',
+  expired: 'waited too long in the queue',
+  busy: 'the radio was busy',
+};
+
+const LAT_MISSING = 'This version of the Zigbee integration cannot measure response times yet. '
+  + 'Update it to see them here.';
+
 /* Exposes of these types are already represented by an HA entity on the Controls
  * card, so their whole feature subtree is invisible to the Settings classifier
  * (§3.2.1): a plain Set stays a constant-time lookup instead of an array scan on
@@ -699,6 +747,7 @@ class Z2MPanel extends HTMLElement {
       scanSel: null,
       scan: { running: false, confirm: false, stage: 'idle', detail: null, error: null },
     };
+    this._lat = this._newLat();
     this._energyTimer = null;
     this._ticker = null;
     this._counts = '';
@@ -2034,19 +2083,120 @@ class Z2MPanel extends HTMLElement {
         .dtab { display:block; }
         .dlist { display:none; }
       }
-      /* Mesh health: needs-attention rows are amber, and the per-device counters
-       * are a compact table inside the expansion panel. */
-      .attn ha-svg-icon { color:var(--warning-color); }
-      .htab { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) var(--ha-space-3, 12px);
-              font-size:var(--ha-font-size-m, 14px); }
-      .htab-row { display:grid; align-items:baseline;
-                  grid-template-columns:minmax(0, 1fr) 76px 76px 64px 100px;
-                  gap:var(--ha-space-3, 12px); padding:var(--ha-space-1, 4px) 0; }
-      .htab-row > span { text-align:right; font-variant-numeric:tabular-nums; }
-      .htab-row > span:first-child { text-align:left; overflow:hidden;
-                  text-overflow:ellipsis; white-space:nowrap; }
-      .htab-head { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 12px);
-                  border-bottom:var(--ha-border-width, 1px) solid var(--divider-color); }
+      /* Mesh health is one card. Every part is a block that wraps, so a phone never
+       * scrolls sideways; the response-time figures use tabular digits. */
+      .lat-seg { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr));
+                 gap:var(--ha-space-2, 8px); min-width:0; max-width:100%; box-sizing:border-box;
+                 padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
+      .lchips { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); min-width:0;
+                max-width:100%; padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
+      .lchip { box-sizing:border-box; min-width:0; max-width:100%; min-height:44px;
+               padding:0 var(--ha-space-3, 12px); background:transparent; cursor:pointer;
+               border:var(--ha-border-width, 1px) solid var(--divider-color);
+               border-radius:var(--ha-border-radius-pill, 999px);
+               color:var(--primary-text-color); font:inherit;
+               font-size:var(--ha-font-size-m, 14px); overflow:hidden;
+               text-overflow:ellipsis; white-space:nowrap; }
+      .lat-seg .lchip { padding:0 var(--ha-space-1, 4px); }
+      .lchip[aria-pressed="true"] { border-color:var(--primary-color);
+               color:var(--primary-color); background:var(--secondary-background-color); }
+      .lchip:focus-visible, .lrow:focus-visible, .lnode:focus-visible {
+               outline:var(--ha-outline-width, 2px) solid var(--primary-color);
+               outline-offset:2px; }
+      .lat-when, .lat-line.quiet { color:var(--secondary-text-color);
+               font-size:var(--ha-font-size-s, 13px); }
+      .lat-when { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
+      .lat-act { display:flex; flex-wrap:wrap; align-items:center; min-width:0;
+                 gap:var(--ha-space-2, 8px) var(--ha-space-3, 12px);
+                 padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
+      .lat-act ha-button.lat-primary { --ha-button-height:44px; --wa-form-control-height:44px;
+                 min-height:44px; flex:none; }
+      .lat-hint { flex:1 1 12rem; min-width:0; color:var(--secondary-text-color);
+                  font-size:var(--ha-font-size-s, 13px); }
+      .lat-body { min-width:0; max-width:100%; }
+      .lat-body.stale { opacity:.55; }
+      .lat-line { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0;
+                  overflow-wrap:anywhere; }
+      .lat-alerts { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
+      .lat-alerts ha-alert div + div { margin-top:var(--ha-space-1, 4px); }
+      .lsub { padding:var(--ha-space-4, 16px) var(--ha-space-4, 16px) var(--ha-space-1, 4px);
+              font-size:var(--ha-font-size-m, 14px);
+              font-weight:var(--ha-font-weight-medium, 500); }
+      .lat-more { padding:0 var(--ha-space-4, 16px) var(--ha-space-2, 8px); }
+      .lat-prog { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; min-width:0; }
+      .lat-prog-head { display:flex; align-items:center; justify-content:space-between;
+                       gap:var(--ha-space-2, 8px); min-width:0; }
+      .lat-prog-bar { height:6px; margin-top:var(--ha-space-2, 8px); overflow:hidden;
+                      border-radius:var(--ha-border-radius-pill, 999px);
+                      background:var(--divider-color); }
+      .lat-prog-fill { height:100%; background:var(--primary-color);
+                       transition:width .3s ease; }
+      @media (prefers-reduced-motion: reduce) { .lat-prog-fill { transition:none; } }
+      .lres { display:flex; justify-content:space-between; gap:var(--ha-space-3, 12px);
+              min-width:0; padding:var(--ha-space-1, 4px) 0;
+              font-size:var(--ha-font-size-s, 13px); }
+      .lres-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .lres-val { flex:none; color:var(--secondary-text-color);
+                  font-variant-numeric:tabular-nums; }
+      .lres-val.warn, .lrow-fig.warn, .lrow-fig.warn b { color:var(--warning-color); }
+      .lrow { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:baseline;
+              gap:2px var(--ha-space-3, 12px); box-sizing:border-box; min-width:0;
+              max-width:100%; min-height:56px; cursor:pointer;
+              padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px); }
+      .lrow + .lrow { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .lrow:hover { background:var(--secondary-background-color); }
+      .lrow-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+                   font-size:var(--ha-font-size-m, 14px); }
+      .lrow-fig { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums;
+                  color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .lrow-fig b { color:var(--primary-text-color); font-size:var(--ha-font-size-m, 14px);
+                    font-weight:var(--ha-font-weight-medium, 500); }
+      .lrow-sub { grid-column:1 / -1; display:flex; flex-wrap:wrap; min-width:0;
+                  gap:0 var(--ha-space-3, 12px); color:var(--secondary-text-color);
+                  font-size:var(--ha-font-size-s, 13px); line-height:1.5; }
+      .lrow-sub span { min-width:0; overflow-wrap:anywhere; }
+      .lrow.attn { grid-template-columns:auto minmax(0, 1fr) auto; align-items:start; }
+      .lrow.attn ha-svg-icon { color:var(--warning-color); margin-top:2px; }
+      .lrow.attn ha-icon-next { color:var(--secondary-text-color); align-self:center; }
+      .lrow-main { min-width:0; }
+      .lreason { margin-top:2px; color:var(--secondary-text-color); line-height:1.5;
+                 font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .lat-bg { margin-top:var(--ha-space-3, 12px);
+                border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .lat-bg ha-control-switch { height:44px; min-width:44px; }
+      details.lfold > summary { display:flex; align-items:center; min-height:48px;
+                box-sizing:border-box; padding:0 var(--ha-space-4, 16px); cursor:pointer;
+                list-style:none; font-size:var(--ha-font-size-m, 14px);
+                font-weight:var(--ha-font-weight-medium, 500); }
+      details.lfold > summary::-webkit-details-marker { display:none; }
+      .lchart { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; min-width:0; }
+      .lchart svg { display:block; width:100%; max-width:100%; height:auto; }
+      .lchart-key { margin-top:var(--ha-space-1, 4px); color:var(--secondary-text-color);
+                    font-size:var(--ha-font-size-s, 13px); }
+      .lc-grid { stroke:var(--divider-color); stroke-width:1; }
+      .lc-txt { fill:var(--secondary-text-color); font-size:9px; }
+      .lc-p50 { fill:none; stroke:var(--primary-color); stroke-width:2; }
+      .lc-dot { fill:var(--primary-color); }
+      .lc-max { fill:none; stroke:var(--secondary-text-color); stroke-width:1.5;
+                stroke-dasharray:4 3; }
+      .lc-fail { fill:var(--error-color); }
+      .lchain { display:flex; flex-wrap:wrap; align-items:center; list-style:none; margin:0;
+                gap:var(--ha-space-1, 4px) var(--ha-space-2, 8px); min-width:0;
+                padding:0 var(--ha-space-4, 16px); }
+      .lchain li { display:flex; align-items:center; min-width:0; max-width:100%; }
+      .lchain li + li::before { content:"\u2192"; margin-right:var(--ha-space-2, 8px);
+                color:var(--secondary-text-color); }
+      .lnode { display:flex; flex-direction:column; box-sizing:border-box; min-width:0;
+               max-width:100%; min-height:44px; justify-content:center; font:inherit;
+               padding:0 var(--ha-space-3, 12px); color:var(--primary-text-color);
+               border:var(--ha-border-width, 1px) solid var(--divider-color);
+               border-radius:var(--ha-border-radius-md, 8px); background:transparent;
+               overflow-wrap:anywhere; }
+      button.lnode { cursor:pointer; }
+      .lnode small { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .lpings { margin:0; padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0
+                var(--ha-space-8, 40px); font-variant-numeric:tabular-nums; }
+      .lpings li.warn { color:var(--warning-color); }
       /* Channel energy scan: the staged progress row and the bar chart. */
       .scan-steps { display:flex; flex-wrap:wrap; align-items:center;
                     gap:var(--ha-space-2, 8px) var(--ha-space-6, 24px);
@@ -3365,6 +3515,7 @@ class Z2MPanel extends HTMLElement {
       this._paintSettingsReadButton(this._view.ieee);
     }
     if (this._view.name === 'diagnostics') this._lastCoord = this._coordInner();
+    this._wireLatency();
     this._startTicker();
   }
 
@@ -3430,6 +3581,8 @@ class Z2MPanel extends HTMLElement {
       this._map.scan.phase = null;
     }
     if (this._view.name === 'diagnostics') this._stopEnergyPoll();
+    if (this._view.name === 'diagnostics') this._leaveLatency();
+    if (this._view.name === 'device') this._lat.dev = this._newLatDev(null);
     this._stopTicker();
   }
 
@@ -3450,6 +3603,7 @@ class Z2MPanel extends HTMLElement {
       // polling is view-local and restarts here.
       if (this._diag.scan.running) this._startEnergyPoll();
     }
+    if (this._view.name === 'diagnostics') this._latEnter();
     if (this._view.name === 'binds' && this._binds.ieee !== this._view.ieee) {
       this._openBinds(this._view.ieee);
     }
@@ -3487,6 +3641,7 @@ class Z2MPanel extends HTMLElement {
         this._readValues[d.ieee_address] = true;
         this._readDeviceValues(d.ieee_address);
       }
+      this._latDevEnter();
     }
   }
 
@@ -3874,7 +4029,7 @@ class Z2MPanel extends HTMLElement {
              window. Controls will queue or fail until it is heard again.
            </ha-alert>`
         : ''
-    }${feed}${this._controlsCard(d, live)}${this._sensorsCard(live)}${this._settingsCard(
+    }${feed}${this._controlsCard(d, live)}${this._sensorsCard(live)}${this._latDeviceCard(d)}${this._settingsCard(
       d
     )}<ha-card class="nav-card"><div id="fwbox">${this._fwInner(
       d
@@ -7631,6 +7786,48 @@ class Z2MPanel extends HTMLElement {
   }
 
   /* ------------------------------------------------------------- mesh health */
+  //
+  // One card, three sources: Zigbee2MQTT's own health report (z2m/health, re-published
+  // every ten minutes), the response-time statistics (z2m/latency, re-read whenever
+  // the integration merges a new minute) and the operator's own tests
+  // (z2m/latency/probe). The whole card lives in #meshbox and is patched there by
+  // _syncMesh, never by a full render: a statistics push must not collapse a fold,
+  // reset a filter or move the scroll position. The test button and its progress
+  // have their own box (#latprog), so a finishing probe never rebuilds the controls
+  // under a finger.
+
+  _newLat() {
+    return {
+      window: '24h',
+      data: null, loaded: false, loading: false, again: false, error: null, missing: false,
+      filter: 'all', sort: 'worst',
+      open: { all: false, honest: false },
+      attnAll: false,
+      bgBusy: false, bgError: null,
+      test: this._newLatTest(),
+      dev: this._newLatDev(null),
+    };
+  }
+
+  _newLatTest() {
+    return {
+      running: false, cancel: false, finished: false, stopped: false,
+      total: 0, done: 0, current: null, results: [], skipped: 0, error: null,
+    };
+  }
+
+  _newLatDev(ieee) {
+    return {
+      ieee, window: null, data: null, loaded: false, loading: false, again: false,
+      error: null, missing: false,
+      test: { running: false, results: null, error: null },
+    };
+  }
+
+  /** An older backend answers a command it does not know with unknown_command. */
+  _latMissing(err) {
+    return !!err && (err.code === 'unknown_command' || /unknown command/i.test(err.message || ''));
+  }
 
   async _loadMeshHealth() {
     const d = this._diag;
@@ -7641,16 +7838,498 @@ class Z2MPanel extends HTMLElement {
       d.meshError = this._feedMessage(err, 'Could not read the health report');
     }
     d.meshLoaded = true;
-    if (this._view.name === 'diagnostics') this._render();
+    this._syncMesh();
+  }
+
+  async _loadLatency() {
+    const L = this._lat;
+    if (L.loading) {
+      L.again = true;
+      return;
+    }
+    L.loading = true;
+    L.error = null;
+    const win = L.window;
+    if (!L.data || L.data.window !== win) this._syncMesh();
+    try {
+      L.data = (await this._call('z2m/latency', { window: win })) || null;
+      L.missing = false;
+    } catch (err) {
+      if (this._latMissing(err)) {
+        L.missing = true;
+        L.data = null;
+      } else {
+        L.error = this._feedMessage(err, 'Could not read the response times.');
+      }
+    }
+    L.loading = false;
+    L.loaded = true;
+    L.at = Date.now();
+    if (L.again || L.window !== win) {
+      L.again = false;
+      return this._loadLatency();
+    }
+    this._syncMesh();
+    return this._syncLatDevice();
+  }
+
+  /** Diagnostics opened: read the numbers once, then follow the live minute feed. */
+  _latEnter() {
+    const L = this._lat;
+    if (!L.loading) this._loadLatency();
+    if (!this._subs.latency && !L.missing) {
+      this._sub('latency', { type: 'z2m/latency/subscribe' }, () => this._loadLatency())
+        .catch(() => {});
+    }
+  }
+
+  _leaveLatency() {
+    const L = this._lat;
+    this._unsub('latency');
+    if (L.test.running) L.test.cancel = true;
+    L.loaded = false;
+  }
+
+  /** Can this setup measure response times at all? */
+  _latSupported() {
+    const L = this._lat;
+    if (L.missing) return { ok: false, reason: LAT_MISSING };
+    if (L.data && L.data.supported === false) {
+      return { ok: false, reason: L.data.reason || 'Response times are not available on this setup.' };
+    }
+    return { ok: true };
+  }
+
+  /** Absent caps mean "unknown, assume yes"; only an explicit false hides a figure. */
+  _latCap(name) {
+    const caps = this._lat.data && this._lat.data.caps;
+    return !caps || caps[name] !== false;
+  }
+
+  /** Everything the card needs about each device, computed once per render. */
+  _latModel() {
+    const L = this._lat;
+    const sup = this._latSupported();
+    const data = sup.ok && L.data ? L.data : null;
+    const all = (data && data.devices) || {};
+    const env = this._diag.mesh;
+    const h = (env && env.health) || null;
+    const perDev = (h && h.devices) || {};
+    const ids = new Set(this._devices.map((x) => x.ieee_address));
+    Object.keys(perDev).forEach((k) => ids.add(k));
+    const rows = [];
+    ids.forEach((ieee) => {
+      const dev = this._dev(ieee) || null;
+      const hc = perDev[ieee] || null;
+      const m = {
+        ieee, dev, hc, lat: all[ieee] || null,
+        name: (dev && dev.friendly_name) || ieee,
+        mains: !!dev && dev.type === 'Router',
+      };
+      // Silence is only evidence for a ROUTER: mains powered, always listening and
+      // relaying for others. Battery devices sleep through whole health windows.
+      const silent = !!h && m.mains && !(hc && (hc.messages || 0) > 0);
+      m.reasons = this._latReasons(m, all, silent, this._lat.window);
+      m.weight = m.reasons.reduce((a, r) => Math.max(a, r.w), 0);
+      rows.push(m);
+    });
+    const attn = rows
+      .filter((m) => m.reasons.length)
+      .sort((a, b) => {
+        const wc = (m) => num(m.lat && m.lat.rt && m.lat.rt.max);
+        return (b.weight - a.weight)
+          || (b.reasons.length - a.reasons.length)
+          || ((wc(b) === null ? -1 : wc(b)) - (wc(a) === null ? -1 : wc(a)))
+          || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      });
+    return { sup, data, all, h, env, rows, attn };
   }
 
   /**
-   * Zigbee2MQTT's own health report, retained by the bridge and re-published every
-   * ten minutes with fresh per-device counters. The card answers one question --
-   * does anything need attention -- and keeps the raw counters one fold away.
+   * Why a device needs attention, in plain words and worst first. The weights only
+   * order the list: a failing device outranks a slow one, which outranks a flaky
+   * route, and the old health-report reasons (left the network, new address,
+   * silent router) sit at the bottom.
    */
-  _meshHealthCard() {
+  _latReasons(m, all, silent, winKey) {
+    const win = latWindow(winKey).phrase;
+    const out = [];
+    const add = (w, text) => out.push({ w, text });
+    const lat = m.lat || {};
+    const flags = new Set(lat.flags || []);
+    const rt = lat.rt || null;
+    const rx = lat.rx || null;
+    const route = lat.route || null;
+    const typical = rt && rt.n > 0 ? fmtMs(rt.p50) : null;
+    const worst = rt && rt.n > 0 ? fmtMs(rt.max) : null;
+    const speed = [typical && `Typically answers in ${typical}`, worst && `worst ${worst}`]
+      .filter(Boolean).join(', ');
+    const sent = rt ? num(rt.attempts) : null;
+    const fail = rt ? num(rt.fail) : null;
+    const counts = sent !== null && fail !== null ? `${fail} of ${sent} commands got no answer` : null;
+
+    if (flags.has('failing')) {
+      add(90, counts ? `Commands are failing: ${counts}.` : 'Commands are failing.');
+    } else if (flags.has('unreliable')) {
+      add(60, counts ? `Some commands fail: ${counts}.` : 'Some commands fail.');
+    }
+    if (flags.has('slow')) add(80, `Slow to respond${speed ? `. ${speed}.` : '.'}`);
+    else if (flags.has('watch')) add(40, `Slow at times${speed ? `. ${speed}.` : '.'}`);
+    const retried = rt ? num(rt.retried) : null;
+    if (retried !== null && retried > 0 && sent !== null && (flags.has('failing') || flags.has('unreliable'))) {
+      add(55, `Needed retries: ${retried} of ${sent} commands had to be sent again.`);
+    }
+    if (flags.has('slow_route')) {
+      const via = lat.via ? all[lat.via] : null;
+      const viaDev = lat.via ? this._dev(lat.via) : null;
+      const viaName = (viaDev && viaDev.friendly_name) || lat.via;
+      const vf = new Set((via && via.flags) || []);
+      const vt = via && via.rt && via.rt.n > 0 ? fmtMs(via.rt.p50) : null;
+      const what = m.mains ? 'Its messages' : 'Its reports';
+      if (!viaName) {
+        add(50, `${what} travel through a slow relay.`);
+      } else {
+        const tail = vf.has('failing') || vf.has('unreliable')
+          ? 'which often fails to answer'
+          : `which is slow${vt ? ` (typically ${vt})` : ''}`;
+        add(50, `${what} travel through ${viaName}, ${tail}.`);
+      }
+    }
+    if (flags.has('route_unstable')) {
+      const ch = route ? num(route.changes) : null;
+      const di = route ? num(route.discoveries) : null;
+      if (ch) add(35, `Its route keeps changing: ${timesText(ch)} in ${win}.`);
+      else if (di) add(35, `The coordinator keeps searching for a route to it: ${timesText(di)} in ${win}.`);
+      else add(35, 'Its route keeps changing.');
+    }
+    if (flags.has('held_back')) {
+      const debounce = m.dev && m.dev.option_values ? num(m.dev.option_values.debounce) : null;
+      const hasOpt = !!m.dev && Array.isArray(m.dev.options)
+        && m.dev.options.some((o) => o && o.property === 'debounce');
+      const proc = rx && rx.z2m_proc_ms ? fmtMs(rx.z2m_proc_ms.p50) : null;
+      if (debounce !== null && debounce > 0) {
+        add(30, `Its reports are held back by its debounce setting (${debounce} s)`
+          + `${proc ? `, so Zigbee2MQTT typically takes ${proc} to pass them on` : ''}.`);
+      } else if (hasOpt) {
+        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check its debounce setting.`);
+      } else {
+        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check this device's settings.`);
+      }
+    }
+    const hc = m.hc;
+    if (hc && (hc.leave_count || 0) > 0) {
+      add(25, `Left and rejoined the network ${timesText(hc.leave_count)}.`);
+    }
+    if (hc && (hc.network_address_changes || 0) > 0) {
+      add(20, `Changed network address ${timesText(hc.network_address_changes)}.`);
+    }
+    if (silent) add(70, 'Router silent since the last health reset.');
+    return out.sort((a, b) => b.w - a.w);
+  }
+
+  _latWindowChips() {
+    const cur = this._lat.window;
+    return `<div class="lat-seg" role="group" aria-label="Time window">${LAT_WINDOWS.map(
+      (w) => `<button type="button" class="lchip" data-act="latwin" data-v="${w.key}"
+        data-fk="win-${w.key}" aria-pressed="${w.key === cur}">${esc(w.label)}</button>`
+    ).join('')}</div>`;
+  }
+
+  /** "Numbers cover the last 24 hours, updated 2 min ago." */
+  _latWhen() {
+    const L = this._lat;
+    const win = latWindow(L.window).phrase;
+    const d = L.data;
+    if (L.loading && (!d || d.window !== L.window)) return `Updating the numbers for ${win}\u2026`;
+    if (!d || !num(d.received_at)) return `Numbers cover ${win}.`;
+    const age = this._age(new Date(d.received_at * 1000).toISOString());
+    return `Numbers cover ${win}, updated ${age}.`;
+  }
+
+  /** Typical or worst for one stat block, or null when it has no samples. */
+  _latStat(o, k) {
+    return o && (o.n === undefined || o.n > 0) ? num(o[k]) : null;
+  }
+
+  /** The Test now button, its progress and its results: its own patched box. */
+  _latProgInner() {
+    const L = this._lat;
+    const T = L.test;
+    if (!this._latSupported().ok || !this._latCap('probe')) return '';
+    if (L.error && !L.data) return '';
+    const btn = T.running
+      ? `<ha-button appearance="plain" size="m" class="lat-primary" data-act="latcancel"
+          data-fk="test"${T.cancel ? ' disabled' : ''}>${T.cancel ? 'Stopping\u2026' : 'Cancel test'}</ha-button>`
+      : `<ha-button appearance="filled" size="m" class="lat-primary" data-act="lattest"
+          data-fk="test">Test now</ha-button>`;
+    const hint = 'Sends a few small test messages to each mains-powered device, one after another.';
+    let prog = '';
+    if (T.running || T.finished) {
+      const good = T.results.filter((x) => !x.bad).length;
+      const bad = T.results.length - good;
+      let head;
+      if (T.running) {
+        head = T.cancel
+          ? 'Stopping after the current device\u2026'
+          : `Testing ${esc(T.current || '')}, ${Math.min(T.done + 1, T.total)} of ${T.total}`;
+      } else if (T.error) {
+        head = esc(T.error) + (T.done ? ` Tested ${T.done} of ${T.total} before that.` : '');
+      } else if (T.stopped) {
+        head = `Stopped after ${T.done} of ${T.total} devices.`;
+      } else {
+        head = `Tested ${T.done} ${T.done === 1 ? 'device' : 'devices'}: ${good} answered every time`
+          + `${bad ? `, ${bad} had missing answers` : ''}.`;
+      }
+      if (!T.running && T.skipped) {
+        head += ` ${T.skipped} offline ${T.skipped === 1 ? 'device was' : 'devices were'} skipped.`;
+      }
+      const bar = T.running
+        ? `<div class="lat-prog-bar" role="progressbar" aria-label="Test progress" aria-valuemin="0"
+            aria-valuemax="${T.total}" aria-valuenow="${T.done}"><div class="lat-prog-fill"
+            style="width:${T.total ? Math.round((T.done / T.total) * 100) : 0}%"></div></div>`
+        : '';
+      const clear = T.running
+        ? ''
+        : '<ha-button appearance="plain" size="s" data-act="latclear" data-fk="clear">Clear</ha-button>';
+      prog = `<div class="lat-prog" role="status" aria-live="polite">
+          <div class="lat-prog-head"><span>${head}</span>${clear}</div>${bar}
+          ${T.results.map((x) => `<div class="lres"><span class="lres-name">${esc(x.name)}</span><span
+            class="lres-val${x.bad ? ' warn' : ''}">${esc(x.text)}</span></div>`).join('')}
+        </div>`;
+    }
+    return `<div class="lat-act">${btn}<span class="lat-hint">${hint}</span></div>${prog}`;
+  }
+
+  /** Up, MQTT, load, and how long a message takes from the coordinator to Home Assistant. */
+  _latStrip(model) {
     const d = this._diag;
+    const h = model.h;
+    let top = '';
+    if (h) {
+      const os = h.os || {};
+      const proc = h.process || {};
+      const mqtt = h.mqtt || {};
+      const chips = [];
+      if (proc.uptime_sec != null) {
+        chips.push(`<span class="chip2">Up ${esc(this._dur(proc.uptime_sec))}</span>`);
+      }
+      chips.push(`<span class="chip2 ${mqtt.connected ? 'ok' : 'bad'}">MQTT ${
+        mqtt.connected ? 'connected' : 'disconnected'
+      }</span>`);
+      if (Number(mqtt.queued) > 0) {
+        chips.push(`<span class="chip2 warn">${esc(String(mqtt.queued))} queued</span>`);
+      }
+      const load = Array.isArray(os.load_average) ? Number(os.load_average[0]) : NaN;
+      if (Number.isFinite(load)) {
+        chips.push(`<span class="chip2">Load ${esc(load.toFixed(2))}</span>`);
+      }
+      top = `<div class="devchips">${chips.join('')}</div>`;
+    } else if (!d.meshError) {
+      top = `<div class="note">${
+        d.meshLoaded
+          ? 'Zigbee2MQTT has not published a health report yet. One arrives every ten minutes.'
+          : 'Reading the last health report\u2026'
+      }</div>`;
+    }
+
+    let path = '';
+    let alerts = '';
+    const b = model.data && model.data.bridge;
+    if (b) {
+      const radio = this._latCap('radio_clock') ? b.radio_to_z2m_ms : null;
+      const soft = b.z2m_to_ha_ms;
+      const tr = this._latStat(radio, 'p50');
+      const ts = this._latStat(soft, 'p50');
+      const typ = [tr, ts].filter((v) => v !== null);
+      if (typ.length) {
+        const wr = [this._latStat(radio, 'max'), this._latStat(soft, 'max')].filter((v) => v !== null);
+        const label = tr !== null && ts !== null
+          ? 'Coordinator to Home Assistant'
+          : tr !== null ? 'Coordinator to Zigbee2MQTT' : 'Zigbee2MQTT to Home Assistant';
+        path = `${label}: ${fmtMs(typ.reduce((a, v) => a + v, 0))} typical`
+          + `${wr.length ? `, ${fmtMs(wr.reduce((a, v) => a + v, 0))} worst` : ''}.`;
+      } else if (b.clock === 'learning' && this._latCap('radio_clock')) {
+        path = 'The radio clock is still calibrating, so the first part of the path is not measured yet.';
+      }
+      const f = new Set(b.flags || []);
+      const lines = [];
+      if (f.has('bridge_late')) {
+        lines.push('Messages from the coordinator reach Zigbee2MQTT late at times. This affects every device, not just one.');
+      }
+      if (f.has('bridge_busy')) {
+        lines.push('Zigbee2MQTT was too busy to keep up at times. This delays every device, not just one.');
+      }
+      if (f.has('mqtt_slow')) {
+        lines.push('Messages between Zigbee2MQTT and Home Assistant are slow. This affects every device, not just one.');
+      }
+      if (lines.length) {
+        alerts = `<div class="lat-alerts"><ha-alert alert-type="warning" title="Something is slowing every device">${
+          lines.map((t) => `<div>${esc(t)}</div>`).join('')}</ha-alert></div>`;
+      }
+    }
+    return `${top}${path ? `<div class="lat-line">${esc(path)}</div>` : ''}${alerts}`;
+  }
+
+  _latAttention(model) {
+    const L = this._lat;
+    const attn = model.attn;
+    if (!attn.length) {
+      if (!model.h && !model.data) return '';
+      const text = model.data
+        ? 'Nothing needs attention. No device is slow, failing, or has dropped off the network.'
+        : 'No device has dropped, rejoined, or gone silent since the last check.';
+      return `<div class="lat-alerts"><ha-alert alert-type="success">${text}</ha-alert></div>`;
+    }
+    const LIMIT = 8;
+    const shown = L.attnAll ? attn : attn.slice(0, LIMIT);
+    const more = attn.length > LIMIT
+      ? `<div class="lat-more"><ha-button appearance="plain" size="s" data-act="latattn"
+          data-fk="attn">${L.attnAll ? 'Show fewer' : `Show ${attn.length - LIMIT} more`}</ha-button></div>`
+      : '';
+    return `<div class="lsub">Needs attention (${attn.length})</div>${shown.map((m) =>
+      `<div class="lrow attn" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
+        ${icon(MDI.alert, '')}
+        <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.reasons.map(
+          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}</div>
+        <ha-icon-next></ha-icon-next>
+      </div>`).join('')}${more}`;
+  }
+
+  /** "3 hops via Hall plug (38 ms), Attic repeater", or null when the route is unknown. */
+  _latRouteText(m, all, withTimes) {
+    const route = m.lat && m.lat.route;
+    if (!route || !this._latCap('routes')) return null;
+    const relays = Array.isArray(route.relays) ? route.relays : [];
+    const hops = num(route.hops);
+    if (hops === null && !relays.length) return null;
+    const n = hops !== null ? hops : relays.length + 1;
+    if (!relays.length) return n <= 1 ? 'Direct to the coordinator' : `${n} hops`;
+    const names = relays.map((ieee) => {
+      const nm = (this._dev(ieee) || {}).friendly_name || ieee;
+      const r = all[ieee] && all[ieee].rt;
+      const t = withTimes && r && r.n > 0 ? fmtMs(r.p50) : null;
+      return t ? `${nm} (${t})` : nm;
+    });
+    return `${n} hops via ${names.join(', ')}`;
+  }
+
+  _latListRow(m, all) {
+    const rt = m.lat && m.lat.rt;
+    const rx = m.lat && m.lat.rx;
+    let fig;
+    if (rt && rt.n > 0 && fmtMs(rt.p50)) fig = `<b>${esc(fmtMs(rt.p50))}</b> typical`;
+    else if (rt && num(rt.fail) > 0) fig = 'No answer';
+    else if (!m.mains && m.lat && m.lat.route && num(m.lat.route.hops) !== null) {
+      const n = num(m.lat.route.hops);
+      fig = n <= 1 ? 'Direct' : `${n} hops`;
+    } else fig = Object.keys(all).length ? (m.mains ? 'No test yet' : 'No data yet') : '';
+    const facts = [];
+    if (rt && rt.n > 0 && fmtMs(rt.max)) facts.push(`${fmtMs(rt.max)} worst`);
+    const sent = rt ? num(rt.attempts) : null;
+    const okp = rt ? num(rt.ok_pct) : null;
+    if (okp !== null && sent) facts.push(`${Math.round(okp)}% delivered`);
+    const route = this._latRouteText(m, all, !m.mains);
+    if (route) facts.push(route);
+    const lqi = rx ? num(rx.lqi) : null;
+    if (lqi !== null) facts.push(`signal ${Math.round(lqi)} of 255`);
+    const msgs = num(rx && rx.n) ?? num(m.hc && m.hc.messages);
+    if (msgs !== null) facts.push(`${msgs} ${msgs === 1 ? 'message' : 'messages'}`);
+    if (m.hc && (m.hc.leave_count || 0) > 0) facts.push(`left the network ${timesText(m.hc.leave_count)}`);
+    if (m.hc && (m.hc.network_address_changes || 0) > 0) {
+      facts.push(`changed address ${timesText(m.hc.network_address_changes)}`);
+    }
+    return `<div class="lrow" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
+        <span class="lrow-name" title="${esc(m.name)}">${esc(m.name)}</span>
+        <span class="lrow-fig${m.reasons.length ? ' warn' : ''}">${fig}</span>
+        ${facts.length ? `<span class="lrow-sub">${facts.map((f) => `<span>${esc(f)}</span>`).join('')}</span>` : ''}
+      </div>`;
+  }
+
+  _latFold(key, header, body) {
+    const open = !!this._lat.open[key];
+    return this._has('ha-expansion-panel')
+      ? `<ha-expansion-panel header="${esc(header)}" data-latfold="${key}"${open ? ' expanded' : ''}>${body}</ha-expansion-panel>`
+      : `<details class="lfold" data-latfold="${key}"${open ? ' open' : ''}><summary>${esc(header)}</summary>${body}</details>`;
+  }
+
+  _latAllDevices(model) {
+    const L = this._lat;
+    const { rows, all } = model;
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    const hasRt = this._latCap('round_trips')
+      && rows.some((m) => m.lat && m.lat.rt && num(m.lat.rt.max) !== null);
+    const hasRoute = rows.some((m) => m.lat && m.lat.route && num(m.lat.route.hops) !== null);
+    const sorts = hasRt
+      ? [['worst', 'Worst response'], ['name', 'Name']]
+      : [['messages', 'Most messages'], ['name', 'Name']];
+    if (hasRoute) sorts.push(['hops', 'Hops']);
+    const sort = sorts.some((s) => s[0] === L.sort) ? L.sort : sorts[0][0];
+    const msgRate = (m) => num(m.hc && m.hc.messages_per_sec) ?? num(m.hc && m.hc.messages)
+      ?? num(m.lat && m.lat.rx && m.lat.rx.n);
+    const metric = {
+      worst: (m) => num(m.lat && m.lat.rt && m.lat.rt.max),
+      hops: (m) => num(m.lat && m.lat.route && m.lat.route.hops),
+      messages: msgRate,
+    };
+    const cmp = sort === 'name'
+      ? byName
+      : (a, b) => ((metric[sort](b) ?? -1) - (metric[sort](a) ?? -1)) || byName(a, b);
+    const filters = [
+      ['all', 'All', rows.length],
+      ['problems', 'Problems', rows.filter((m) => m.reasons.length).length],
+      ['mains', 'Mains powered', rows.filter((m) => m.mains).length],
+      ['battery', 'Battery', rows.filter((m) => !m.mains).length],
+    ];
+    const pass = {
+      all: () => true,
+      problems: (m) => m.reasons.length > 0,
+      mains: (m) => m.mains,
+      battery: (m) => !m.mains,
+    }[filters.some((f) => f[0] === L.filter) ? L.filter : 'all'];
+    const shown = rows.filter(pass).sort(cmp);
+    const chip = (act, key, label, cur) => `<button type="button" class="lchip" data-act="${act}"
+      data-v="${key}" data-fk="${act}-${key}" aria-pressed="${key === cur}">${esc(label)}</button>`;
+    const body = `<div class="lchips" role="group" aria-label="Show">${filters.map(
+        (f) => chip('latfilter', f[0], `${f[1]} (${f[2]})`, L.filter)).join('')}</div>
+      <div class="lchips" role="group" aria-label="Sort by">${sorts.map(
+        (s) => chip('latsort', s[0], s[1], sort)).join('')}</div>
+      <div>${shown.length
+        ? shown.map((m) => this._latListRow(m, all)).join('')
+        : '<div class="note">No devices match this filter.</div>'}</div>`;
+    return this._latFold('all', `All devices (${rows.length})`, body);
+  }
+
+  _latBackground(model) {
+    const L = this._lat;
+    const cfg = model.data && model.data.config;
+    if (!model.sup.ok || !cfg || !this._latCap('probe')) return '';
+    return `<div class="lat-bg"><div class="ctl">
+        <div class="ctl-info"><div class="ctl-name">Background checks</div>
+        <div class="ctl-state">Sends a tiny check to each mains-powered device ${esc(
+          latEvery(cfg.interval))}, so slow or failing devices show up without you testing.</div></div>
+        <ha-control-switch data-latbg aria-label="Background checks"${L.bgBusy ? ' disabled' : ''}></ha-control-switch>
+      </div>${L.bgError
+        ? `<div class="lat-alerts"><ha-alert alert-type="error">${esc(L.bgError)}</ha-alert></div>`
+        : ''}</div>`;
+  }
+
+  _latHonesty() {
+    return this._latFold('honest', 'How these numbers are measured', `<div class="note">
+        For mains-powered devices the card measures the real there-and-back time: from
+        the moment a command leaves until the device's answer is back. For everything
+        that reports by itself, it measures from the moment the coordinator's radio heard
+        the message until Home Assistant received it.</div>
+      <div class="note">It cannot measure the moment a battery sensor noticed something,
+        because Zigbee messages carry no time from the device. For battery devices the
+        card shows the route instead, and how quickly the routers on it respond.</div>
+      <div class="note">Typical is the middle value. Worst is the slowest one seen in the period.</div>`);
+  }
+
+  _meshInner() {
+    const d = this._diag;
+    const L = this._lat;
+    const model = this._latModel();
+    const sup = model.sup;
     const verifyChip = d.verifying
       ? '<span class="chip">checking\u2026</span>'
       : d.verify
@@ -7658,130 +8337,453 @@ class Z2MPanel extends HTMLElement {
             d.verify.healthy ? 'healthy' : 'unhealthy'
           }</span>`
         : '';
-    const header = `<div class="card-header">Mesh health
+    const parts = [`<div class="card-header">Mesh health
         <span class="header-actions">${verifyChip}<ha-button appearance="plain" size="s"
-          data-act="health"${d.verifying ? ' disabled' : ''}>Verify now</ha-button></span>
-      </div>`;
-
+          data-act="health" data-fk="verify"${d.verifying ? ' disabled' : ''}>Verify now</ha-button></span>
+      </div>`];
     if (d.meshError) {
-      return `<ha-card class="nav-card">${header}
-          <div class="card-content"><ha-alert alert-type="error">${esc(d.meshError)}</ha-alert></div>
-        </ha-card>`;
+      parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(d.meshError)}</ha-alert></div>`);
     }
-    const env = d.mesh;
-    const h = env && env.health;
-    if (!h) {
-      return `<ha-card class="nav-card">${header}
-          <div class="note">${
-            d.meshLoaded
-              ? 'Zigbee2MQTT has not published a health report yet. One arrives every ten minutes.'
-              : 'Reading the last health report\u2026'
-          }</div>
-        </ha-card>`;
+    const showControls = sup.ok && !(L.error && !L.data);
+    if (showControls) {
+      parts.push(this._latWindowChips(), `<div class="lat-when">${esc(this._latWhen())}</div>`);
     }
+    const prog = this._latProgInner();
+    this._lastLatProg = prog;
+    parts.push(`<div id="latprog">${prog}</div>`);
+    if (L.error) {
+      parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(L.error)}<ha-button
+        slot="action" appearance="plain" size="s" data-act="latretry" data-fk="retry">Try again</ha-button></ha-alert></div>`);
+    }
+    if (!sup.ok) {
+      parts.push(`<div class="lat-alerts"><ha-alert alert-type="info" title="Response times are not available">${
+        esc(sup.reason)}</ha-alert></div>`);
+    } else if (model.data && !num(model.data.received_at) && !Object.keys(model.all).length) {
+      parts.push('<div class="note">No response times yet. They appear within a minute or two of Zigbee2MQTT starting to report.</div>');
+    }
+    const stale = !!L.data && !!L.data.window && L.data.window !== L.window;
+    parts.push(`<div class="lat-body${stale ? ' stale' : ''}">${this._latStrip(model)}${
+      this._latAttention(model)}${this._latAllDevices(model)}</div>`);
+    parts.push(this._latBackground(model));
+    if (sup.ok) parts.push(this._latHonesty());
+    const env = model.env;
+    if (model.h) {
+      const age = env && env.received_at
+        ? this._age(new Date(env.received_at * 1000).toISOString())
+        : null;
+      parts.push(`<div class="note">Counters cover roughly the last 10 minutes: Zigbee2MQTT resets
+        them after each report${age ? `, and this one arrived ${esc(age)}` : ''}.</div>`);
+    }
+    return parts.join('');
+  }
 
-    const os = h.os || {};
-    const proc = h.process || {};
-    const mqtt = h.mqtt || {};
-    const perDev = h.devices || {};
+  /**
+   * The Diagnostics card that answers "is my mesh healthy, and how fast is it".
+   * The box is patched in place by _syncMesh; see the section comment above.
+   */
+  _meshHealthCard() {
+    const inner = this._meshInner();
+    this._lastMesh = inner;
+    return `<ha-card class="nav-card"><div id="meshbox">${inner}</div></ha-card>`;
+  }
 
-    const chips = [];
-    if (proc.uptime_sec != null) {
-      chips.push(`<span class="chip2">Up ${esc(this._dur(proc.uptime_sec))}</span>`);
-    }
-    chips.push(`<span class="chip2 ${mqtt.connected ? 'ok' : 'bad'}">MQTT ${
-      mqtt.connected ? 'connected' : 'disconnected'
-    }</span>`);
-    if (Number(mqtt.queued) > 0) {
-      chips.push(`<span class="chip2 warn">${esc(String(mqtt.queued))} queued</span>`);
-    }
-    const load = Array.isArray(os.load_average) ? Number(os.load_average[0]) : NaN;
-    if (Number.isFinite(load)) {
-      chips.push(`<span class="chip2">Load ${esc(load.toFixed(2))}</span>`);
-    }
+  _syncMesh() {
+    if (this._view.name !== 'diagnostics') return;
+    this._latPatch('meshbox', this._meshInner(), '_lastMesh');
+  }
 
-    // What needs a person: devices whose counters fired, and devices that exist in
-    // the mesh but said nothing at all since the counters were last reset.
-    const times = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`);
-    const attention = [];
-    Object.entries(perDev).forEach(([ieee, c]) => {
-      const reasons = [];
-      if ((c.leave_count || 0) > 0) {
-        reasons.push(`Left and rejoined the network ${times(c.leave_count)}`);
-      }
-      if ((c.network_address_changes || 0) > 0) {
-        reasons.push(`Changed network address ${times(c.network_address_changes)}`);
-      }
-      if (!reasons.length) return;
-      const dev = this._dev(ieee);
-      attention.push({
-        ieee,
-        name: (dev && dev.friendly_name) || ieee,
-        text: reasons.join(' \u00b7 '),
+  _syncLatProg() {
+    if (this._view.name !== 'diagnostics') return;
+    const html = this._latProgInner();
+    if (html === this._lastLatProg) return;
+    this._latPatch('latprog', html, '_lastLatProg');
+    // The whole-card memo contains this box; keep it in step so a later _syncMesh
+    // compares against what is really on screen.
+    this._lastMesh = this._meshInner();
+  }
+
+  /** Replace one box's markup, keeping keyboard focus on the same control. */
+  _latPatch(id, html, memo) {
+    const r = this.shadowRoot;
+    if (!r || html === this[memo]) return;
+    const box = r.getElementById(id);
+    if (!box) return;
+    this[memo] = html;
+    const ae = r.activeElement;
+    const key = ae && ae.dataset ? ae.dataset.fk : null;
+    box.innerHTML = html;
+    this._hydrate();
+    if (key) {
+      const again = Array.from(r.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === key);
+      if (again && again.focus) again.focus();
+    }
+  }
+
+  /** Fold state and the background switch; once per element, so a patch is cheap. */
+  _wireLatency() {
+    const r = this.shadowRoot;
+    if (!r) return;
+    Array.from(r.querySelectorAll('[data-latbg]')).forEach((el) => {
+      const cfg = this._lat.data && this._lat.data.config;
+      if (cfg) el.checked = !!cfg.background;
+      if (el._z2mLat) return;
+      el._z2mLat = true;
+      el.addEventListener('change', () => this._latSetBackground(!!el.checked));
+    });
+    Array.from(r.querySelectorAll('[data-latfold]')).forEach((el) => {
+      if (el._z2mLat) return;
+      el._z2mLat = true;
+      const key = el.dataset.latfold;
+      el.addEventListener('expanded-changed', (ev) => {
+        this._lat.open[key] = !!(ev.detail && ev.detail.expanded);
+      });
+      el.addEventListener('toggle', () => {
+        this._lat.open[key] = !!el.open;
       });
     });
-    // Silence is only evidence for a ROUTER: mains powered, always listening, and
-    // it relays for others, so ten quiet minutes means something is wrong. Battery
-    // end devices sleep through whole health windows as a matter of design, and
-    // flagging them made this list cry wolf on most of the fleet.
-    this._devices.forEach((dev) => {
-      if (dev.type !== 'Router') return;
-      const c = perDev[dev.ieee_address];
-      if (c && (c.messages || 0) > 0) return;
-      attention.push({
-        ieee: dev.ieee_address,
-        name: dev.friendly_name || dev.ieee_address,
-        text: 'Router silent since the last health reset',
-      });
-    });
+  }
 
-    const attnBlock = attention.length
-      ? `<div class="ota-group">Needs attention</div><div class="attn">${list(
-          attention
-            .map((x) =>
-              row({
-                icon: MDI.alert,
-                headline: esc(x.name),
-                text: esc(x.text),
-                data: ` data-ieee="${esc(x.ieee)}"`,
-                tap: true,
-              })
-            )
-            .join('')
-        )}</div>`
-      : `<div class="card-content"><ha-alert alert-type="success">No device has dropped, rejoined, or gone silent since the last check.</ha-alert></div>`;
+  _latSetWindow(key) {
+    const L = this._lat;
+    if (!LAT_WINDOWS.some((w) => w.key === key) || key === L.window) return;
+    L.window = key;
+    L.error = null;
+    this._loadLatency();
+    if (this._view.name === 'device') this._loadLatencyDevice();
+    this._syncMesh();
+    this._syncLatDevice();
+  }
 
-    const all = Object.entries(perDev)
-      .map(([ieee, c]) => ({
-        name: ((this._dev(ieee) || {}).friendly_name) || ieee,
-        mps: Number(c.messages_per_sec) || 0,
-        messages: c.messages || 0,
-        leaves: c.leave_count || 0,
-        addr: c.network_address_changes || 0,
-      }))
-      .sort((a, b) => b.mps - a.mps);
-    const table = `<div class="htab">
-        <div class="htab-row htab-head"><span>Device</span><span>Msgs/s</span><span>Total</span><span>Leaves</span><span>Addr changes</span></div>
-        ${all
-          .map(
-            (x) =>
-              `<div class="htab-row"><span title="${esc(x.name)}">${esc(x.name)}</span><span>${x.mps.toFixed(
-                2
-              )}</span><span>${x.messages}</span><span>${x.leaves}</span><span>${x.addr}</span></div>`
-          )
-          .join('')}
-      </div>`;
+  async _latSetBackground(on) {
+    const L = this._lat;
+    if (L.bgBusy || !L.data || !L.data.config) return;
+    const prev = !!L.data.config.background;
+    L.bgBusy = true;
+    L.bgError = null;
+    L.data.config = { ...L.data.config, background: on };
+    this._syncMesh();
+    try {
+      const res = await this._call('z2m/latency/config', { background: on });
+      if (res && res.config && L.data) L.data.config = res.config;
+    } catch (err) {
+      if (L.data) L.data.config = { ...L.data.config, background: prev };
+      L.bgError = this._feedMessage(err, 'Could not change background checks.');
+    }
+    L.bgBusy = false;
+    this._syncMesh();
+  }
 
-    const age = env.received_at
-      ? this._age(new Date(env.received_at * 1000).toISOString())
+  /** Answered n of m, median of the answers: one line per tested device. */
+  _latPingSummary(results) {
+    const list = Array.isArray(results) ? results : [];
+    const ok = list.filter((x) => x && x.ok && num(x.ms) !== null)
+      .map((x) => Number(x.ms)).sort((a, b) => a - b);
+    const n = list.length;
+    const mid = ok.length
+      ? (ok.length % 2 ? ok[(ok.length - 1) / 2] : (ok[ok.length / 2 - 1] + ok[ok.length / 2]) / 2)
       : null;
-    return `<ha-card class="nav-card">${header}
-        <div class="devchips">${chips.join('')}</div>
-        ${attnBlock}
-        <ha-expansion-panel header="All devices (${all.length})">${table}</ha-expansion-panel>
-        <div class="note">Counters cover roughly the last 10 minutes: Zigbee2MQTT resets
-        them after each report${age ? `, and this one arrived ${esc(age)}` : ''}.</div>
-      </ha-card>`;
+    if (!n) return { text: 'No result', bad: true };
+    if (!ok.length) return { text: 'No answer', bad: true };
+    if (ok.length < n) {
+      return { text: `${ok.length} of ${n} answered, typically ${fmtMs(mid)}`, bad: true };
+    }
+    return { text: `${fmtMs(mid)} typical`, bad: false };
+  }
+
+  /** Test now: every online mains-powered device, strictly one after another. */
+  async _latRunTest() {
+    const L = this._lat;
+    if (L.test.running) return;
+    const eligible = this._devices.filter(
+      (x) => x.type === 'Router' && !x.disabled && x.interview_completed !== false
+    );
+    const targets = eligible.filter((x) => x.availability !== 'offline');
+    const T = this._newLatTest();
+    L.test = T;
+    T.running = true;
+    T.total = targets.length;
+    T.skipped = eligible.length - targets.length;
+    if (!targets.length) {
+      T.running = false;
+      T.finished = true;
+      T.error = 'No mains-powered device is online to test.';
+      this._syncLatProg();
+      return;
+    }
+    for (const dev of targets) {
+      if (T.cancel || L.test !== T || this._view.name !== 'diagnostics') break;
+      T.current = dev.friendly_name || dev.ieee_address;
+      this._syncLatProg();
+      try {
+        const res = await this._call('z2m/latency/probe', { device: dev.ieee_address, count: 3 });
+        const s = this._latPingSummary(Array.isArray(res) ? res : res && res.results);
+        T.results.push({ name: T.current, text: s.text, bad: s.bad });
+      } catch (err) {
+        if (this._latMissing(err) || (err && err.code === 'unauthorized')) {
+          T.error = this._latMissing(err)
+            ? 'This version of the integration cannot run tests yet.'
+            : this._feedMessage(err, 'Testing needs an administrator account.');
+          break;
+        }
+        T.results.push({ name: T.current, text: 'Could not be tested', bad: true });
+      }
+      T.done += 1;
+      this._syncLatProg();
+    }
+    T.running = false;
+    T.finished = true;
+    T.stopped = T.cancel || (!T.error && T.done < T.total);
+    this._syncLatProg();
+    if (L.test === T) this._loadLatency();
+  }
+
+  /* ------------------------------------------------- device page: responsiveness */
+
+  _latDevEnter() {
+    const L = this._lat;
+    const ieee = this._view.ieee;
+    if (L.dev.ieee !== ieee) L.dev = this._newLatDev(ieee);
+    if (!L.loading && (!L.loaded || Date.now() - (L.at || 0) > 30000)) this._loadLatency();
+    const V = L.dev;
+    if (!V.loading && !V.loaded) this._loadLatencyDevice();
+  }
+
+  async _loadLatencyDevice() {
+    const L = this._lat;
+    const V = L.dev;
+    const ieee = V.ieee;
+    if (!ieee) return;
+    if (V.loading) {
+      V.again = true;
+      return;
+    }
+    V.loading = true;
+    V.error = null;
+    const win = L.window;
+    if (!V.data || V.window !== win) this._syncLatDevice();
+    try {
+      V.data = (await this._call('z2m/latency/device', { device: ieee, window: win })) || null;
+      V.window = win;
+      V.missing = false;
+    } catch (err) {
+      if (this._latMissing(err)) {
+        V.missing = true;
+        V.data = null;
+      } else {
+        V.error = this._feedMessage(err, 'Could not read the response times.');
+      }
+    }
+    V.loading = false;
+    V.loaded = true;
+    if (L.dev !== V) return undefined;
+    if (V.again || win !== L.window) {
+      V.again = false;
+      return this._loadLatencyDevice();
+    }
+    return this._syncLatDevice();
+  }
+
+  async _latRunDevTest(ieee) {
+    const L = this._lat;
+    const V = L.dev;
+    if (!ieee || V.ieee !== ieee || V.test.running) return;
+    V.test = { running: true, results: null, error: null };
+    this._syncLatDevice();
+    try {
+      const res = await this._call('z2m/latency/probe', { device: ieee, count: 3 });
+      V.test = { running: false, results: Array.isArray(res) ? res : (res && res.results) || [], error: null };
+    } catch (err) {
+      V.test = {
+        running: false,
+        results: null,
+        error: this._latMissing(err)
+          ? 'This version of the integration cannot run tests yet.'
+          : this._feedMessage(err, 'The test could not run.'),
+      };
+    }
+    if (L.dev !== V) return;
+    this._syncLatDevice();
+    this._loadLatencyDevice();
+    this._loadLatency();
+  }
+
+  _latDeviceCard(d) {
+    const inner = this._latDevInner(d);
+    this._lastLatDev = inner;
+    return `<ha-card class="nav-card"><div id="latbox">${inner}</div></ha-card>`;
+  }
+
+  _syncLatDevice() {
+    if (this._view.name !== 'device') return;
+    const d = this._dev(this._view.ieee);
+    if (!d) return;
+    this._latPatch('latbox', this._latDevInner(d), '_lastLatDev');
+  }
+
+  /** One test message, as the person sees it. */
+  _latPingText(x) {
+    if (x && x.ok && fmtMs(x.ms)) return { text: fmtMs(x.ms), bad: false };
+    if (!x || x.error === 'timeout' || !x.error) return { text: 'No answer', bad: true };
+    return { text: `Failed: ${LAT_ERRORS[x.error] || 'something went wrong'}`, bad: true };
+  }
+
+  _latDevInner(d) {
+    const L = this._lat;
+    const V = L.dev;
+    const sup = this._latSupported();
+    const header = '<div class="card-header">Responsiveness</div>';
+    if (!sup.ok || V.missing) {
+      return `${header}<div class="lat-alerts"><ha-alert alert-type="info" title="Response times are not available">${
+        esc(sup.ok ? LAT_MISSING : sup.reason)}</ha-alert></div>`;
+    }
+    const mains = d.type === 'Router';
+    const win = latWindow(L.window);
+    const data = V.data;
+    const all = (L.data && L.data.devices) || {};
+    const parts = [header, this._latWindowChips()];
+    parts.push(`<div class="lat-when">${esc(
+      V.loading && (!data || V.window !== L.window)
+        ? `Updating the numbers for ${win.phrase}\u2026`
+        : `Numbers cover ${win.phrase}.`)}</div>`);
+    if (V.error) {
+      parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(V.error)}<ha-button
+        slot="action" appearance="plain" size="s" data-act="latretry" data-fk="retry">Try again</ha-button></ha-alert></div>`);
+    }
+    if (data) {
+      const env = this._diag.mesh;
+      const hc = env && env.health && env.health.devices ? env.health.devices[d.ieee_address] : null;
+      const m = { ieee: d.ieee_address, dev: d, hc: hc || null, lat: data, name: d.friendly_name, mains };
+      const reasons = this._latReasons(m, all, false, L.window);
+      if (reasons.length) {
+        parts.push(`<div class="lat-alerts"><ha-alert alert-type="warning">${reasons.map(
+          (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
+      }
+      const rt = data.rt || null;
+      const rx = data.rx || null;
+      const route = data.route || null;
+      const tiles = [];
+      if (rt && rt.n > 0) {
+        if (fmtMs(rt.p50)) tiles.push(`<div class="sens"><div class="sens-v">${esc(fmtMs(rt.p50))}</div><div class="sens-l">Typical response</div></div>`);
+        if (fmtMs(rt.max)) tiles.push(`<div class="sens"><div class="sens-v">${esc(fmtMs(rt.max))}</div><div class="sens-l">Worst response</div></div>`);
+      }
+      const sent = rt ? num(rt.attempts) : null;
+      if (rt && sent && num(rt.ok_pct) !== null) {
+        const got = num(rt.n) ?? Math.round(sent * rt.ok_pct / 100);
+        tiles.push(`<div class="sens"><div class="sens-v">${esc(String(Math.round(rt.ok_pct)))}%</div><div class="sens-l">Delivered</div><div class="sens-t">${got} of ${sent}</div></div>`);
+      }
+      if (tiles.length) parts.push(`<div class="sens-grid">${tiles.join('')}</div>`);
+
+      const radio = this._latStat(rx && rx.radio_to_z2m_ms, 'p50');
+      const proc = this._latStat(rx && rx.z2m_proc_ms, 'p50');
+      const soft = this._latStat(L.data && L.data.bridge && L.data.bridge.z2m_to_ha_ms, 'p50');
+      const parts50 = [radio, proc, soft].filter((v) => v !== null);
+      if (rx && parts50.length) {
+        const wmax = [this._latStat(rx.radio_to_z2m_ms, 'max'), this._latStat(rx.z2m_proc_ms, 'max'),
+          this._latStat(L.data && L.data.bridge && L.data.bridge.z2m_to_ha_ms, 'max')]
+          .filter((v) => v !== null);
+        parts.push(`<div class="lat-line">Counting from when the coordinator hears them, its reports reach Home Assistant in ${esc(
+          fmtMs(parts50.reduce((a, v) => a + v, 0)))} typically${
+          wmax.length ? `, ${esc(fmtMs(wmax.reduce((a, v) => a + v, 0)))} at worst` : ''}.</div>`);
+      }
+      const lqi = rx ? num(rx.lqi) : null;
+      if (lqi !== null) parts.push(`<div class="lat-line quiet">Signal ${Math.round(lqi)} of 255.</div>`);
+
+      if (this._latCap('round_trips')) parts.push(this._latChart(data.series, L.window));
+
+      if (route && this._latCap('routes')) {
+        const relays = Array.isArray(route.relays) ? route.relays : [];
+        const names = relays.map((ieee) => (this._dev(ieee) || {}).friendly_name || ieee);
+        const alt = `Route to the coordinator: ${[...names, 'the coordinator'].join(', then ')}`;
+        const node = (ieee) => {
+          const nm = (this._dev(ieee) || {}).friendly_name || ieee;
+          const r = all[ieee] && all[ieee].rt;
+          const t = r && r.n > 0 ? fmtMs(r.p50) : null;
+          return `<li><button type="button" class="lnode" data-ieee="${esc(ieee)}">${esc(nm)}${
+            t ? `<small>typically ${esc(t)}</small>` : ''}</button></li>`;
+        };
+        parts.push(`<div class="lsub">Route</div><ol class="lchain" aria-label="${esc(alt)}">
+          <li><span class="lnode">This device</span></li>${relays.map(node).join('')}
+          <li><span class="lnode">Coordinator</span></li></ol>`);
+      }
+      if (!tiles.length && !rx && !route && !(Array.isArray(data.series) && data.series.length)) {
+        parts.push(`<div class="note">No measurements for this device in ${esc(win.phrase)} yet.${
+          mains ? ' Test its response time below to get the first one.' : ' They appear after it next reports.'}</div>`);
+      }
+    } else if (!V.error) {
+      parts.push(`<div class="note">${V.loading ? 'Reading response times\u2026' : 'No response times yet.'}</div>`);
+    }
+
+    if (mains && this._latCap('probe')) {
+      const T = V.test;
+      parts.push(`<div class="lat-act"><ha-button appearance="filled" size="m" class="lat-primary"
+        data-act="latdevtest" data-fk="devtest"${T.running ? ' disabled' : ''}>${
+          T.running ? 'Testing\u2026' : 'Test response time'}</ha-button><span class="lat-hint">Sends three
+        small test messages and shows how long each one takes.</span></div>`);
+      if (T.error) parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(T.error)}</ha-alert></div>`);
+      if (T.results) {
+        parts.push(`<ol class="lpings" aria-live="polite">${T.results.map((x) => {
+          const p = this._latPingText(x);
+          return `<li${p.bad ? ' class="warn"' : ''}>${esc(p.text)}</li>`;
+        }).join('')}</ol>`);
+      }
+    } else if (!mains) {
+      parts.push(`<div class="note">This device runs on a battery and sleeps most of the time, so it cannot
+        answer a test on demand: a test would only measure when it next wakes up. The numbers above come from
+        what it sends by itself and from the routers it talks through.</div>`);
+    }
+    return parts.join('');
+  }
+
+  /** Typical (solid) and worst (dashed) over time, failures as red dots; log scale. */
+  _latChart(series, winKey) {
+    const pts = (Array.isArray(series) ? series : [])
+      .map((p) => ({
+        t: num(p && p.t), n: num(p && p.n) || 0, fail: num(p && p.fail) || 0,
+        p50: num(p && p.p50), max: num(p && p.max),
+      }))
+      .filter((p) => p.t !== null && (p.n > 0 || p.fail > 0));
+    if (!pts.length) return '';
+    const win = latWindow(winKey);
+    const W = 300;
+    const H = 104;
+    const left = 40;
+    const right = 8;
+    const topPad = 8;
+    const bottom = 20;
+    const t1 = Date.now() / 1000;
+    const t0 = t1 - win.sec;
+    const x = (t) => left + Math.min(1, Math.max(0, (t - t0) / win.sec)) * (W - left - right);
+    const vals = pts.flatMap((p) => [p.p50, p.max]).filter((v) => v !== null);
+    const lo = 10;
+    const peak = Math.max(0, ...vals);
+    const top = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000]
+      .find((v) => v >= peak) || 100000;
+    const span = Math.log10(top) - Math.log10(lo);
+    const y = (v) => topPad + (1 - (Math.log10(Math.max(v, lo)) - Math.log10(lo)) / span)
+      * (H - topPad - bottom);
+    const ticks = [lo, 100, 1000, 10000, 100000].filter((v) => v <= top);
+    if (!ticks.includes(top)) ticks.push(top);
+    const f1 = (n) => n.toFixed(1);
+    const line = (key) => pts.filter((p) => p[key] !== null)
+      .map((p) => `${f1(x(p.t))},${f1(y(p[key]))}`).join(' ');
+    const p50s = pts.map((p) => p.p50).filter((v) => v !== null);
+    const fails = pts.reduce((a, p) => a + p.fail, 0);
+    const worst = Math.max(0, ...pts.map((p) => p.max).filter((v) => v !== null));
+    const alt = p50s.length
+      ? `Response time over ${win.phrase}: typically ${fmtMs(Math.min(...p50s))}${
+        Math.min(...p50s) !== Math.max(...p50s) ? ` to ${fmtMs(Math.max(...p50s))}` : ''}, worst ${fmtMs(worst)}${
+        fails ? `, ${fails} ${fails === 1 ? 'command' : 'commands'} got no answer` : ''}.`
+      : `No command was answered over ${win.phrase}: ${fails} got no answer.`;
+    return `<div class="lchart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(alt)}">
+        ${ticks.map((v) => `<line class="lc-grid" x1="${left}" x2="${W - right}" y1="${f1(y(v))}" y2="${f1(y(v))}"/>
+          <text class="lc-txt" x="${left - 4}" y="${f1(y(v) + 3)}" text-anchor="end">${esc(fmtMs(v))}</text>`).join('')}
+        <polyline class="lc-max" points="${line('max')}"/>
+        <polyline class="lc-p50" points="${line('p50')}"/>
+        ${pts.filter((p) => p.p50 !== null).map((p) => `<circle class="lc-dot" cx="${f1(x(p.t))}" cy="${f1(y(p.p50))}" r="2"/>`).join('')}
+        ${pts.filter((p) => p.fail > 0).map((p) => `<circle class="lc-fail" cx="${f1(x(p.t))}" cy="${H - bottom}" r="3"/>`).join('')}
+        <text class="lc-txt" x="${left}" y="${H - 4}">${esc(win.ago)}</text>
+        <text class="lc-txt" x="${W - right}" y="${H - 4}" text-anchor="end">now</text>
+      </svg><div class="lchart-key">Solid line: typical. Dashed line: worst. Red dots: commands that got no answer.</div></div>`;
   }
 
   /* ------------------------------------------------------ channel energy scan */
@@ -8609,7 +9611,7 @@ class Z2MPanel extends HTMLElement {
         const diag = this._diag;
         if (diag.verifying) return undefined;
         diag.verifying = true;
-        this._render();
+        this._syncMesh();
         try {
           diag.verify = await this._call('z2m/health_check');
           diag.error = null;
@@ -8617,8 +9619,40 @@ class Z2MPanel extends HTMLElement {
           diag.error = (err && (err.message || err.code)) || 'Health check failed';
         }
         diag.verifying = false;
-        return this._render();
+        // A failed check shows its error above the cards, which needs a full render.
+        return diag.error ? this._render() : this._syncMesh();
       }
+
+      // Mesh health: response-time window, list filter and sort, tests.
+      case 'latwin':
+        this._latSetWindow(el.dataset.v);
+        return undefined;
+      case 'latfilter':
+        this._lat.filter = el.dataset.v;
+        return this._syncMesh();
+      case 'latsort':
+        this._lat.sort = el.dataset.v;
+        return this._syncMesh();
+      case 'latattn':
+        this._lat.attnAll = !this._lat.attnAll;
+        return this._syncMesh();
+      case 'lattest':
+        return this._latRunTest();
+      case 'latcancel':
+        this._lat.test.cancel = true;
+        return this._syncLatProg();
+      case 'latclear':
+        this._lat.test = this._newLatTest();
+        return this._syncLatProg();
+      case 'latretry':
+        this._lat.error = null;
+        this._lat.dev.error = null;
+        this._loadLatency();
+        if (this._view.name === 'device') this._loadLatencyDevice();
+        this._syncMesh();
+        return this._syncLatDevice();
+      case 'latdevtest':
+        return this._latRunDevTest(this._view.ieee);
 
       case 'coordcheck':
         this._diag.routers = null;

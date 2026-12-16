@@ -1,0 +1,943 @@
+"""Response-time and delivery statistics, from our `z2m_ha_timing.js` extension.
+
+The extension (see that file for what it measures and how it stays out of the way)
+pushes one window of counters and histograms every 60 seconds on
+`<base>/bridge/z2m_timing`. This module merges those windows into rolling buckets,
+turns the merged histograms into percentiles and plain flags, keeps the hourly and
+daily history across restarts, and answers the five `z2m/latency*` websocket
+commands. Everything that decides what "slow" means lives here and in the
+LATENCY_* constants, so the panel and any later card agree.
+
+How the numbers are built
+-------------------------
+
+A window is converted to a *bucket* (a plain, JSON-friendly dict) and merged, by
+addition, into three tiers: the last 60 one-minute windows (memory only), 24 hourly
+buckets and 14 daily buckets (both persisted). An hourly/daily bucket is the hour
+or day, in UTC, in which a window ended. Every number in a window is a delta (the
+extension resets its counters each window), so a restart of Zigbee2MQTT or of the
+extension -- a new `boot` -- can only leave a gap, never corrupt a total. A window
+that is replayed or older than the last one from the same boot is dropped.
+
+Histograms are the extension's sparse form: `{bucket index (str): count}` over
+`BOUNDS`, index `len(BOUNDS)` meaning "over the last bound". A bucket i holds
+values in (BOUNDS[i-1], BOUNDS[i]] (the first from 0). Percentiles are linearly
+interpolated inside the bucket the rank falls in. The exact `max` (and `last`) is
+kept alongside, so the top non-empty bucket is only interpolated up to the largest
+value really seen, and p100 is exact. Percentile resolution is therefore one
+bucket wide below the top: good enough to say "40 ms or 400 ms", not "41 or 43".
+
+Two things are approximations on purpose and are documented where they appear:
+the event-loop lag is a percentile of percentiles (averaged across windows, the
+exact maximum is kept), and `radio_to_z2m_ms` only counts frames received after the
+extension's radio clock had locked.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Callable
+import json
+import logging
+import math
+import time
+from typing import Any
+
+from homeassistant.components import mqtt
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.storage import Store
+
+from .const import (
+    DOMAIN,
+    LATENCY_BRIDGE_BUSY_P99_MS,
+    LATENCY_BRIDGE_LATE_MIN_SAMPLES,
+    LATENCY_BRIDGE_LATE_P95_MS,
+    LATENCY_CONFIG_DEFAULT,
+    LATENCY_CONFIG_RESEND,
+    LATENCY_CONFIG_TIMEOUT,
+    LATENCY_DAILY_BUCKETS,
+    LATENCY_DEFAULT_WINDOW,
+    LATENCY_FAILING_MIN_ATTEMPTS,
+    LATENCY_FAILING_RATIO,
+    LATENCY_FIRST_WINDOW_GRACE,
+    LATENCY_HELD_BACK_MIN_SAMPLES,
+    LATENCY_HELD_BACK_P50_MS,
+    LATENCY_HOURLY_BUCKETS,
+    LATENCY_MIN_SAMPLES,
+    LATENCY_MINUTE_WINDOWS,
+    LATENCY_MQTT_MS_MAX,
+    LATENCY_MQTT_MS_MIN,
+    LATENCY_MQTT_SLOW_MIN_SAMPLES,
+    LATENCY_MQTT_SLOW_P95_MS,
+    LATENCY_PROBE_MARGIN,
+    LATENCY_PROBE_PING_TIMEOUT,
+    LATENCY_ROUTE_EVENTS_PER_HOUR,
+    LATENCY_SAVE_DELAY,
+    LATENCY_SLOW_P50_MS,
+    LATENCY_SLOW_P95_MS,
+    LATENCY_STORE_KEY,
+    LATENCY_STORE_VERSION,
+    LATENCY_UNRELIABLE_FAIL_RATIO,
+    LATENCY_UNRELIABLE_MIN_ATTEMPTS,
+    LATENCY_UNRELIABLE_RETRY_RATIO,
+    LATENCY_WATCH_P50_MS,
+    LATENCY_WATCH_P95_MS,
+    LATENCY_WINDOWS,
+    REQ,
+    SIGNAL_LATENCY,
+    TOPIC_TIMING,
+)
+
+_LOGGER = logging.getLogger(__package__)
+
+# The histogram bounds the extension publishes (`bounds` in every window). Windows
+# that carry anything else are ignored rather than merged into the wrong buckets.
+BOUNDS = (5, 10, 20, 35, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000)
+
+HOUR = 3600
+DAY = 86400
+
+# Device flags, most important first; also the order they are listed in.
+DEVICE_FLAGS = (
+    "slow",
+    "watch",
+    "failing",
+    "unreliable",
+    "route_unstable",
+    "held_back",
+    "slow_route",
+)
+# A relay carrying these flags is what makes the devices behind it `slow_route`.
+RELAY_FLAGS = ("slow", "failing", "unreliable")
+
+CLOCK_STATES = ("locked", "learning", "unavailable")
+
+
+class LatencyError(Exception):
+    """A latency request could not be served (and why, in plain words)."""
+
+
+# ---------------------------------------------------------------- small helpers
+
+
+def _num(value: Any, default: float | None = None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value) if math.isfinite(value) else default
+
+
+def _int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value) if math.isfinite(value) and value > 0 else 0
+
+
+def _r1(value: float | None) -> float | None:
+    return None if value is None else round(value, 1)
+
+
+def _ms_to_s(value: Any) -> float | None:
+    number = _num(value)
+    return None if number is None else number / 1000
+
+
+def _clean_hist(raw: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for key, count in raw.items():
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                try:
+                    index = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= index <= len(BOUNDS):
+                    out[str(index)] = out.get(str(index), 0) + count
+    return out
+
+
+def _bucket_index(ms: float) -> int:
+    for index, bound in enumerate(BOUNDS):
+        if ms <= bound:
+            return index
+    return len(BOUNDS)
+
+
+def percentile(hist: dict[str, int], q: float, maximum: float | None) -> float | None:
+    """The `q` quantile (0..1) of a sparse histogram, linearly interpolated.
+
+    `maximum` is the exact largest value in the histogram (or None if unknown).
+    It caps the top non-empty bucket, which is what makes p100, and a histogram of
+    one sample, exact instead of a bucket edge.
+    """
+    total = sum(hist.values())
+    if not total:
+        return None
+    top = max(int(k) for k in hist)
+    if q >= 1 or total == 1:
+        if maximum is not None:
+            return maximum
+        return float(BOUNDS[top]) if top < len(BOUNDS) else float(BOUNDS[-1])
+    rank = q * total
+    seen = 0
+    for key in sorted(hist, key=int):
+        count = hist[key]
+        index = int(key)
+        if seen + count >= rank:
+            low = 0.0 if index == 0 else float(BOUNDS[index - 1])
+            if index < len(BOUNDS):
+                high = float(BOUNDS[index])
+                if maximum is not None:
+                    high = min(high, maximum)
+            else:
+                # Over the last bound there is no edge to interpolate to; the
+                # exact maximum is the only upper end there is.
+                high = maximum if maximum is not None else low
+            return low + (max(high, low) - low) * ((rank - seen) / count)
+        seen += count
+    return maximum
+
+
+def _summary(hist: dict[str, int], maximum: float | None, quantiles: tuple[float, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {"n": sum(hist.values())}
+    for q in quantiles:
+        out[f"p{round(q * 100)}"] = _r1(percentile(hist, q, maximum))
+    out["max"] = _r1(maximum) if out["n"] else None
+    return out
+
+
+# ------------------------------------------------------------ bucket structure
+
+
+def _empty_hist() -> dict[str, Any]:
+    return {"h": {}, "max": 0.0}
+
+
+def _hist_obj(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return _empty_hist()
+    return {"h": _clean_hist(raw.get("h")), "max": _num(raw.get("max"), 0.0) or 0.0}
+
+
+def _merge_hist_obj(into: dict[str, Any], add: dict[str, Any]) -> None:
+    for key, count in add["h"].items():
+        into["h"][key] = into["h"].get(key, 0) + count
+    if add["max"] > into["max"]:
+        into["max"] = add["max"]
+
+
+def _empty_rt() -> dict[str, Any]:
+    return {
+        "h": {},
+        "n": 0,
+        "fail": 0,
+        "retried": 0,
+        "probes": 0,
+        "errors": {},
+        "max": None,
+        "last": None,
+        "last_at": None,
+        "queue_max": None,
+    }
+
+
+def _rt_from_window(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    rt = _empty_rt()
+    rt["h"] = _clean_hist(raw.get("h"))
+    rt["n"] = sum(rt["h"].values())
+    rt["fail"] = _int(raw.get("fail"))
+    rt["retried"] = _int(raw.get("retried"))
+    rt["probes"] = _int(raw.get("probes"))
+    errors = raw.get("errors")
+    if isinstance(errors, dict):
+        rt["errors"] = {str(k): _int(v) for k, v in errors.items() if _int(v)}
+    rt["max"] = _num(raw.get("max"))
+    rt["last"] = _num(raw.get("last"))
+    rt["last_at"] = _ms_to_s(raw.get("last_at"))
+    rt["queue_max"] = _num(raw.get("queue_max"))
+    return rt
+
+
+def _merge_rt(into: dict[str, Any], add: dict[str, Any]) -> None:
+    for key, count in add["h"].items():
+        into["h"][key] = into["h"].get(key, 0) + count
+    for field in ("n", "fail", "retried", "probes"):
+        into[field] += add[field]
+    for key, count in add["errors"].items():
+        into["errors"][key] = into["errors"].get(key, 0) + count
+    for field in ("max", "queue_max"):
+        if add[field] is not None and (into[field] is None or add[field] > into[field]):
+            into[field] = add[field]
+    if add["last_at"] is not None and (into["last_at"] is None or add["last_at"] >= into["last_at"]):
+        into["last"] = add["last"]
+        into["last_at"] = add["last_at"]
+
+
+def _empty_rx() -> dict[str, Any]:
+    return {"n": 0, "lqi": None, "tr": _empty_hist(), "proc": _empty_hist()}
+
+
+def _rx_from_window(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    rx = _empty_rx()
+    rx["n"] = _int(raw.get("n"))
+    lqi = _num(raw.get("lqi"))
+    rx["lqi"] = None if lqi is None else int(lqi)
+    rx["tr"] = _hist_obj(raw.get("transport"))
+    rx["proc"] = _hist_obj(raw.get("proc"))
+    return rx
+
+
+def _merge_rx(into: dict[str, Any], add: dict[str, Any]) -> None:
+    into["n"] += add["n"]
+    if add["lqi"] is not None:
+        into["lqi"] = add["lqi"]
+    _merge_hist_obj(into["tr"], add["tr"])
+    _merge_hist_obj(into["proc"], add["proc"])
+
+
+def _empty_route() -> dict[str, Any]:
+    return {"relays": None, "hops": None, "changes": 0, "discoveries": 0, "at": None}
+
+
+def _route_from_window(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    route = _empty_route()
+    relays = raw.get("relays")
+    if isinstance(relays, list):
+        route["relays"] = [r if isinstance(r, str) else None for r in relays]
+    hops = _num(raw.get("hops"))
+    route["hops"] = None if hops is None else int(hops)
+    route["changes"] = _int(raw.get("changes"))
+    route["discoveries"] = _int(raw.get("discoveries"))
+    route["at"] = _ms_to_s(raw.get("at"))
+    return route
+
+
+def _merge_route(into: dict[str, Any], add: dict[str, Any]) -> None:
+    into["changes"] += add["changes"]
+    into["discoveries"] += add["discoveries"]
+    if add["at"] is not None and (into["at"] is None or add["at"] >= into["at"]):
+        into["relays"] = add["relays"]
+        into["hops"] = add["hops"]
+        into["at"] = add["at"]
+
+
+def _empty_bucket(start: float, end: float) -> dict[str, Any]:
+    return {
+        "t": start,  # when the bucket starts (epoch seconds)
+        "e": end,  # when it ends
+        "w": 0.0,  # seconds of data merged in
+        "tr": _empty_hist(),  # all-device radio -> Zigbee2MQTT delay above baseline
+        "ha": _empty_hist(),  # Zigbee2MQTT -> Home Assistant, one sample per window
+        "loop": {"w": 0.0, "p50": 0.0, "p99": 0.0, "max": 0.0},  # sums weighted by seconds
+        "dev": {},  # ieee -> {"rt": ..., "rx": ..., "route": ...}
+    }
+
+
+def bucket_from_window(window: dict[str, Any], mqtt_ms: float | None) -> dict[str, Any] | None:
+    """One extension window as a bucket, or None if it is not one we understand."""
+    t0, t1 = _ms_to_s(window.get("t0")), _ms_to_s(window.get("t1"))
+    if t0 is None or t1 is None or t1 < t0:
+        return None
+    bucket = _empty_bucket(t0, t1)
+    seconds = t1 - t0
+    bucket["w"] = seconds
+    bridge = window.get("bridge")
+    if isinstance(bridge, dict):
+        bucket["tr"] = _hist_obj(bridge.get("transport"))
+        lag = bridge.get("loop_lag_ms")
+        if isinstance(lag, dict):
+            p50, p99, peak = _num(lag.get("p50")), _num(lag.get("p99")), _num(lag.get("max"))
+            if p50 is not None and p99 is not None and peak is not None:
+                bucket["loop"] = {"w": seconds, "p50": p50 * seconds, "p99": p99 * seconds, "max": peak}
+    if mqtt_ms is not None:
+        bucket["ha"] = {"h": {str(_bucket_index(mqtt_ms)): 1}, "max": mqtt_ms}
+    devices = window.get("devices")
+    if isinstance(devices, dict):
+        for ieee, entry in devices.items():
+            if not isinstance(ieee, str) or not isinstance(entry, dict):
+                continue
+            rt, rx = _rt_from_window(entry.get("rt")), _rx_from_window(entry.get("rx"))
+            route = _route_from_window(entry.get("route"))
+            if rt or rx or route:
+                bucket["dev"][ieee] = {"rt": rt, "rx": rx, "route": route}
+    return bucket
+
+
+def merge_bucket(into: dict[str, Any], add: dict[str, Any]) -> None:
+    """Add `add` into `into` (both buckets). Never aliases structures of `add`."""
+    into["w"] += add["w"]
+    _merge_hist_obj(into["tr"], add["tr"])
+    _merge_hist_obj(into["ha"], add["ha"])
+    loop, other = into["loop"], add["loop"]
+    for key in ("w", "p50", "p99"):
+        loop[key] += other[key]
+    loop["max"] = max(loop["max"], other["max"])
+    for ieee, entry in add["dev"].items():
+        mine = into["dev"].setdefault(ieee, {"rt": None, "rx": None, "route": None})
+        for field, empty, merge in (
+            ("rt", _empty_rt, _merge_rt),
+            ("rx", _empty_rx, _merge_rx),
+            ("route", _empty_route, _merge_route),
+        ):
+            if entry[field] is not None:
+                if mine[field] is None:
+                    mine[field] = empty()
+                merge(mine[field], entry[field])
+
+
+# ------------------------------------------------------------------ the engine
+
+
+class Z2MLatency:
+    """Merges extension windows and serves the `z2m/latency*` commands."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        base_topic: str,
+        get_devices: Callable[[], list[dict[str, Any]]],
+    ) -> None:
+        self.hass = hass
+        self.base_topic = base_topic
+        self._get_devices = get_devices
+        self._store: Store[dict[str, Any]] = Store(hass, LATENCY_STORE_VERSION, LATENCY_STORE_KEY)
+        self._time: Callable[[], float] = time.time
+        self.minute: deque[dict[str, Any]] = deque(maxlen=LATENCY_MINUTE_WINDOWS)
+        self.hourly: dict[int, dict[str, Any]] = {}
+        self.daily: dict[int, dict[str, Any]] = {}
+        # Latest relay list per device: {ieee: {"relays", "hops", "at"}}.
+        self.routes: dict[str, dict[str, Any]] = {}
+        self.config: dict[str, Any] = dict(LATENCY_CONFIG_DEFAULT)
+        self.caps: dict[str, Any] | None = None
+        self.clock_state = "unavailable"
+        self.received_at: float | None = None
+        # None until the installer has decided; see set_installed.
+        self.installed: bool | None = None
+        self.reason: str | None = None
+        self._installed_at: float | None = None
+        self._boot: Any = None
+        self._last_t1: float | None = None
+        self._warned_bounds = False
+        self._config_sent_at = 0.0
+        self._transaction = 0
+        self._waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def async_load(self) -> None:
+        """Read the persisted hourly/daily buckets, preference and last routes."""
+        try:
+            data = await self._store.async_load()
+        except Exception:  # noqa: BLE001 -- a damaged file must not stop setup
+            _LOGGER.warning("Could not read the saved response-time history; starting empty", exc_info=True)
+            return
+        if not isinstance(data, dict):
+            return
+        try:
+            for key, bucket in (data.get("hourly") or {}).items():
+                self.hourly[int(key)] = bucket
+            for key, bucket in (data.get("daily") or {}).items():
+                self.daily[int(key)] = bucket
+            self.routes = dict(data.get("routes") or {})
+            config = data.get("config")
+            if isinstance(config, dict) and isinstance(config.get("background"), bool):
+                self.config["background"] = config["background"]
+            if isinstance(config, dict) and isinstance(config.get("interval"), (int, float)):
+                self.config["interval"] = int(config["interval"])
+            if isinstance(data.get("caps"), dict):
+                self.caps = data["caps"]
+            self.received_at = _num(data.get("received_at"))
+        except (TypeError, ValueError, AttributeError):
+            _LOGGER.warning("The saved response-time history is damaged; starting empty", exc_info=True)
+            self.hourly.clear()
+            self.daily.clear()
+            self.routes.clear()
+            return
+        self._prune(self._time())
+
+    @callback
+    def async_stop(self) -> None:
+        for waiter in self._waiters.values():
+            if not waiter.done():
+                waiter.set_exception(LatencyError("The Zigbee integration is shutting down."))
+        self._waiters.clear()
+
+    async def async_flush(self) -> None:
+        """Write the history now (unload / shutdown)."""
+        await self._store.async_save(self._to_save())
+
+    @callback
+    def _schedule_save(self) -> None:
+        self._store.async_delay_save(self._to_save, LATENCY_SAVE_DELAY)
+
+    def _to_save(self) -> dict[str, Any]:
+        return {
+            "hourly": {str(k): v for k, v in self.hourly.items()},
+            "daily": {str(k): v for k, v in self.daily.items()},
+            "routes": self.routes,
+            "config": self.config,
+            "caps": self.caps,
+            "received_at": self.received_at,
+        }
+
+    # -------------------------------------------------------- install status
+
+    @callback
+    def set_installed(self, installed: bool, reason: str | None = None) -> None:
+        """Record what the installer decided about the timing extension."""
+        self.installed = installed
+        self.reason = None if installed else reason
+        self._installed_at = self._time() if installed else None
+
+    def status(self, now: float | None = None) -> tuple[bool, str | None]:
+        """(supported, plain reason when not)."""
+        now = self._time() if now is None else now
+        if self.installed is False:
+            return False, self.reason or "The response-time extension is not installed in Zigbee2MQTT."
+        if self.installed is None:
+            if self.received_at is None:
+                return False, "The response-time extension is still being set up."
+            return True, None
+        if (
+            self.received_at is None
+            and self._installed_at is not None
+            and now - self._installed_at > LATENCY_FIRST_WINDOW_GRACE
+        ):
+            return (
+                False,
+                "The response-time extension is installed but has not reported yet."
+                " Zigbee2MQTT may still be starting, or it could not load it.",
+            )
+        return True, None
+
+    # ---------------------------------------------------------------- ingest
+
+    def known_devices(self) -> dict[str, dict[str, Any]]:
+        return {
+            d["ieee_address"]: d
+            for d in self._get_devices()
+            if isinstance(d, dict) and isinstance(d.get("ieee_address"), str)
+        }
+
+    def resolve(self, ident: str) -> str | None:
+        """The ieee behind an ieee address or a friendly name."""
+        devices = self._get_devices()
+        for device in devices:
+            if device.get("ieee_address") == ident:
+                return ident
+        for device in devices:
+            if device.get("friendly_name") == ident and isinstance(device.get("ieee_address"), str):
+                return device["ieee_address"]
+        return None
+
+    @callback
+    def on_window(self, msg: mqtt.ReceiveMessage) -> None:
+        """MQTT handler for `<base>/bridge/z2m_timing`."""
+        try:
+            payload = json.loads(msg.payload)
+        except ValueError:
+            return
+        if isinstance(payload, dict):
+            self.ingest(payload, self._time())
+
+    def ingest(self, window: dict[str, Any], received: float) -> bool:
+        """Merge one window. Returns False when it was ignored."""
+        if window.get("v") != 1:
+            return False
+        if list(window.get("bounds") or []) != list(BOUNDS):
+            if not self._warned_bounds:
+                self._warned_bounds = True
+                _LOGGER.warning("Ignoring response-time windows with unexpected histogram bounds")
+            return False
+        t1 = _ms_to_s(window.get("t1"))
+        boot = window.get("boot")
+        if t1 is None:
+            return False
+        if boot == self._boot and self._last_t1 is not None and t1 <= self._last_t1:
+            return False  # a replay, or a window older than one already merged
+        sent_at = _ms_to_s(window.get("sent_at"))
+        mqtt_ms = None
+        if sent_at is not None:
+            candidate = (received - sent_at) * 1000
+            if LATENCY_MQTT_MS_MIN <= candidate <= LATENCY_MQTT_MS_MAX:
+                mqtt_ms = max(candidate, 0.0)
+        bucket = bucket_from_window(window, mqtt_ms)
+        if bucket is None:
+            return False
+        known = self.known_devices()
+        if known:
+            bucket["dev"] = {i: d for i, d in bucket["dev"].items() if i in known}
+        self._boot, self._last_t1 = boot, t1
+
+        self.minute.append(bucket)
+        for tier, size, keep in (
+            (self.hourly, HOUR, LATENCY_HOURLY_BUCKETS),
+            (self.daily, DAY, LATENCY_DAILY_BUCKETS),
+        ):
+            index = int(t1 // size)
+            target = tier.get(index)
+            if target is None:
+                target = tier[index] = _empty_bucket(index * size, (index + 1) * size)
+            merge_bucket(target, bucket)
+            for old in [i for i in tier if i <= index - keep]:
+                del tier[old]
+
+        for ieee, entry in bucket["dev"].items():
+            route = entry["route"]
+            if route and route["relays"] is not None and route["at"] is not None:
+                current = self.routes.get(ieee)
+                if current is None or route["at"] >= (current.get("at") or 0):
+                    self.routes[ieee] = {"relays": route["relays"], "hops": route["hops"], "at": route["at"]}
+
+        if isinstance(window.get("caps"), dict):
+            self.caps = window["caps"]
+        clock = (window.get("bridge") or {}).get("clock") if isinstance(window.get("bridge"), dict) else None
+        state = clock.get("state") if isinstance(clock, dict) else None
+        self.clock_state = state if state in CLOCK_STATES else "unavailable"
+        self.received_at = received
+        self._schedule_save()
+        self._sync_config(window.get("config"), received)
+        async_dispatcher_send(self.hass, SIGNAL_LATENCY, {"type": "window", "received_at": received})
+        return True
+
+    @callback
+    def reconcile(self, known: set[str]) -> None:
+        """Forget devices that are no longer on the network."""
+        if not known:
+            return
+        for bucket in (*self.minute, *self.hourly.values(), *self.daily.values()):
+            for ieee in [i for i in bucket["dev"] if i not in known]:
+                del bucket["dev"][ieee]
+        for ieee in [i for i in self.routes if i not in known]:
+            del self.routes[ieee]
+        self._schedule_save()
+
+    def _prune(self, now: float) -> None:
+        for tier, size, keep in (
+            (self.hourly, HOUR, LATENCY_HOURLY_BUCKETS),
+            (self.daily, DAY, LATENCY_DAILY_BUCKETS),
+        ):
+            current = int(now // size)
+            for old in [i for i in tier if i <= current - keep]:
+                del tier[old]
+
+    # ------------------------------------------------------------- requests
+
+    @callback
+    def on_response(self, msg: mqtt.ReceiveMessage) -> None:
+        """MQTT handler for `<base>/bridge/response/z2m_timing`, matched by transaction."""
+        try:
+            payload = json.loads(msg.payload)
+        except ValueError:
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("transaction"), str):
+            return
+        waiter = self._waiters.get(payload["transaction"])
+        if waiter is None or waiter.done():
+            _LOGGER.debug("Ignoring unclaimed response-time reply %s", payload["transaction"])
+            return
+        waiter.set_result(payload)
+
+    async def _request(self, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+        self._transaction += 1
+        transaction = f"{DOMAIN}-latency-{self._transaction}"
+        waiter: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        self._waiters[transaction] = waiter
+        try:
+            await mqtt.async_publish(
+                self.hass,
+                f"{self.base_topic}/{REQ}/{TOPIC_TIMING}",
+                json.dumps({"transaction": transaction, **body}),
+                qos=0,
+                retain=False,
+            )
+            async with asyncio.timeout(timeout):
+                return await waiter
+        except HomeAssistantError as err:
+            # The broker went away underneath us: say so instead of a traceback.
+            raise LatencyError(f"Home Assistant could not reach the MQTT broker: {err}") from err
+        except TimeoutError:
+            raise LatencyError(
+                "Zigbee2MQTT did not answer the response-time request in time."
+                " The extension may be stopped or Zigbee2MQTT may be busy."
+            ) from None
+        finally:
+            self._waiters.pop(transaction, None)
+
+    def _require_supported(self) -> None:
+        supported, reason = self.status()
+        if not supported:
+            raise LatencyError(reason or "Response-time measurement is not available.")
+
+    async def async_probe(self, ident: str, count: int) -> dict[str, Any]:
+        """Ping one mains device `count` times through the extension."""
+        self._require_supported()
+        ieee = self.resolve(ident)
+        if ieee is None:
+            raise LatencyError(f"Unknown device '{ident}'")
+        reply = await self._request(
+            {"action": "probe", "ieeeAddr": ieee, "count": count},
+            count * LATENCY_PROBE_PING_TIMEOUT + LATENCY_PROBE_MARGIN,
+        )
+        if reply.get("error"):
+            raise LatencyError(str(reply["error"]))
+        results = reply.get("results")
+        if not isinstance(results, list):
+            raise LatencyError("The extension sent no probe results.")
+        return {"results": results, "name": reply.get("name"), "type": reply.get("type")}
+
+    async def async_set_config(self, background: bool) -> dict[str, Any]:
+        """Store the background-probing preference and push it to the extension."""
+        self.config = {**self.config, "background": background}
+        self._schedule_save()
+        if self.status()[0]:
+            try:
+                await self._request({"action": "config", **self.config}, LATENCY_CONFIG_TIMEOUT)
+            except LatencyError as err:
+                # Stored; the next window's echo mismatch re-sends it.
+                _LOGGER.debug("Could not apply the probing preference yet: %s", err)
+        return {"config": dict(self.config)}
+
+    @callback
+    def _sync_config(self, echo: Any, now: float) -> None:
+        """Keep the extension's config equal to the stored preference."""
+        if not isinstance(echo, dict):
+            return
+        if (
+            echo.get("background") == self.config["background"]
+            and echo.get("interval") == self.config["interval"]
+        ):
+            return
+        if now - self._config_sent_at < LATENCY_CONFIG_RESEND:
+            return
+        self._config_sent_at = now
+        self.hass.async_create_task(self._async_push_config(), f"{DOMAIN} latency config")
+
+    async def _async_push_config(self) -> None:
+        try:
+            await self._request({"action": "config", **self.config}, LATENCY_CONFIG_TIMEOUT)
+        except LatencyError as err:
+            _LOGGER.debug("Could not apply the probing preference: %s", err)
+
+    # ---------------------------------------------------------------- reports
+
+    def _select(self, window: str, now: float) -> list[dict[str, Any]]:
+        """The buckets a window covers, oldest first."""
+        tier, count = LATENCY_WINDOWS[window]
+        if tier == "minute":
+            return [b for b in self.minute if b["e"] > now - HOUR]
+        store, size = (self.hourly, HOUR) if tier == "hour" else (self.daily, DAY)
+        current = int(now // size)
+        return [store[i] for i in sorted(store) if current - count < i <= current]
+
+    def _merged(self, buckets: list[dict[str, Any]]) -> dict[str, Any]:
+        merged = _empty_bucket(buckets[0]["t"] if buckets else 0.0, buckets[-1]["e"] if buckets else 0.0)
+        for bucket in buckets:
+            merge_bucket(merged, bucket)
+        return merged
+
+    def _empty_bridge(self) -> dict[str, Any]:
+        return {
+            "flags": [],
+            "radio_to_z2m_ms": _summary({}, None, (0.5, 0.95)),
+            "z2m_to_ha_ms": _summary({}, None, (0.5, 0.95)),
+            "loop_lag_ms": None,
+            "clock": self.clock_state,
+        }
+
+    def report(self, window: str = LATENCY_DEFAULT_WINDOW, now: float | None = None) -> dict[str, Any]:
+        """The `z2m/latency` payload."""
+        now = self._time() if now is None else now
+        supported, reason = self.status(now)
+        out: dict[str, Any] = {
+            "window": window,
+            "supported": supported,
+            "reason": reason,
+            "received_at": self.received_at,
+            "caps": self.caps,
+            "config": dict(self.config),
+            "bridge": self._empty_bridge(),
+            "devices": {},
+        }
+        if not supported:
+            return out
+        merged = self._merged(self._select(window, now))
+        out["bridge"] = self._bridge_view(merged)
+        views = self._device_views(merged)
+        out["devices"] = views
+        return out
+
+    def device_report(
+        self, ident: str, window: str = LATENCY_DEFAULT_WINDOW, now: float | None = None
+    ) -> dict[str, Any]:
+        """The `z2m/latency/device` payload: one device plus its series."""
+        ieee = self.resolve(ident)
+        if ieee is None:
+            raise LatencyError(f"Unknown device '{ident}'")
+        now = self._time() if now is None else now
+        view: dict[str, Any] = {"flags": [], "via": None, "rt": None, "rx": None, "route": None}
+        series: list[dict[str, Any]] = []
+        rx_series: list[dict[str, Any]] = []
+        if self.status(now)[0]:
+            buckets = self._select(window, now)
+            merged = self._merged(buckets)
+            view = self._device_views(merged, only=ieee).get(ieee, view)
+            for bucket in buckets:
+                entry = bucket["dev"].get(ieee)
+                if entry is None:
+                    continue
+                rt, rx = entry["rt"], entry["rx"]
+                if rt is not None and (rt["n"] or rt["fail"]):
+                    series.append(
+                        {
+                            "t": bucket["t"],
+                            "n": rt["n"],
+                            "fail": rt["fail"],
+                            "p50": _r1(percentile(rt["h"], 0.5, rt["max"])),
+                            "p95": _r1(percentile(rt["h"], 0.95, rt["max"])),
+                            "max": _r1(rt["max"]),
+                        }
+                    )
+                if rx is not None and rx["tr"]["h"]:
+                    hist = rx["tr"]
+                    rx_series.append(
+                        {
+                            "t": bucket["t"],
+                            "n": sum(hist["h"].values()),
+                            "p50": _r1(percentile(hist["h"], 0.5, hist["max"])),
+                            "p95": _r1(percentile(hist["h"], 0.95, hist["max"])),
+                            "max": _r1(hist["max"]),
+                        }
+                    )
+        return {**view, "series": series, "rx_series": rx_series}
+
+    def _bridge_view(self, merged: dict[str, Any]) -> dict[str, Any]:
+        tr, ha, loop = merged["tr"], merged["ha"], merged["loop"]
+        transport = _summary(tr["h"], tr["max"], (0.5, 0.95))
+        to_ha = _summary(ha["h"], ha["max"], (0.5, 0.95))
+        lag = None
+        if loop["w"] > 0:
+            lag = {
+                "p50": _r1(loop["p50"] / loop["w"]),
+                "p99": _r1(loop["p99"] / loop["w"]),
+                "max": _r1(loop["max"]),
+            }
+        flags = []
+        if (
+            transport["n"] >= LATENCY_BRIDGE_LATE_MIN_SAMPLES
+            and transport["p95"] >= LATENCY_BRIDGE_LATE_P95_MS
+        ):
+            flags.append("bridge_late")
+        if lag is not None and lag["p99"] >= LATENCY_BRIDGE_BUSY_P99_MS:
+            flags.append("bridge_busy")
+        if to_ha["n"] >= LATENCY_MQTT_SLOW_MIN_SAMPLES and to_ha["p95"] >= LATENCY_MQTT_SLOW_P95_MS:
+            flags.append("mqtt_slow")
+        return {
+            "flags": flags,
+            "radio_to_z2m_ms": transport,
+            "z2m_to_ha_ms": to_ha,
+            "loop_lag_ms": lag,
+            "clock": self.clock_state,
+        }
+
+    def _device_views(self, merged: dict[str, Any], only: str | None = None) -> dict[str, Any]:
+        hours = max(1.0, merged["w"] / HOUR)
+        views = {ieee: self._device_view(ieee, entry, hours) for ieee, entry in merged["dev"].items()}
+        # `slow_route` needs every device's own flags, so it is a second pass over
+        # all of them: a relay is judged on this window even when only one device
+        # behind it was asked for.
+        for ieee, view in views.items():
+            for relay in (self.routes.get(ieee) or {}).get("relays") or []:
+                if relay is not None and relay != ieee and any(f in RELAY_FLAGS for f in views.get(relay, {}).get("flags", ())):
+                    view["via"] = relay
+                    view["flags"].append("slow_route")
+                    break
+        return views if only is None else {i: v for i, v in views.items() if i == only}
+
+    def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
+        flags: list[str] = []
+        rt_out = rx_out = route_out = None
+
+        rt = entry["rt"]
+        if rt is not None and (rt["n"] or rt["fail"] or rt["probes"]):
+            n, fail = rt["n"], rt["fail"]
+            attempts = n + fail
+            p50, p95 = percentile(rt["h"], 0.5, rt["max"]), percentile(rt["h"], 0.95, rt["max"])
+            rt_out = {
+                "n": n,
+                "fail": fail,
+                "attempts": attempts,
+                "ok_pct": round(100 * n / attempts, 1) if attempts else None,
+                "p50": _r1(p50),
+                "p95": _r1(p95),
+                "max": _r1(rt["max"]),
+                "last": _r1(rt["last"]),
+                "last_at": rt["last_at"],
+                "retried": rt["retried"],
+                "probes": rt["probes"],
+                "errors": dict(rt["errors"]),
+                "queue_max": _r1(rt["queue_max"]),
+            }
+            slow = n >= LATENCY_MIN_SAMPLES and (
+                p50 >= LATENCY_SLOW_P50_MS or p95 >= LATENCY_SLOW_P95_MS
+            )
+            watch = (
+                not slow
+                and n >= LATENCY_MIN_SAMPLES
+                and (p50 >= LATENCY_WATCH_P50_MS or p95 >= LATENCY_WATCH_P95_MS)
+            )
+            failing = attempts >= LATENCY_FAILING_MIN_ATTEMPTS and fail / attempts >= LATENCY_FAILING_RATIO
+            unreliable = (
+                not failing
+                and attempts >= LATENCY_UNRELIABLE_MIN_ATTEMPTS
+                and (
+                    fail / attempts >= LATENCY_UNRELIABLE_FAIL_RATIO
+                    or rt["retried"] / attempts >= LATENCY_UNRELIABLE_RETRY_RATIO
+                )
+            )
+            for name, on in (("slow", slow), ("watch", watch), ("failing", failing), ("unreliable", unreliable)):
+                if on:
+                    flags.append(name)
+
+        rx = entry["rx"]
+        if rx is not None:
+            transport, proc = rx["tr"], rx["proc"]
+            tr_n, proc_n = sum(transport["h"].values()), sum(proc["h"].values())
+            rx_out = {
+                "n": rx["n"],
+                "lqi": rx["lqi"],
+                "radio_to_z2m_ms": (
+                    _summary(transport["h"], transport["max"], (0.5, 0.95)) if tr_n else None
+                ),
+                "z2m_proc_ms": _summary(proc["h"], proc["max"], (0.5, 0.95)) if proc_n else None,
+            }
+            if (
+                proc_n >= LATENCY_HELD_BACK_MIN_SAMPLES
+                and percentile(proc["h"], 0.5, proc["max"]) >= LATENCY_HELD_BACK_P50_MS
+            ):
+                flags.append("held_back")
+
+        merged_route = entry["route"] or _empty_route()
+        known = self.routes.get(ieee)
+        if entry["route"] is not None or known is not None:
+            route_out = {
+                "relays": list(known["relays"]) if known else merged_route["relays"],
+                "hops": known["hops"] if known else merged_route["hops"],
+                "changes": merged_route["changes"],
+                "discoveries": merged_route["discoveries"],
+                "at": known["at"] if known else merged_route["at"],
+            }
+            events = max(merged_route["changes"], merged_route["discoveries"])
+            if events / hours >= LATENCY_ROUTE_EVENTS_PER_HOUR:
+                flags.append("route_unstable")
+
+        flags.sort(key=DEVICE_FLAGS.index)
+        return {"flags": flags, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out}

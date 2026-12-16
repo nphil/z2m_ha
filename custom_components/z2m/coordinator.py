@@ -75,6 +75,7 @@ from .const import (
     ENERGY_SCAN_STORE_KEY,
     ENERGY_SCAN_STORE_VERSION,
     EXTENSION_NAME,
+    EXTENSION_NAMES,
     EXTENSION_SAVE_TIMEOUT,
     EXTENSION_WAIT,
     LABEL_COLOR,
@@ -106,6 +107,7 @@ from .const import (
     SIGNAL_OTA,
     SIGNAL_PAIRING,
     SIGNAL_UPDATE,
+    TIMING_EXTENSION_NAME,
     TOPIC_DEVICES,
     TOPIC_EVENT,
     TOPIC_EXTENSIONS,
@@ -115,7 +117,9 @@ from .const import (
     TOPIC_LOGGING,
     TOPIC_LQI,
     TOPIC_STATE,
+    TOPIC_TIMING,
 )
+from .latency import Z2MLatency
 
 _LOGGER = logging.getLogger(__package__)
 
@@ -155,15 +159,25 @@ class _NoAnswer(Z2MError):
     """
 
 
-def _extension_source() -> tuple[str, str]:
-    """Our Zigbee2MQTT extension's source, and a digest of it.
+# What stops working when Zigbee2MQTT refuses one of our extensions, for the log.
+_EXTENSION_FALLBACK = {
+    EXTENSION_NAME: "the network map will use its own scan",
+    TIMING_EXTENSION_NAME: "response times will not be measured",
+}
+
+
+def _extension_sources() -> dict[str, tuple[str, str]]:
+    """Our Zigbee2MQTT extensions' sources and digests, by the name Z2M keeps them under.
 
     Blocking file I/O -- call it from the executor. The digest is what decides
     whether the copy Zigbee2MQTT holds needs replacing: it covers every byte,
     so it cannot be defeated by forgetting to bump a version marker in the file.
     """
-    source = (Path(__file__).parent / EXTENSION_NAME).read_text(encoding="utf8")
-    return source, hashlib.sha256(source.encode("utf8")).hexdigest()
+    sources: dict[str, tuple[str, str]] = {}
+    for name in EXTENSION_NAMES:
+        source = (Path(__file__).parent / name).read_text(encoding="utf8")
+        sources[name] = (source, hashlib.sha256(source.encode("utf8")).hexdigest())
+    return sources
 
 
 @callback
@@ -481,12 +495,16 @@ class Z2MData:
         # Loaded lazily on first use; None distinguishes "not read yet" from "empty".
         self._energy_scans: list[dict[str, Any]] | None = None
         self._unsubs: list[Any] = []
+        # Response times and delivery, from our timing extension (latency.py).
+        self.latency = Z2MLatency(hass, self.base_topic, lambda: self.devices)
 
     # ---------------------------------------------------------------- subscribe
 
     async def async_start(self) -> None:
         """Subscribe to the bridge topics, availability, logging and responses."""
         await mqtt.async_wait_for_mqtt_client(self.hass)
+        # Before anything can deliver a window, so a saved history is never raced.
+        await self.latency.async_load()
 
         for suffix in BRIDGE_TOPICS:
             topic = f"{self.base_topic}/{suffix}"
@@ -549,6 +567,17 @@ class Z2MData:
                 self.hass, f"{self.base_topic}/{RESP}/#", self._on_response, 0
             )
         )
+        # One window of response-time statistics a minute from our timing extension.
+        # Not retained: the extension publishes with retain off, so there is nothing
+        # stale to replay on connect.
+        self._unsubs.append(
+            await mqtt.async_subscribe(
+                self.hass,
+                f"{self.base_topic}/bridge/{TOPIC_TIMING}",
+                self.latency.on_window,
+                0,
+            )
+        )
         _LOGGER.debug("Subscribed to %s bridge topics", self.base_topic)
 
         # Best effort: a Home Assistant restart mid-pairing, or a Zigbee2MQTT
@@ -586,6 +615,7 @@ class Z2MData:
             if not waiter.done():
                 waiter.cancel()
         self._lqi_waiters.clear()
+        self.latency.async_stop()
         # Nothing can answer these now, so wake the waiters instead of leaving them
         # to sit out a three-minute timeout against an unloaded entry.
         for pending in self._pending.values():
@@ -1117,6 +1147,8 @@ class Z2MData:
         self._ieee_by_name = by_name
         for stale in [ieee for ieee in self._state_cache if ieee not in known]:
             del self._state_cache[stale]
+        # Same list, same reason: a removed device's response times go with it.
+        self.latency.reconcile(known)
 
     @callback
     def _on_extensions(self, msg: mqtt.ReceiveMessage) -> None:
@@ -1202,6 +1234,9 @@ class Z2MData:
         path = msg.topic[len(self.base_topic) + len(RESP) + 2 :]
         if path == TOPIC_LQI:
             self._on_lqi(msg)
+            return
+        if path == TOPIC_TIMING:
+            self.latency.on_response(msg)
             return
         pending = self._pending.get(path)
         if pending is None or pending.future.done():
@@ -2190,21 +2225,26 @@ class Z2MData:
     # ----------------------------------------------------------------- extension
 
     async def async_install_extension(self) -> bool:
-        """Put our neighbour-table endpoint into Zigbee2MQTT, once, and leave it.
+        """Put our two Zigbee2MQTT extensions in place, once, and leave them.
 
-        Z2M's own bridge/request/networkmap walks every router inside a single
-        request and answers once at the end, which is why the map used to sit behind
-        a "please wait". Our extension adds a per-device query, so the walk can be
-        driven from here and shown as it happens.
+        `z2m_ha_lqi.js` adds a per-device neighbour-table endpoint. Z2M's own
+        bridge/request/networkmap walks every router inside a single request and
+        answers once at the end, which is why the map used to sit behind a "please
+        wait"; ours lets the walk be driven from here and shown as it happens.
+        `z2m_ha_timing.js` measures response times and delivery (see latency.py).
 
         Installed on setup and then LEFT INSTALLED. The integration this replaces
         saved its extension when a panel opened and removed it when the panel
         closed, which re-walked every router each time; persisting it is the fix,
-        and it costs one small file in the Z2M config directory.
+        and it costs one small file per extension in the Z2M config directory.
 
         `extension/save` writes the file, imports it and starts the instance in
         place -- no Z2M restart, and `restart_required` untouched. So a successful
         save means the endpoint is live, and there is never anything to wait for.
+
+        Returns whether the neighbour-table extension is live (`stream_ready`). The
+        timing extension's outcome, and the reason when it is not live, goes to
+        `self.latency` -- one extension refused never takes the other down.
         """
         try:
             async with asyncio.timeout(EXTENSION_WAIT):
@@ -2212,11 +2252,15 @@ class Z2MData:
         except TimeoutError:
             _LOGGER.info(
                 "Zigbee2MQTT has not published bridge/info and %s within %gs, so the"
-                " network map will use its own scan rather than a streamed one",
+                " network map will use its own scan rather than a streamed one and"
+                " response times will not be measured",
                 TOPIC_EXTENSIONS,
                 EXTENSION_WAIT,
             )
             self.stream_ready = False
+            self.latency.set_installed(
+                False, "Zigbee2MQTT is not answering, so the response-time extension could not be installed."
+            )
             return False
 
         advanced = (self.info.get("config") or {}).get("advanced") or {}
@@ -2226,45 +2270,53 @@ class Z2MData:
             # and that is his call to make, not a side effect of installing a panel.
             _LOGGER.info(
                 "Zigbee2MQTT has advanced.enable_external_js off, so the network map"
-                " cannot be streamed device by device and will use its own scan"
+                " cannot be streamed device by device and will use its own scan, and"
+                " response times will not be measured"
             )
             self.stream_ready = False
+            self.latency.set_installed(
+                False,
+                "Zigbee2MQTT has external extensions turned off. Turn on"
+                " advanced.enable_external_js in its settings to measure response times.",
+            )
             return False
 
-        source, digest = await self.hass.async_add_executor_job(_extension_source)
-        if (self._extensions or {}).get(EXTENSION_NAME) == digest:
-            _LOGGER.debug("%s is already installed in Zigbee2MQTT", EXTENSION_NAME)
-            self.stream_ready = True
-            return True
+        failures: dict[str, str] = {}
+        installed_any = False
+        for name, (source, digest) in (await self.hass.async_add_executor_job(_extension_sources)).items():
+            if (self._extensions or {}).get(name) == digest:
+                _LOGGER.debug("%s is already installed in Zigbee2MQTT", name)
+                continue
+            try:
+                await self.async_request_response(
+                    "extension/save",
+                    {"name": name, "code": source},
+                    EXTENSION_SAVE_TIMEOUT,
+                )
+            except (Z2MError, HomeAssistantError) as err:
+                _LOGGER.warning(
+                    "Zigbee2MQTT would not load %s (%s), so %s", name, err, _EXTENSION_FALLBACK[name]
+                )
+                failures[name] = str(err)
+                continue
+            installed_any = True
+            _LOGGER.info("Installed %s in Zigbee2MQTT (%s)", name, digest[:12])
 
-        try:
-            await self.async_request_response(
-                "extension/save",
-                {"name": EXTENSION_NAME, "code": source},
-                EXTENSION_SAVE_TIMEOUT,
-            )
-        except (Z2MError, HomeAssistantError) as err:
-            _LOGGER.warning(
-                "Zigbee2MQTT would not load %s (%s), so the network map will use its"
-                " own scan",
-                EXTENSION_NAME,
-                err,
-            )
-            self.stream_ready = False
-            return False
-
-        self.stream_ready = True
-        _LOGGER.info("Installed %s in Zigbee2MQTT (%s)", EXTENSION_NAME, digest[:12])
-        if self.info.get("restart_required"):
+        self.stream_ready = EXTENSION_NAME not in failures
+        timing_error = failures.get(TIMING_EXTENSION_NAME)
+        self.latency.set_installed(
+            timing_error is None,
+            f"Zigbee2MQTT would not load the response-time extension: {timing_error}",
+        )
+        if installed_any and self.info.get("restart_required"):
             # Something else is waiting on a restart. Ours is not: saving an
             # extension loads it there and then. Said out loud because the panel
             # shows that flag and it would otherwise look like our doing.
             _LOGGER.info(
                 "Zigbee2MQTT reports a restart is required for other pending changes;"
-                " %s is loaded and listening regardless",
-                EXTENSION_NAME,
+                " our extensions are loaded and listening regardless"
             )
-        return True
+        return self.stream_ready
 
     # --------------------------------------------------------------- network map
 

@@ -23,11 +23,14 @@ from .const import (
     DEVICE_READ_CHUNK_DELAY,
     DEVICE_READ_CHUNK_SIZE,
     DOMAIN,
+    LATENCY_DEFAULT_WINDOW,
+    LATENCY_WINDOWS,
     OTA_ACCEPT_WINDOW,
     REQUEST_TIMEOUT,
     SIGNAL_DEVICE_LIST,
     SIGNAL_DEVICE_STATE,
     SIGNAL_GROUPS,
+    SIGNAL_LATENCY,
     SIGNAL_LOG,
     SIGNAL_MAP,
     SIGNAL_OTA,
@@ -37,6 +40,7 @@ from .const import (
     TOUCHLINK_TIMEOUT,
 )
 from .coordinator import Z2MError, ieee_from_identifiers
+from .latency import LatencyError
 
 # Zigbee2MQTT refused the request, or never answered it.
 ERR_Z2M = "z2m_error"
@@ -71,6 +75,11 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         ws_logs_subscribe,
         ws_coordinator_check,
         ws_health,
+        ws_latency,
+        ws_latency_device,
+        ws_latency_probe,
+        ws_latency_config,
+        ws_latency_subscribe,
         ws_energy_scan_run,
         ws_energy_scan_status,
         ws_energy_scan_list,
@@ -133,7 +142,7 @@ def _guard(func):
             return
         try:
             await func(hass, connection, msg, data)
-        except Z2MError as err:
+        except (Z2MError, LatencyError) as err:
             connection.send_error(msg["id"], ERR_Z2M, str(err))
         except Exception as err:  # noqa: BLE001
             # A bug in one command must not blank the whole panel. Home Assistant's
@@ -482,6 +491,96 @@ async def ws_health(hass, connection, msg, data) -> None:
         msg["id"],
         {"received_at": data.health_received_at, "health": data.health or None},
     )
+
+
+# ------------------------------------------------------------- response times
+#
+# The numbers come from our z2m_ha_timing.js extension and are merged and judged in
+# latency.py. Reads are open like z2m/devices (same IEEE-keyed fleet data, and the
+# Mesh health card can sit on an ordinary dashboard); the two commands that make
+# Zigbee2MQTT DO something -- probe a device, change what runs in the background --
+# are admin. `window` is how far back a report looks.
+
+_LATENCY_WINDOW = vol.In(tuple(LATENCY_WINDOWS))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "z2m/latency",
+        vol.Optional("window", default=LATENCY_DEFAULT_WINDOW): _LATENCY_WINDOW,
+    }
+)
+@websocket_api.async_response
+@_guard
+async def ws_latency(hass, connection, msg, data) -> None:
+    """Fleet response times: bridge-wide numbers, one entry per device with data.
+
+    Never raises for "no extension": `supported: false` plus a plain `reason` is
+    the answer, so a card can say why instead of showing an error.
+    """
+    connection.send_result(msg["id"], data.latency.report(msg["window"]))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "z2m/latency/device",
+        vol.Required("device"): str,
+        vol.Optional("window", default=LATENCY_DEFAULT_WINDOW): _LATENCY_WINDOW,
+    }
+)
+@websocket_api.async_response
+@_guard
+async def ws_latency_device(hass, connection, msg, data) -> None:
+    """One device (IEEE or friendly name): its entry plus a point per bucket."""
+    connection.send_result(msg["id"], data.latency.device_report(msg["device"], msg["window"]))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "z2m/latency/probe",
+        vol.Required("device"): str,
+        vol.Optional("count", default=3): vol.All(int, vol.Range(min=1, max=5)),
+    }
+)
+@websocket_api.async_response
+@_guard
+async def ws_latency_probe(hass, connection, msg, data) -> None:
+    """Ping a mains device a few times and return each ping's time or failure.
+
+    Held open for as long as the pings take (about a second each when the device
+    is healthy, up to ~10 s when it is not).
+    """
+    connection.send_result(
+        msg["id"], await data.latency.async_probe(msg["device"], msg["count"])
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "z2m/latency/config", vol.Required("background"): bool}
+)
+@websocket_api.async_response
+@_guard
+async def ws_latency_config(hass, connection, msg, data) -> None:
+    """Turn the extension's idle-time probing of mains devices on or off."""
+    connection.send_result(msg["id"], await data.latency.async_set_config(msg["background"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "z2m/latency/subscribe"})
+@websocket_api.async_response
+@_guard
+async def ws_latency_subscribe(hass, connection, msg, data) -> None:
+    """One event per merged window (about a minute apart), so an open card can re-read."""
+
+    @callback
+    def _forward(event: dict[str, Any]) -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], event))
+
+    connection.subscriptions[msg["id"]] = async_dispatcher_connect(
+        hass, SIGNAL_LATENCY, _forward
+    )
+    connection.send_result(msg["id"])
 
 
 # ------------------------------------------------------------------ energy scan
