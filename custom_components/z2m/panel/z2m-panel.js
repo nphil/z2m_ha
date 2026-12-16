@@ -338,6 +338,42 @@ const LAT_ERRORS = {
   busy: 'the radio was busy',
 };
 
+/* What each kind of failed command means and the first thing to try, in everyday words.
+ * Wording adapted from the SMLIGHT ZeroStack diagnostics catalogue (Apache-2.0). Keys are
+ * the backend's rt.errors buckets; anything else is read as "other". */
+const LAT_FAIL_HELP = {
+  timeout: {
+    meaning: 'The device never answered, even though the message was sent.',
+    mains: 'Check that it has power and is not too far from the coordinator; a plug-in repeater halfway between them often fixes it.',
+    battery: 'Check its battery and wake it by pressing its button; if it keeps happening, re-pair it close to a plugged-in device.',
+  },
+  no_route: {
+    meaning: 'The coordinator could not find a path to the device, so the message never left.',
+    mains: 'Make sure it and the plugged-in devices around it have power; if they do, add a plug-in repeater nearby to close the gap.',
+    battery: 'Check its battery and wake it with its button; if that does not help, re-pair it close to a plugged-in device.',
+  },
+  no_ack: {
+    meaning: 'The next device on its path did not confirm that it heard the message.',
+    mains: 'The neighbour it talks through is not hearing it well, so add or move a plug-in repeater between them.',
+    battery: 'The plugged-in neighbour it talks through is not hearing it well, so put a plug-in repeater close to where it lives or re-pair it next to one.',
+  },
+  expired: {
+    meaning: 'The message waited for the device to wake up and collect it, but it never did.',
+    mains: 'A plugged-in device should always be awake, so check that it has power and signal, then switch it off and on again.',
+    battery: 'It is not waking to collect messages, so check the battery and re-pair it close to where it lives.',
+  },
+  busy: {
+    meaning: 'The coordinator\u2019s radio was too busy to send the message, usually because of radio noise or heavy traffic.',
+    mains: 'This is about the coordinator, not this device, and it affects other devices too, so look at the channel scan on the Diagnostics page.',
+    battery: 'This is about the coordinator, not this device, and it affects other devices too, so look at the channel scan on the Diagnostics page.',
+  },
+  other: {
+    meaning: 'The message failed for a reason the coordinator did not name.',
+    mains: 'Check that it has power and signal, and switch it off and on again if it keeps failing.',
+    battery: 'Check its battery and wake it with its button; if it keeps failing, re-pair it close to where it lives.',
+  },
+};
+
 const LAT_MISSING = 'This version of the Zigbee integration cannot measure response times yet. '
   + 'Update it to see them here.';
 
@@ -2434,7 +2470,8 @@ class Z2MPanel extends HTMLElement {
       .lat-body.stale { opacity:.55; }
       .lat-line { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0;
                   overflow-wrap:anywhere; }
-      .lat-alerts { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
+      .lat-alerts { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0;
+                    min-width:0; max-width:100%; overflow-wrap:anywhere; }
       .lat-alerts ha-alert div + div { margin-top:var(--ha-space-1, 4px); }
       .lsub { padding:var(--ha-space-4, 16px) var(--ha-space-4, 16px) var(--ha-space-1, 4px);
               font-size:var(--ha-font-size-m, 14px);
@@ -2453,8 +2490,8 @@ class Z2MPanel extends HTMLElement {
               min-width:0; padding:var(--ha-space-1, 4px) 0;
               font-size:var(--ha-font-size-s, 13px); }
       .lres-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-      .lres-val { flex:none; color:var(--secondary-text-color);
-                  font-variant-numeric:tabular-nums; }
+      .lres-val { flex:0 1 auto; min-width:0; text-align:right; overflow-wrap:anywhere;
+                  color:var(--secondary-text-color); font-variant-numeric:tabular-nums; }
       .lres-val.warn, .lrow-fig.warn, .lrow-fig.warn b { color:var(--warning-color); }
       .lrow { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:baseline;
               gap:2px var(--ha-space-3, 12px); box-sizing:border-box; min-width:0;
@@ -2478,6 +2515,10 @@ class Z2MPanel extends HTMLElement {
       .lrow-main { min-width:0; }
       .lreason { margin-top:2px; color:var(--secondary-text-color); line-height:1.5;
                  font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .lhelp { color:var(--secondary-text-color); line-height:1.5; overflow-wrap:anywhere;
+               font-size:var(--ha-font-size-s, 13px); }
+      .lrow-main .lhelp { margin-top:var(--ha-space-2, 8px); padding-left:var(--ha-space-3, 12px);
+               border-left:2px solid var(--divider-color); }
       .lat-bg { margin-top:var(--ha-space-3, 12px);
                 border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
       .lat-bg ha-control-switch { height:44px; min-width:44px; }
@@ -8470,6 +8511,7 @@ class Z2MPanel extends HTMLElement {
       // relaying for others. Battery devices sleep through whole health windows.
       const silent = !!h && m.mains && !(hc && (hc.messages || 0) > 0);
       m.reasons = this._latReasons(m, all, silent, this._lat.window);
+      m.help = this._latFailHelp(m, false);
       m.weight = m.reasons.reduce((a, r) => Math.max(a, r.w), 0);
       rows.push(m);
     });
@@ -8482,7 +8524,12 @@ class Z2MPanel extends HTMLElement {
           || ((wc(b) === null ? -1 : wc(b)) - (wc(a) === null ? -1 : wc(a)))
           || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
       });
-    return { sup, data, all, h, env, rows, attn };
+    // When the radio being busy is behind the failures of several devices, say it once
+    // for the card instead of repeating it on every row.
+    const busyRows = attn.filter((m) => m.help.some((x) => x.kind === 'busy'));
+    const busyShared = busyRows.length >= 2 ? busyRows.length : 0;
+    if (busyShared) busyRows.forEach((m) => { m.help = m.help.filter((x) => x.kind !== 'busy'); });
+    return { sup, data, all, h, env, rows, attn, busyShared };
   }
 
   /**
@@ -8507,6 +8554,7 @@ class Z2MPanel extends HTMLElement {
     const sent = rt ? num(rt.attempts) : null;
     const fail = rt ? num(rt.fail) : null;
     const counts = sent !== null && fail !== null ? `${fail} of ${sent} commands got no answer` : null;
+    const path = this._latPath(m);
 
     if (flags.has('failing')) {
       add(90, counts ? `Commands are failing: ${counts}.` : 'Commands are failing.');
@@ -8526,13 +8574,20 @@ class Z2MPanel extends HTMLElement {
       const vf = new Set((via && via.flags) || []);
       const vt = via && via.rt && via.rt.n > 0 ? fmtMs(via.rt.p50) : null;
       const what = m.mains ? 'Its messages' : 'Its reports';
+      // The route record is the first source; when the slow relay is not on it, the
+      // device that hands most of its messages to the coordinator is the cause.
+      const onRoute = route && Array.isArray(route.relays) && route.relays.includes(lat.via);
+      const hit = path && lat.via ? path.by.find((e) => e.ieee === lat.via) : null;
+      const byLast = !!lat.via && !onRoute && !!hit && hit.share >= 0.5;
       if (!viaName) {
         add(50, `${what} travel through a slow relay.`);
       } else {
         const tail = vf.has('failing') || vf.has('unreliable')
           ? 'which often fails to answer'
           : `which is slow${vt ? ` (typically ${vt})` : ''}`;
-        add(50, `${what} travel through ${viaName}, ${tail}.`);
+        add(50, byLast
+          ? `${what} mostly reach the coordinator through ${viaName}, ${tail}.`
+          : `${what} travel through ${viaName}, ${tail}.`);
       }
     }
     if (flags.has('route_unstable')) {
@@ -8541,6 +8596,15 @@ class Z2MPanel extends HTMLElement {
       if (ch) add(35, `Its route keeps changing: ${timesText(ch)} in ${win}.`);
       else if (di) add(35, `The coordinator keeps searching for a route to it: ${timesText(di)} in ${win}.`);
       else add(35, 'Its route keeps changing.');
+    }
+    if (flags.has('far')) {
+      const n = path ? path.hops : null;
+      add(45, `Its messages take ${n ? `${path.assumed ? 'about ' : ''}${n} hops` : 'many hops'} to arrive; `
+        + 'each hop adds delay and a chance of loss.');
+    }
+    if (flags.has('path_varies')) {
+      const mix = path && path.by.length > 1 ? this._latBreakdown(path, 3) : null;
+      add(38, `Its messages keep arriving by different relays${mix ? `: ${mix}` : ''}.`);
     }
     if (flags.has('held_back')) {
       const debounce = m.dev && m.dev.option_values ? num(m.dev.option_values.debounce) : null;
@@ -8565,6 +8629,43 @@ class Z2MPanel extends HTMLElement {
     }
     if (silent) add(70, 'Router silent since the last health reset.');
     return out.sort((a, b) => b.w - a.w);
+  }
+
+  /**
+   * Why a device's commands failed and what to try first: the most common failure kind,
+   * plus a second one only when it makes up at least a third of the failures. Empty when
+   * the device has no counted failures, or (unless `always`) is not flagged failing or
+   * unreliable.
+   */
+  _latFailHelp(m, always) {
+    const lat = m.lat || {};
+    const errs = lat.rt && lat.rt.errors;
+    if (!errs || typeof errs !== 'object') return [];
+    const flags = new Set(lat.flags || []);
+    if (!always && !flags.has('failing') && !flags.has('unreliable')) return [];
+    const order = Object.keys(LAT_FAIL_HELP);
+    const counts = {};
+    let total = 0;
+    Object.keys(errs).forEach((k) => {
+      const n = num(errs[k]);
+      if (!n || n <= 0) return;
+      const key = LAT_FAIL_HELP[k] ? k : 'other';
+      counts[key] = (counts[key] || 0) + n;
+      total += n;
+    });
+    const kinds = Object.keys(counts)
+      .sort((a, b) => (counts[b] - counts[a]) || (order.indexOf(a) - order.indexOf(b)));
+    return kinds
+      .filter((k, i) => i === 0 || (i === 1 && counts[k] * 3 >= total))
+      .map((k) => ({
+        kind: k,
+        meaning: LAT_FAIL_HELP[k].meaning,
+        advice: LAT_FAIL_HELP[k][m.mains ? 'mains' : 'battery'],
+      }));
+  }
+
+  _latHelpHtml(help, cls) {
+    return help.map((x) => `<div class="${cls}">${esc(`${x.meaning} ${x.advice}`)}</div>`).join('');
   }
 
   _latWindowChips() {
@@ -8726,11 +8827,17 @@ class Z2MPanel extends HTMLElement {
       ? `<div class="lat-more"><ha-button appearance="plain" size="s" data-act="latattn"
           data-fk="attn">${L.attnAll ? 'Show fewer' : `Show ${attn.length - LIMIT} more`}</ha-button></div>`
       : '';
-    return `<div class="lsub">Needs attention (${attn.length})</div>${shown.map((m) =>
+    const shared = model.busyShared
+      ? `<div class="lat-alerts"><ha-alert alert-type="warning" title="Several devices are failing for the same reason">`
+        + `<div>${esc(`${model.busyShared} devices had commands fail because the coordinator\u2019s radio was busy. `
+          + `${LAT_FAIL_HELP.busy.meaning} ${LAT_FAIL_HELP.busy.mains}`)}</div></ha-alert></div>`
+      : '';
+    return `${shared}<div class="lsub">Needs attention (${attn.length})</div>${shown.map((m) =>
       `<div class="lrow attn" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
         ${icon(MDI.alert, '')}
         <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.reasons.map(
-          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}</div>
+          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}${
+          this._latHelpHtml(m.help, 'lhelp')}</div>
         <ha-icon-next></ha-icon-next>
       </div>`).join('')}${more}`;
   }
@@ -8753,14 +8860,66 @@ class Z2MPanel extends HTMLElement {
     return `${n} hops via ${names.join(', ')}`;
   }
 
+  /**
+   * What the messages themselves did: how many hops they usually took and which device
+   * handed them to the coordinator. It is read from every message, so it is preferred
+   * over the route record. Null when the backend does not report it, so nothing is
+   * ever shown as "0 hops" or as an empty relay.
+   */
+  _latPath(m) {
+    const rx = m.lat && m.lat.rx;
+    const hp = rx && rx.hops;
+    if (!hp || !this._latCap('hops')) return null;
+    const t = num(hp.typical);
+    if (t === null || t < 1) return null;
+    const by = (Array.isArray(rx.last_hop) ? rx.last_hop : [])
+      .map((e) => ({ ieee: (e && e.ieee) || null, share: num(e && e.share) }))
+      .filter((e) => e.share !== null && e.share > 0)
+      .sort((a, b) => b.share - a.share)
+      .map((e) => {
+        const dev = e.ieee ? this._dev(e.ieee) : null;
+        const known = dev ? dev.friendly_name : (/^0x[0-9a-f]+$/i.test(e.ieee || '') ? e.ieee : 'an unknown device');
+        return { ...e, name: e.ieee ? known : null };
+      });
+    return { hops: Math.round(t), min: num(hp.min), max: num(hp.max), assumed: !!hp.assumed, by };
+  }
+
+  /** "Direct to the coordinator", or "Usually 3 hops, delivered by Hall plug and 2 others". */
+  _latPathText(p, all, withTimes) {
+    if (!p) return null;
+    if (p.hops <= 1) return 'Direct to the coordinator';
+    const lead = `${p.assumed ? 'About' : 'Usually'} ${p.hops} hops`;
+    const main = p.by.find((e) => e.ieee);
+    if (!main) return lead;
+    const r = withTimes && all[main.ieee] && all[main.ieee].rt;
+    const t = r && r.n > 0 ? fmtMs(r.p50) : null;
+    const others = p.by.length - 1;
+    return `${lead}, delivered by ${main.name}${t ? ` (${t})` : ''}${
+      others > 0 ? ` and ${others} other${others === 1 ? '' : 's'}` : ''}`;
+  }
+
+  /** "Hall plug 80 %, Kitchen plug 20 %": who delivers the messages, largest share first. */
+  _latBreakdown(p, limit) {
+    const items = p.by.map((e) => `${e.ieee ? e.name : 'Direct'} ${Math.round(e.share * 100)} %`);
+    const shown = limit ? items.slice(0, limit) : items;
+    const rest = items.length - shown.length;
+    return `${shown.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`;
+  }
+
+  /** Typical hops: measured from the messages, else the route record, else unknown. */
+  _latHops(m) {
+    const p = this._latPath(m);
+    if (p) return p.hops;
+    return num(m.lat && m.lat.route && m.lat.route.hops);
+  }
+
   _latListRow(m, all) {
     const rt = m.lat && m.lat.rt;
     const rx = m.lat && m.lat.rx;
     let fig;
     if (rt && rt.n > 0 && fmtMs(rt.p50)) fig = `<b>${esc(fmtMs(rt.p50))}</b> typical`;
-    else if (rt && num(rt.fail) > 0) fig = 'No answer';
-    else if (!m.mains && m.lat && m.lat.route && num(m.lat.route.hops) !== null) {
-      const n = num(m.lat.route.hops);
+    else if (!m.mains && this._latHops(m) !== null) {
+      const n = this._latHops(m);
       fig = n <= 1 ? 'Direct' : `${n} hops`;
     } else fig = Object.keys(all).length ? (m.mains ? 'No test yet' : 'No data yet') : '';
     const facts = [];
@@ -8768,7 +8927,8 @@ class Z2MPanel extends HTMLElement {
     const sent = rt ? num(rt.attempts) : null;
     const okp = rt ? num(rt.ok_pct) : null;
     if (okp !== null && sent) facts.push(`${Math.round(okp)}% delivered`);
-    const route = this._latRouteText(m, all, !m.mains);
+    const route = this._latPathText(this._latPath(m), all, !m.mains)
+      || this._latRouteText(m, all, !m.mains);
     if (route) facts.push(route);
     const lqi = rx ? num(rx.lqi) : null;
     if (lqi !== null) facts.push(`signal ${Math.round(lqi)} of 255`);
@@ -8798,7 +8958,7 @@ class Z2MPanel extends HTMLElement {
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     const hasRt = this._latCap('round_trips')
       && rows.some((m) => m.lat && m.lat.rt && num(m.lat.rt.max) !== null);
-    const hasRoute = rows.some((m) => m.lat && m.lat.route && num(m.lat.route.hops) !== null);
+    const hasRoute = rows.some((m) => this._latHops(m) !== null);
     const sorts = hasRt
       ? [['worst', 'Worst response'], ['name', 'Name']]
       : [['messages', 'Most messages'], ['name', 'Name']];
@@ -8808,7 +8968,7 @@ class Z2MPanel extends HTMLElement {
       ?? num(m.lat && m.lat.rx && m.lat.rx.n);
     const metric = {
       worst: (m) => num(m.lat && m.lat.rt && m.lat.rt.max),
-      hops: (m) => num(m.lat && m.lat.route && m.lat.route.hops),
+      hops: (m) => this._latHops(m),
       messages: msgRate,
     };
     const cmp = sort === 'name'
@@ -8862,6 +9022,8 @@ class Z2MPanel extends HTMLElement {
       <div class="note">It cannot measure the moment a battery sensor noticed something,
         because Zigbee messages carry no time from the device. For battery devices the
         card shows the route instead, and how quickly the routers on it respond.</div>
+      <div class="note">How many hops a message took, and which device handed it to the
+        coordinator, is read from every message.</div>
       <div class="note">Typical is the middle value. Worst is the slowest one seen in the period.</div>`);
   }
 
@@ -9198,6 +9360,8 @@ class Z2MPanel extends HTMLElement {
         parts.push(`<div class="lat-alerts"><ha-alert alert-type="warning">${reasons.map(
           (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
       }
+      const help = this._latFailHelp(m, true);
+      if (help.length) parts.push(this._latHelpHtml(help, 'lat-line lhelp'));
       const rt = data.rt || null;
       const rx = data.rx || null;
       const route = data.route || null;
@@ -9227,6 +9391,16 @@ class Z2MPanel extends HTMLElement {
       }
       const lqi = rx ? num(rx.lqi) : null;
       if (lqi !== null) parts.push(`<div class="lat-line quiet">Signal ${Math.round(lqi)} of 255.</div>`);
+      const path = this._latPath(m);
+      if (path) {
+        parts.push(`<div class="lat-line">${esc(this._latPathText(path, all, false))}.</div>`);
+        if (path.by.length > 1) {
+          parts.push(`<div class="lat-line quiet">Delivered by: ${esc(this._latBreakdown(path))}.</div>`);
+        }
+        if (path.hops > 1 && path.min !== null && path.max !== null && path.min !== path.max) {
+          parts.push(`<div class="lat-line quiet">Messages took between ${path.min} and ${path.max} hops.</div>`);
+        }
+      }
 
       if (this._latCap('round_trips')) parts.push(this._latChart(data.series, L.window));
 
@@ -9244,6 +9418,15 @@ class Z2MPanel extends HTMLElement {
         parts.push(`<div class="lsub">Route</div><ol class="lchain" aria-label="${esc(alt)}">
           <li><span class="lnode">This device</span></li>${relays.map(node).join('')}
           <li><span class="lnode">Coordinator</span></li></ol>`);
+        if (path) {
+          const rh = num(route.hops) ?? relays.length + 1;
+          const rl = relays.length ? relays[relays.length - 1] : null;
+          const ml = path.by.length ? path.by[0].ieee : undefined;
+          if (rh !== path.hops || (ml !== undefined && ml !== rl)) {
+            parts.push(`<div class="lat-line quiet">This route record (${rh === 1 ? '1 hop' : `${rh} hops`})
+              differs from what the messages actually did, which is described above.</div>`);
+          }
+        }
       }
       if (!tiles.length && !rx && !route && !(Array.isArray(data.series) && data.series.length)) {
         parts.push(`<div class="note">No measurements for this device in ${esc(win.phrase)} yet.${

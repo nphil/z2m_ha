@@ -151,6 +151,7 @@ reason), instead of showing stale or empty numbers as if they were real.
 | Zigbee2MQTT to Home Assistant, `bridge.z2m_to_ha_ms` | The MQTT hop, from the time stamp on the summary to its arrival here | Both sharing one wall clock (same machine, or NTP) |
 | Event-loop lag, `bridge.loop_lag_ms` | How long Zigbee2MQTT's process is too busy to react | — |
 | Route, `route` | The relays the coordinator last saw for the device, how often they changed, how often a route had to be rediscovered | Z-Stack |
+| Hops and last relay, `rx.hops`, `rx.last_hop` | How many radio hops each frame took to reach the coordinator, and which router handed it over last (`null` address: heard from the device itself) | Z-Stack firmware that appends the radio details to every message (`caps.hops`); a hop count is exact only once a direct frame from the device has shown its starting radius, until then it is marked `assumed` |
 
 **What cannot be measured.** A battery device sleeps and sends when it wants to, so
 "event happened → frame on the radio" is invisible, and a sleeping device cannot be
@@ -174,8 +175,10 @@ counted (it appears as `bridge.faults` in the raw summary) and logged, never thr
 Zigbee2MQTT. Hooks are added to the adapter *instance*, never its prototype; stopping or
 replacing the extension restores exactly what was there, and a newer copy retires an
 older copy's hooks first, so they never stack. Anything unexpected in the adapter's
-shape switches only that measurement off. There is no per-message publishing: one small
-message a minute, with fixed-size histograms in memory.
+shape switches only that measurement off. The hop reader is a second, read-only
+listener on the adapter's serial or network stream: it never changes a byte, keeps under
+260 bytes of an unfinished frame, and a damaged frame only costs that frame. There is no
+per-message publishing: one small message a minute, with fixed-size histograms in memory.
 
 **The radio clock, in three sentences.** A Z-Stack frame carries a microsecond counter
 that wraps every 71.6 minutes and runs about 29 ppm away from the host's clock. The
@@ -184,6 +187,18 @@ extension unwraps it by comparing its steps with the host's, keeps the smallest
 median pairwise slope of those minima. The delay above the lowest drift-corrected
 minimum of the last 5 minutes is the radio-to-Zigbee2MQTT time, and a coordinator
 reboot or a long silence makes it relearn.
+
+**Hops and the last relay.** Every message a Z-Stack coordinator
+passes to Zigbee2MQTT ends with three bytes that the adapter library throws away: the
+router that handed the frame to the coordinator last, and the radius (the hop budget)
+the frame still had on arrival. The extension reads them from the raw stream beside the
+adapter and counts, per device, `hops = starting radius − arriving radius + 1` (1 is
+direct) and which router was last. A frame the device sent itself shows its exact
+starting radius; until one has been heard the starting radius is estimated from the
+largest arriving radius plus the route's relay count, else the default of 30, and the
+counts say `assumed`. Broadcasts are left out of both counts (they are sent on at a
+different radius); a firmware that does not append the bytes makes `caps.hops` false
+and the fields `null`.
 
 **Flags** (named in the report and set at these thresholds; each needs a minimum
 number of samples so one slow answer does not cry wolf):
@@ -194,8 +209,10 @@ number of samples so one slow answer does not cry wolf):
 | `failing` | At least half of 4 or more attempts failed |
 | `unreliable` | 5 or more attempts, at least 10 % failed or 20 % needed a retry (and not `failing`) |
 | `route_unstable` | 3 or more route changes or rediscoveries per hour |
+| `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
 | `held_back` | Zigbee2MQTT's hold time median ≥ 100 ms (5 or more reports) |
-| `slow_route` | A relay on the device's route is `slow`, `failing` or `unreliable`; `via` names it (the relay nearest the device first, which is inferred from the order the coordinator reports) |
+| `slow_route` | A relay on the device's route is `slow`, `failing` or `unreliable`, or one that handled at least half of its recent frames is; `via` names it (the route record is looked at first; its relays are listed nearest the device first, which is inferred from the order the coordinator reports) |
+| `far` | The most common hop count is 4 or more, over at least 10 frames |
 | bridge: `bridge_late` / `bridge_busy` / `mqtt_slow` | Radio-to-Zigbee2MQTT p95 ≥ 50 ms (20 frames) / event-loop p99 ≥ 100 ms / MQTT hop p95 ≥ 100 ms (5 windows) |
 
 **Reading it.** `z2m/latency` returns, for a `window` of `1h`, `24h` (default), `7d` or
@@ -204,7 +221,7 @@ number of samples so one slow answer does not cry wolf):
 ```json
 { "window": "24h", "supported": true, "reason": null, "received_at": 1797400000.1,
   "caps": {"adapter": "ZStackAdapter", "round_trips": true, "attempts": true,
-           "radio_clock": true, "routes": true, "probe": true},
+           "radio_clock": true, "routes": true, "hops": true, "probe": true},
   "config": {"background": true, "interval": 300},
   "bridge": {"flags": [], "radio_to_z2m_ms": {"n": 0, "p50": null, "p95": null, "max": null},
              "z2m_to_ha_ms": {"n": 0, "p50": null, "p95": null, "max": null},
@@ -216,10 +233,21 @@ number of samples so one slow answer does not cry wolf):
            "errors": {"timeout": 2}, "queue_max": 12.0},
     "rx": {"n": 900, "lqi": 143,
            "radio_to_z2m_ms": {"n": 10, "p50": 6.5, "p95": 7.8, "max": 8.0},
-           "z2m_proc_ms": {"n": 4, "p50": 14.0, "p95": 17.6, "max": 18.0}},
+           "z2m_proc_ms": {"n": 4, "p50": 14.0, "p95": 17.6, "max": 18.0},
+           "hops": {"typical": 2, "min": 1, "max": 3, "dist": {"1": 40, "2": 800, "3": 12}, "assumed": false},
+           "last_hop": [{"ieee": "0x00158d0000000002", "share": 0.95, "n": 812},
+                        {"ieee": null, "share": 0.05, "n": 40}]},
     "route": {"relays": ["0x00158d0000000002"], "hops": 2, "changes": 1, "discoveries": 0,
               "at": 1797399991.0}}}}
 ```
+
+`rx.hops` and `rx.last_hop` are `null` when the extension could not read them
+(`caps.hops` is false) or when nothing carrying them has been heard yet. `typical` is
+the most common hop count (the smaller one on a tie), `dist` the whole spread, and
+`assumed` is true if any counted window had to estimate the starting radius.
+`last_hop` is every router that handed frames over, biggest share first; `ieee: null`
+is the device itself (heard directly) and `ieee: "unknown"` a router whose address
+could not be matched to a device, or the quietest ones beyond the 16 kept per summary.
 
 `rt`, `rx` and `route` are `null` when there is nothing to say; a block's `p50`/`p95`
 are `null` with no samples. Times are epoch seconds, durations milliseconds; days and
@@ -402,10 +430,13 @@ node tests/timing.test.mjs
 python tests/naming.test.py
 ```
 
-`tests/test_latency.py` covers the history, percentiles and flags, the websocket commands
-and the installer. `timing.test.mjs` runs the extension against a fake adapter and
-Zigbee2MQTT with injected clocks: the clock lock and drift, retries and failures,
-probing, and that stopping restores exactly the original methods.
+`tests/test_latency.py` covers the history, percentiles and flags (including `far`,
+`path_varies` and the last-relay `slow_route`), hop merging and persistence, the
+websocket commands and the installer. `timing.test.mjs` runs the extension against a
+fake adapter and Zigbee2MQTT with injected clocks: the clock lock and drift, retries
+and failures, probing, the raw-stream frame reader and the hop and last-relay
+arithmetic (fed both as parsed events and as a split, damaged byte stream), and that
+stopping restores exactly the original methods.
 
 `render.test.mjs` loads the panel in Node against a stubbed DOM, a synthetic fixture and a
 browser-faithful session history, then asserts that every view renders, that the generated

@@ -27,10 +27,12 @@ kept alongside, so the top non-empty bucket is only interpolated up to the large
 value really seen, and p100 is exact. Percentile resolution is therefore one
 bucket wide below the top: good enough to say "40 ms or 400 ms", not "41 or 43".
 
-Two things are approximations on purpose and are documented where they appear:
+Three things are approximations on purpose and are documented where they appear:
 the event-loop lag is a percentile of percentiles (averaged across windows, the
-exact maximum is kept), and `radio_to_z2m_ms` only counts frames received after the
-extension's radio clock had locked.
+exact maximum is kept), `radio_to_z2m_ms` only counts frames received after the
+extension's radio clock had locked, and a hop count is only exact once the device's
+initial radio radius has been seen on a direct frame (`rx.hops.assumed` says when it
+has not).
 """
 
 from __future__ import annotations
@@ -62,16 +64,21 @@ from .const import (
     LATENCY_DEFAULT_WINDOW,
     LATENCY_FAILING_MIN_ATTEMPTS,
     LATENCY_FAILING_RATIO,
+    LATENCY_FAR_HOPS,
+    LATENCY_FAR_MIN_SAMPLES,
     LATENCY_FIRST_WINDOW_GRACE,
     LATENCY_HELD_BACK_MIN_SAMPLES,
     LATENCY_HELD_BACK_P50_MS,
     LATENCY_HOURLY_BUCKETS,
+    LATENCY_LAST_RELAY_SHARE,
     LATENCY_MIN_SAMPLES,
     LATENCY_MINUTE_WINDOWS,
     LATENCY_MQTT_MS_MAX,
     LATENCY_MQTT_MS_MIN,
     LATENCY_MQTT_SLOW_MIN_SAMPLES,
     LATENCY_MQTT_SLOW_P95_MS,
+    LATENCY_PATH_VARIES_MIN_SAMPLES,
+    LATENCY_PATH_VARIES_SHARE,
     LATENCY_PROBE_MARGIN,
     LATENCY_PROBE_PING_TIMEOUT,
     LATENCY_ROUTE_EVENTS_PER_HOUR,
@@ -97,6 +104,12 @@ _LOGGER = logging.getLogger(__package__)
 # that carry anything else are ignored rather than merged into the wrong buckets.
 BOUNDS = (5, 10, 20, 35, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000)
 
+# The largest hop count the extension reports, and how many different last relays
+# one device's `via` may name in a bucket (the busiest are kept, the rest are
+# counted as "unknown").
+MAX_HOPS = 32
+VIA_LIMIT = 16
+
 HOUR = 3600
 DAY = 86400
 
@@ -107,8 +120,10 @@ DEVICE_FLAGS = (
     "failing",
     "unreliable",
     "route_unstable",
+    "path_varies",
     "held_back",
     "slow_route",
+    "far",
 )
 # A relay carrying these flags is what makes the devices behind it `slow_route`.
 RELAY_FLAGS = ("slow", "failing", "unreliable")
@@ -278,7 +293,54 @@ def _merge_rt(into: dict[str, Any], add: dict[str, Any]) -> None:
 
 
 def _empty_rx() -> dict[str, Any]:
-    return {"n": 0, "lqi": None, "tr": _empty_hist(), "proc": _empty_hist()}
+    return {
+        "n": 0,
+        "lqi": None,
+        "tr": _empty_hist(),
+        "proc": _empty_hist(),
+        "hops": {},  # hop count (str) -> frames; empty when the extension cannot tell
+        "assumed": False,  # an initial radius was guessed for some of those counts
+        "via": {},  # last relay -> frames: "self" (direct), an IEEE address, or "unknown"
+    }
+
+
+def _clean_hops(raw: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for key, count in raw.items():
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                try:
+                    hops = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= hops <= MAX_HOPS:
+                    out[str(hops)] = out.get(str(hops), 0) + count
+    return out
+
+
+def _cap_via(via: dict[str, int]) -> None:
+    """Keep at most VIA_LIMIT keys: the busiest relays stay, the rest become "unknown"."""
+    if len(via) <= VIA_LIMIT:
+        return
+    relays = sorted((k for k in via if k not in ("self", "unknown")), key=lambda k: (-via[k], k))
+    for key in relays[VIA_LIMIT - 2 :]:
+        via["unknown"] = via.get("unknown", 0) + via.pop(key)
+
+
+def _clean_via(raw: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for key, count in raw.items():
+            if (
+                isinstance(key, str)
+                and 0 < len(key) <= 64
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count > 0
+            ):
+                out[key] = out.get(key, 0) + count
+    _cap_via(out)
+    return out
 
 
 def _rx_from_window(raw: Any) -> dict[str, Any] | None:
@@ -290,7 +352,16 @@ def _rx_from_window(raw: Any) -> dict[str, Any] | None:
     rx["lqi"] = None if lqi is None else int(lqi)
     rx["tr"] = _hist_obj(raw.get("transport"))
     rx["proc"] = _hist_obj(raw.get("proc"))
+    rx["hops"] = _clean_hops(raw.get("hops"))
+    rx["assumed"] = bool(rx["hops"]) and raw.get("hops_assumed") is True
+    rx["via"] = _clean_via(raw.get("via"))
     return rx
+
+
+def _add_counts(into: dict[str, int], add: Any) -> None:
+    if isinstance(add, dict):
+        for key, count in add.items():
+            into[key] = into.get(key, 0) + count
 
 
 def _merge_rx(into: dict[str, Any], add: dict[str, Any]) -> None:
@@ -299,6 +370,36 @@ def _merge_rx(into: dict[str, Any], add: dict[str, Any]) -> None:
         into["lqi"] = add["lqi"]
     _merge_hist_obj(into["tr"], add["tr"])
     _merge_hist_obj(into["proc"], add["proc"])
+    # Buckets saved before hops existed have none of these keys, on either side.
+    _add_counts(into.setdefault("hops", {}), add.get("hops"))
+    _add_counts(into.setdefault("via", {}), add.get("via"))
+    _cap_via(into["via"])
+    into["assumed"] = bool(into.get("assumed")) or bool(add.get("assumed"))
+
+
+def _hops_view(rx: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+    """`rx.hops` and `rx.last_hop` as the commands report them (None without data)."""
+    hops_out = None
+    counts = {int(k): v for k, v in (rx.get("hops") or {}).items()}
+    if counts:
+        hops_out = {
+            # The most common hop count; on a tie the smaller.
+            "typical": min(counts, key=lambda h: (-counts[h], h)),
+            "min": min(counts),
+            "max": max(counts),
+            "dist": {str(h): counts[h] for h in sorted(counts)},
+            "assumed": bool(rx.get("assumed")),
+        }
+    last_hop = None
+    via = rx.get("via") or {}
+    total = sum(via.values())
+    if total:
+        ordered = sorted(via.items(), key=lambda item: (-item[1], item[0] != "self", item[0]))
+        last_hop = [
+            {"ieee": None if key == "self" else key, "share": round(count / total, 3), "n": count}
+            for key, count in ordered
+        ]
+    return hops_out, last_hop
 
 
 def _empty_route() -> dict[str, Any]:
@@ -853,14 +954,36 @@ class Z2MLatency:
         views = {ieee: self._device_view(ieee, entry, hours) for ieee, entry in merged["dev"].items()}
         # `slow_route` needs every device's own flags, so it is a second pass over
         # all of them: a relay is judged on this window even when only one device
-        # behind it was asked for.
+        # behind it was asked for. The route record is the first place to look for
+        # the relay; then the last relay most of the frames really came through.
         for ieee, view in views.items():
-            for relay in (self.routes.get(ieee) or {}).get("relays") or []:
-                if relay is not None and relay != ieee and any(f in RELAY_FLAGS for f in views.get(relay, {}).get("flags", ())):
-                    view["via"] = relay
-                    view["flags"].append("slow_route")
-                    break
+            relay = self._slow_relay(ieee, view, views)
+            if relay is not None:
+                view["via"] = relay
+                view["flags"].append("slow_route")
+        for view in views.values():
+            view["flags"].sort(key=DEVICE_FLAGS.index)
         return views if only is None else {i: v for i, v in views.items() if i == only}
+
+    def _slow_relay(self, ieee: str, view: dict[str, Any], views: dict[str, Any]) -> str | None:
+        """The relay that makes this device `slow_route`, if one does."""
+
+        def troubled(relay: str | None) -> bool:
+            return (
+                relay is not None
+                and relay != ieee
+                and any(flag in RELAY_FLAGS for flag in views.get(relay, {}).get("flags", ()))
+            )
+
+        for relay in (self.routes.get(ieee) or {}).get("relays") or []:
+            if troubled(relay):
+                return relay
+        last_hop = (view["rx"] or {}).get("last_hop") or []
+        total = sum(entry["n"] for entry in last_hop)
+        for entry in last_hop:
+            if entry["n"] / total >= LATENCY_LAST_RELAY_SHARE and troubled(entry["ieee"]):
+                return entry["ieee"]
+        return None
 
     def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
         flags: list[str] = []
@@ -911,6 +1034,7 @@ class Z2MLatency:
         if rx is not None:
             transport, proc = rx["tr"], rx["proc"]
             tr_n, proc_n = sum(transport["h"].values()), sum(proc["h"].values())
+            hops_out, last_hop_out = _hops_view(rx)
             rx_out = {
                 "n": rx["n"],
                 "lqi": rx["lqi"],
@@ -918,12 +1042,27 @@ class Z2MLatency:
                     _summary(transport["h"], transport["max"], (0.5, 0.95)) if tr_n else None
                 ),
                 "z2m_proc_ms": _summary(proc["h"], proc["max"], (0.5, 0.95)) if proc_n else None,
+                "hops": hops_out,
+                "last_hop": last_hop_out,
             }
             if (
                 proc_n >= LATENCY_HELD_BACK_MIN_SAMPLES
                 and percentile(proc["h"], 0.5, proc["max"]) >= LATENCY_HELD_BACK_P50_MS
             ):
                 flags.append("held_back")
+            if (
+                hops_out is not None
+                and hops_out["typical"] >= LATENCY_FAR_HOPS
+                and sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES
+            ):
+                flags.append("far")
+            if last_hop_out is not None:
+                heard = sum(entry["n"] for entry in last_hop_out)
+                if (
+                    heard >= LATENCY_PATH_VARIES_MIN_SAMPLES
+                    and last_hop_out[0]["n"] / heard < LATENCY_PATH_VARIES_SHARE
+                ):
+                    flags.append("path_varies")
 
         merged_route = entry["route"] or _empty_route()
         known = self.routes.get(ieee)

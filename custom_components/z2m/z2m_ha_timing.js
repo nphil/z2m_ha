@@ -16,6 +16,9 @@
  *          baseline) and `proc` (receipt to Zigbee2MQTT publishing that device's
  *          state; a `debounce` setting or a busy Zigbee2MQTT shows up here).
  *          `rx.n` counts every frame heard from the device, not only reports.
+ *          With the raw radio stream (see "Hops and last relay") also `hops` (radio
+ *          hops per frame, {"1": 12, "2": 3}), `hops_assumed` and `via` (who handed
+ *          each frame to the coordinator: {"self": 12, "<ieee>": 3, "unknown": 0}).
  *   route  The relay list the coordinator last saw for the device (`srcRtgInd`),
  *          how often it changed, and how often the adapter ran route discovery.
  *   bridge Node event-loop delay, the all-device `transport` histogram, clock state.
@@ -61,6 +64,23 @@
  * relays.length + 1). A relay whose network address matches no known device is
  * `null`.
  *
+ * Hops and last relay. herdsman parses `AF_INCOMING_MSG` and drops its last three
+ * bytes, which on this firmware are `macsrc` (uint16 LE: the node that handed the
+ * frame to the coordinator, the last relay) and `radius` (uint8: NWK radius left on
+ * arrival). So the extension reads the serial/TCP byte stream itself
+ * (`adapter.znp.transport`, a "data" listener put BEFORE herdsman's own, so a frame
+ * is stamped no later than it used to be) and cuts it into UNPI frames with the same
+ * rules (`UnpiReader`: start byte, length, checksum, skip ahead over garbage). That
+ * one parse feeds everything under `rx` and `route`, so a frame is counted once; the
+ * parsed `received` event is only used as long as the stream has delivered nothing.
+ * Hops = initial radius - radius on arrival + 1. A frame whose `macsrc` is its own
+ * sender is direct (1 hop) and shows the device's exact initial radius (usually
+ * 30). Until one is seen the initial radius is estimated from the largest radius
+ * seen plus the relay count of the route record, or 30 without a route, and
+ * `hops_assumed` is true. Broadcast frames are not used (their radius cannot be
+ * compared). `caps.hops` is false, and `hops`/`via` are left out, unless the raw
+ * stream is readable and every frame seen so far carried the three bytes.
+ *
  * Messages (relative to the Zigbee2MQTT base topic)
  *
  *   bridge/z2m_timing              window push, every 60 s, not retained
@@ -95,6 +115,14 @@ const PROBE_MAX = 5;
 const PROBE_QUEUE_MAX = 4;
 const LOOP_RESOLUTION_MS = 10;
 const FAULT_LOG_LIMIT = 3;
+
+const UNPI_SOF = 0xfe;
+const AF_INCOMING_FIXED = 17; // bytes of AF_INCOMING_MSG before the ZCL payload
+const AF_INCOMING_TRAILER = 3; // macsrc (2) + radius (1) after it, on this firmware
+const DEFAULT_RADIUS = 30;
+const MAX_HOPS = 32;
+const VIA_KEEP = 6;
+const VIA_MAX_KEYS = 16;
 
 const CLOCK = Object.freeze({
     BIN_MS: 10_000,
@@ -300,7 +328,7 @@ function newRt() {
 }
 
 function newRx() {
-    return { n: 0, lqi: null, transport: new Hist(), proc: new Hist() };
+    return { n: 0, lqi: null, transport: new Hist(), proc: new Hist(), hops: null, assumed: false, via: null };
 }
 
 function rtJson(rt) {
@@ -340,6 +368,136 @@ function isObject(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function canListen(emitter) {
+    return (
+        emitter !== null &&
+        typeof emitter === "object" &&
+        typeof emitter.on === "function" &&
+        (typeof emitter.removeListener === "function" || typeof emitter.off === "function")
+    );
+}
+
+function unlisten(emitter, event, listener) {
+    if (typeof emitter.removeListener === "function") emitter.removeListener(event, listener);
+    else emitter.off(event, listener);
+}
+
+/**
+ * Cuts the coordinator's byte stream into UNPI frames (`0xFE, length, cmd0, cmd1,
+ * data[length], fcs`) with the rules of Zigbee2MQTT's own parser, but only reads:
+ * chunks are never modified, and what is kept between chunks is a copy that is
+ * always shorter than one frame (at most 259 bytes), so memory stays bounded
+ * however malformed the stream is. Bytes before a start byte are skipped; a frame
+ * with a wrong checksum is not delivered and scanning resumes one byte after its
+ * start byte (so a false start byte cannot swallow a real frame).
+ *
+ * `onFrame(cmd0, cmd1, data, fresh)`: `data` is only valid during the call;
+ * `fresh` is false for a frame that was already complete when the previous chunk
+ * ended (found only after a resynchronisation), so it was received earlier than now.
+ */
+export class UnpiReader {
+    #carry = new Uint8Array(0);
+    #onFrame;
+    #onError;
+
+    constructor(onFrame, onError) {
+        this.#onFrame = onFrame;
+        this.#onError = onError;
+    }
+
+    /** Bytes held back for the next chunk. */
+    get pending() {
+        return this.#carry.length;
+    }
+
+    reset() {
+        this.#carry = new Uint8Array(0);
+    }
+
+    push(chunk) {
+        if (!(chunk instanceof Uint8Array) || chunk.length === 0) return;
+        const old = this.#carry.length;
+        const buf = old === 0 ? chunk : Buffer.concat([this.#carry, chunk]);
+        const end = buf.length;
+        let pos = 0;
+        while (pos < end) {
+            if (buf[pos] !== UNPI_SOF) {
+                const sof = buf.indexOf(UNPI_SOF, pos);
+                if (sof < 0) {
+                    pos = end;
+                    break;
+                }
+                pos = sof;
+            }
+            if (end - pos < 5) break; // start, length, cmd0, cmd1, checksum
+            const length = buf[pos + 1];
+            const total = length + 5;
+            if (end - pos < total) break;
+            let fcs = 0;
+            for (let i = pos + 1; i < pos + total - 1; i++) fcs ^= buf[i];
+            if (fcs !== buf[pos + total - 1]) {
+                pos += 1;
+                continue;
+            }
+            try {
+                this.#onFrame(buf[pos + 2], buf[pos + 3], buf.subarray(pos + 4, pos + 4 + length), pos + total > old);
+            } catch (error) {
+                this.#onError?.(error);
+            }
+            pos += total;
+        }
+        this.#carry = pos >= end ? new Uint8Array(0) : Buffer.from(buf.subarray(pos));
+    }
+}
+
+/** An `AF_INCOMING_MSG` body as the fields we use, or null when it is malformed. */
+export function parseIncoming(d) {
+    if (d.length < AF_INCOMING_FIXED) return null;
+    const end = AF_INCOMING_FIXED + d[16];
+    if (end > d.length) return null;
+    const trailing = d.length - end;
+    const withTrailer = trailing === AF_INCOMING_TRAILER;
+    return {
+        clusterid: d[2] | (d[3] << 8),
+        srcaddr: d[4] | (d[5] << 8),
+        wasbroadcast: d[8],
+        linkquality: d[9],
+        timestamp: (d[11] | (d[12] << 8) | (d[13] << 16) | (d[14] << 24)) >>> 0,
+        data: d.subarray(AF_INCOMING_FIXED, end),
+        trailing,
+        macsrc: withTrailer ? d[end] | (d[end + 1] << 8) : null,
+        radius: withTrailer ? d[end + 2] : null,
+    };
+}
+
+/** A `srcRtgInd` (route record) body, or null when it is malformed. */
+export function parseSrcRtgInd(d) {
+    if (d.length < 3) return null;
+    const count = d[2];
+    if (d.length < 3 + 2 * count) return null;
+    const relaylist = [];
+    for (let i = 0; i < Math.min(count, MAX_RELAYS); i++) relaylist.push(d[3 + 2 * i] | (d[4 + 2 * i] << 8));
+    return { dstaddr: d[0] | (d[1] << 8), relaycount: count, relaylist };
+}
+
+/** `via` for the payload: "self", the VIA_KEEP busiest relays, the rest folded into "unknown". */
+function viaJson(via) {
+    const out = {};
+    if (via.has("self")) out.self = via.get("self");
+    let unknown = via.get("unknown") ?? 0;
+    const relays = [];
+    for (const [key, count] of via) {
+        if (key !== "self" && key !== "unknown") relays.push([key, count]);
+    }
+    relays.sort((a, b) => b[1] - a[1]);
+    for (let i = 0; i < relays.length; i++) {
+        if (i < VIA_KEEP) out[relays[i][0]] = relays[i][1];
+        else unknown += relays[i][1];
+    }
+    if (unknown > 0) out.unknown = unknown;
+    return out;
+}
+
 export default class Z2MHomeAssistantTiming {
     #zigbee;
     #mqtt;
@@ -362,11 +520,18 @@ export default class Z2MHomeAssistantTiming {
     #stopped = false;
     #boot = 0;
     #config = { ...DEFAULT_CONFIG };
-    #caps = { adapter: null, round_trips: false, attempts: false, radio_clock: false, routes: false, probe: true };
+    #caps = { adapter: null, round_trips: false, attempts: false, radio_clock: false, routes: false, hops: false, probe: true };
     #adapter = null;
     #hooks = [];
     #token = null;
     #znp = null;
+    #transport = null;
+    #reader = null;
+    #rawAt = 0;
+    #rawSeen = false;
+    #trailerFrames = 0;
+    #plainFrames = 0;
+    #radii = new Map();
     #frames = new WeakMap();
     #claim = null;
 
@@ -449,6 +614,7 @@ export default class Z2MHomeAssistantTiming {
         this.#pending.clear();
         this.#routes.clear();
         this.#last.clear();
+        this.#radii.clear();
     }
 
     /** Called by a newer copy of this extension on the same adapter: drop hooks and timers only. */
@@ -591,15 +757,35 @@ export default class Z2MHomeAssistantTiming {
         });
 
         const znp = adapter.znp;
-        if (znp && typeof znp.on === "function" && (typeof znp.removeListener === "function" || typeof znp.off === "function")) {
+        const transport = znp?.transport;
+        if (canListen(transport)) {
+            // The raw byte stream carries what herdsman drops (last relay, radius), so
+            // it is the one source for rx and routes. It goes FIRST in the listener
+            // list: receipt is stamped before herdsman spends time on earlier frames
+            // of the same chunk.
+            try {
+                this.#reader = new UnpiReader(this.#onRawFrame, (error) => this.#fault(error));
+                if (typeof transport.prependListener === "function") transport.prependListener("data", this.#onRawData);
+                else transport.on("data", this.#onRawData);
+                this.#transport = transport;
+            } catch (error) {
+                this.#fault(error);
+                this.#reader = null;
+            }
+        }
+        if (canListen(znp)) {
+            // Dormant while the raw stream delivers; takes over (without hops) when
+            // `transport` is not what it looks like and nothing is ever read from it.
             try {
                 znp.on("received", this.#onZnp);
                 this.#znp = znp;
-                this.#caps.radio_clock = true;
-                this.#caps.routes = true;
             } catch (error) {
                 this.#fault(error);
             }
+        }
+        if (this.#transport !== null || this.#znp !== null) {
+            this.#caps.radio_clock = true;
+            this.#caps.routes = true;
         } else {
             this.#caps.routes = discovery;
         }
@@ -651,6 +837,16 @@ export default class Z2MHomeAssistantTiming {
         }
         this.#znp = null;
         try {
+            if (this.#transport) unlisten(this.#transport, "data", this.#onRawData);
+        } catch (error) {
+            this.#fault(error);
+        }
+        this.#transport = null;
+        this.#reader = null;
+        this.#rawSeen = false;
+        this.#trailerFrames = 0;
+        this.#plainFrames = 0;
+        try {
             if (adapter && this.#token !== null && adapter[MARK] === this.#token) delete adapter[MARK];
         } catch (error) {
             this.#fault(error);
@@ -660,6 +856,7 @@ export default class Z2MHomeAssistantTiming {
         this.#caps.attempts = false;
         this.#caps.radio_clock = false;
         this.#caps.routes = false;
+        this.#caps.hops = false;
     }
 
     // ------------------------------------------------------------------ round trips
@@ -791,24 +988,61 @@ export default class Z2MHomeAssistantTiming {
         return device && typeof device.ieeeAddr === "string" && device.zh?.type !== "Coordinator" ? device.ieeeAddr : null;
     }
 
-    #onZnp = (obj) => {
+    /** A chunk of the coordinator's byte stream, before herdsman has seen it. */
+    #onRawData = (chunk) => {
+        try {
+            if (this.#stopped || this.#reader === null) return;
+            this.#rawAt = this.#now();
+            this.#reader.push(chunk);
+        } catch (error) {
+            this.#fault(error);
+        }
+    };
+
+    #onRawFrame = (cmd0, cmd1, data, fresh) => {
         try {
             if (this.#stopped) return;
+            if (cmd0 === 0x44 && cmd1 === 0x81) {
+                const p = parseIncoming(data);
+                if (p === null) return;
+                this.#rawSeen = true;
+                if (p.trailing === AF_INCOMING_TRAILER) this.#trailerFrames++;
+                else this.#plainFrames++;
+                this.#onIncoming(p, this.#rawAt, fresh);
+            } else if (cmd0 === 0x45 && cmd1 === 0xc4) {
+                const p = parseSrcRtgInd(data);
+                if (p === null) return;
+                this.#rawSeen = true;
+                this.#onRoute(p);
+            }
+        } catch (error) {
+            this.#fault(error);
+        }
+    };
+
+    /** The parsed event: only a fallback, see #installHooks. */
+    #onZnp = (obj) => {
+        try {
+            if (this.#stopped || this.#rawSeen) return;
             const name = obj?.command?.name;
-            if (name === "incomingMsg") this.#onIncoming(obj.payload);
+            if (name === "incomingMsg") this.#onIncoming(obj.payload, this.#now(), true);
             else if (name === "srcRtgInd") this.#onRoute(obj.payload);
         } catch (error) {
             this.#fault(error);
         }
     };
 
-    #onIncoming(p) {
+    #hopsReadable() {
+        return this.#trailerFrames > 0 && this.#plainFrames === 0;
+    }
+
+    /** `h`: when the frame reached the host; `fresh`: false when that is only an upper bound. */
+    #onIncoming(p, h, fresh) {
         if (!isObject(p)) return;
-        const h = this.#now();
         let transport = null;
         if (typeof p.timestamp === "number") {
             this.#clockMissing = false;
-            transport = this.#clock.observe(p.timestamp, h);
+            if (fresh) transport = this.#clock.observe(p.timestamp, h);
         } else {
             this.#clockMissing = true;
         }
@@ -822,8 +1056,50 @@ export default class Z2MHomeAssistantTiming {
         rx.n++;
         if (typeof p.linkquality === "number") rx.lqi = p.linkquality;
         if (transport !== null) rx.transport.add(transport);
+        if (typeof p.macsrc === "number" && typeof p.radius === "number" && !p.wasbroadcast) this.#hop(ieee, rx, p);
+        if (!fresh) return;
         const first = this.#pending.get(ieee);
         if ((first === undefined || h - first > PROC_STALE_MS) && isReportFrame(p)) this.#pending.set(ieee, h);
+    }
+
+    /** Count one frame's hops and last relay. See "Hops and last relay" at the top. */
+    #hop(ieee, rx, p) {
+        let st = this.#radii.get(ieee);
+        if (st === undefined) {
+            if (this.#radii.size >= MAX_DEVICES) return;
+            st = { exact: false, init: DEFAULT_RADIUS, maxR: -1, maxK: null };
+            this.#radii.set(ieee, st);
+        }
+        let hops = 1;
+        let assumed = false;
+        let key = "self";
+        if (p.macsrc === p.srcaddr) {
+            st.exact = true;
+            st.init = p.radius;
+        } else {
+            if (st.exact && p.radius >= st.init) {
+                // A relay can only lower the radius, so the initial radius changed.
+                st.exact = false;
+                st.maxR = -1;
+            }
+            if (p.radius > st.maxR) {
+                st.maxR = p.radius;
+                const relays = this.#routes.get(ieee)?.relays.length ?? 0;
+                st.maxK = relays > 0 ? relays : null;
+            }
+            let init = st.init;
+            if (!st.exact) {
+                init = st.maxK !== null ? st.maxR + st.maxK : Math.max(DEFAULT_RADIUS, st.maxR + 1);
+                assumed = true;
+            }
+            hops = Math.min(MAX_HOPS, Math.max(2, init - p.radius + 1));
+            key = this.#ieeeOf(p.macsrc) ?? "unknown";
+        }
+        (rx.hops ??= new Array(MAX_HOPS + 1).fill(0))[hops]++;
+        if (assumed) rx.assumed = true;
+        const via = (rx.via ??= new Map());
+        if (key !== "unknown" && key !== "self" && !via.has(key) && via.size >= VIA_MAX_KEYS - 1) key = "unknown";
+        via.set(key, (via.get(key) ?? 0) + 1);
     }
 
     #onRoute(p) {
@@ -879,6 +1155,7 @@ export default class Z2MHomeAssistantTiming {
             this.#routes.delete(id);
             this.#pending.delete(id);
             this.#last.delete(id);
+            this.#radii.delete(id);
             this.#win?.devices.delete(id);
         } catch (error) {
             this.#fault(error);
@@ -967,6 +1244,8 @@ export default class Z2MHomeAssistantTiming {
     }
 
     #buildWindow(win, t1, live) {
+        const hopsOn = this.#hopsReadable();
+        this.#caps.hops = hopsOn;
         const devices = {};
         const known = (ieee) => live.size === 0 || live.has(ieee);
         const index = this.#windowIndex;
@@ -978,6 +1257,11 @@ export default class Z2MHomeAssistantTiming {
             if (d.rx !== null) {
                 const rx = d.rx;
                 out.rx = { n: rx.n, lqi: rx.lqi, transport: rx.transport.json(), proc: rx.proc.json() };
+                if (hopsOn && rx.hops !== null) {
+                    out.rx.hops = sparse(rx.hops);
+                    out.rx.hops_assumed = rx.assumed;
+                    out.rx.via = viaJson(rx.via);
+                }
             }
             const route = this.#routes.get(ieee);
             if (d.routeN !== null || (route !== undefined && (route.dirty || (active && index - route.sentIndex >= ROUTE_RESEND_WINDOWS)))) {
@@ -1032,7 +1316,7 @@ export default class Z2MHomeAssistantTiming {
             if (now - first > PROC_STALE_MS || (live.size > 0 && !live.has(ieee))) this.#pending.delete(ieee);
         }
         if (live.size === 0) return;
-        for (const map of [this.#routes, this.#last]) {
+        for (const map of [this.#routes, this.#last, this.#radii]) {
             for (const ieee of map.keys()) {
                 if (!live.has(ieee)) map.delete(ieee);
             }
