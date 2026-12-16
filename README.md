@@ -324,6 +324,47 @@ mode and touch sizing are inherited from Home Assistant instead of reimplemented
 it behaves on phones and wall tablets, not just desktop. Device names are HTML-escaped
 on the way in, since they are user-controlled strings.
 
+**Navigation.** Every view has its own URL under `/z2m`, and moves go through Home
+Assistant's router (the `navigate` that `ha-panel-custom` offers, or an identical entry
+made by hand), so each history entry carries `from`, the page it was opened from. Going
+back never pushes: the header arrow, the browser's Back, the iOS edge swipe and the
+Android back button all end in the same place. With an earlier entry (`history.state.from`
+is set) Back steps to it, so a device opened from Diagnostics returns to Diagnostics. With
+none (a deep link, a reload) the header arrow replaces the entry with the view's parent:
+device → devices, group → groups, bindings → device, any other page → dashboard, and the
+dashboard → the integration's own page (`/config/integrations/integration/z2m`), so the
+history does not grow and a second Back does not undo the first. Leaving a page that was
+just deleted (a device or group) does the same. The header arrow is `hass-subpage`'s own,
+with the parent as `back-path` (a real link) and the panel as `backCallback`. The pairing
+dialog owns one history entry, marked `z2mDialog` (not Home Assistant's own `dialog` key,
+which its router waits on): Back closes the dialog, any other navigation replaces its
+entry, and a stale one met on Forward or reload is stepped over. A page reached by Back
+returns to the scroll position it was left at (stored as `z2mScroll` in the entry it
+leaves) and keeps it across data refreshes.
+
+**Safe areas.** `__init__.py` registers the panel with `handle_safe_area` where the
+running Home Assistant supports it (found by looking at the function's signature, not the
+version), so `ha-panel-custom` does not pad the panel for the notch, Dynamic Island and
+home indicator, and the panel's header and content pad for them themselves. A release
+that ignores the option pads the container instead; padding again would count the inset
+twice (an empty band above the header). The panel therefore looks at its container and
+sets `data-safe` on itself: `own` (it handles the insets) or `padded` (the container did;
+the insets read as zero inside, and the panel is sized to the padded box). It re-checks
+on resize and rotation. `hass-subpage` is made `position:relative` because its narrow
+layout is `position:fixed` and would otherwise size against the screen, not the panel.
+The floating *Add device* button goes in `hass-subpage`'s `fab` slot (it anchors itself
+above the home indicator) rather than being `position:fixed`.
+
+**Connection loss.** Losing Home Assistant (`hass.connected === false`) is not the same
+as Zigbee2MQTT being offline. The panel keeps the last data on screen under a
+*Reconnecting to Home Assistant* notice, shows no per-feed error alerts, and on return
+re-subscribes and re-reads by itself. *Offline* is shown only when Zigbee2MQTT reports it.
+What the panel last received (summary, devices, groups) is kept in the browser's
+`localStorage` and shown, marked as old, while the first live answer is awaited, so a page
+opened during an outage is not empty. Counts and versions are left out rather than shown
+as zero or `?` until something has answered, and after four seconds without an answer the
+page says it is *Waiting for Zigbee2MQTT*.
+
 ### Zigbee2MQTT quirks this had to learn the hard way
 
 - `bridge/request/permit_join` reads **only `time`** and throws `Invalid payload` if it
@@ -366,9 +407,11 @@ and the installer. `timing.test.mjs` runs the extension against a fake adapter a
 Zigbee2MQTT with injected clocks: the clock lock and drift, retries and failures,
 probing, and that stopping restores exactly the original methods.
 
-`render.test.mjs` loads the panel in Node against a stubbed DOM and a synthetic fixture, then asserts
-that every view renders, that the generated settings form covers each declared option,
-that the network key is withheld, and that buttons emit the right commands. The fixture
+`render.test.mjs` loads the panel in Node against a stubbed DOM, a synthetic fixture and a
+browser-faithful session history, then asserts that every view renders, that the generated
+settings form covers each declared option, that the network key is withheld, that buttons
+emit the right commands, that every way of going back behaves the same, that the safe area
+is counted once, and that losing Home Assistant keeps the last data on screen. The fixture
 is synthetic on purpose — a public repo should not carry a real device inventory.
 
 CI runs the Python tests against the newest stable and the newest beta Home Assistant on
