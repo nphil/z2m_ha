@@ -648,6 +648,43 @@ const COORD_SWITCHES = [
   ['switch.z_coordinator_led_night_mode', 'LED night mode'],
 ];
 
+/** This panel's own root, and the page above it: the integration's own page, where
+ * the panel is opened from Settings. Back from the dashboard lands there when the
+ * browser has no earlier entry to go back to. */
+const ROUTE_BASE = '/z2m';
+const INTEGRATION_PAGE = '/config/integrations/integration/z2m';
+/** Marks the history entry the pairing dialog pushed. Deliberately not `dialog`, the
+ * key Home Assistant's own dialog manager owns. */
+const DIALOG_MARK = 'z2mDialog';
+
+/** What the panel last saw, kept in this browser so a page opened while Home
+ * Assistant is unreachable still shows the mesh. */
+const CACHE_KEY = 'z2m-panel:last-known';
+const CACHE_VERSION = 1;
+const CACHE_WRITE_MS = 2000;
+/** How long to wait for the first answer before saying so. */
+const WAIT_NOTICE_MS = 4000;
+
+/**
+ * Navigate the way Home Assistant's own `navigate()` does, for hosts that do not hand
+ * the panel that function: the same history entry (`from` is the page it was opened
+ * from, which is what its Back logic reads; a replace keeps it) and then the
+ * `location-changed` event its router listens for.
+ */
+function navigateHa(path, { replace = false, data } = {}) {
+  const current = history.state || {};
+  let state;
+  if (replace) {
+    const kept = current.root ? { root: true } : data;
+    state = current.from === undefined ? kept || null : { ...kept, from: current.from };
+  } else {
+    state = { ...data, from: window.location.pathname };
+  }
+  if (replace) history.replaceState(state, '', path);
+  else history.pushState(state, '', path);
+  window.dispatchEvent(new CustomEvent('location-changed', { detail: { replace } }));
+}
+
 /* Panel routing (round 2). Every top-level view maps to one path segment under
  * this panel's own /z2m root, so the browser's address bar -- and its
  * Back/Forward buttons -- walk the same history a tap through the UI would.
@@ -681,6 +718,10 @@ class Z2MPanel extends HTMLElement {
     this._feedErrors = { info: null, devices: null, groups: null };
     this._feedVersions = { info: 0, devices: 0, groups: 0 };
     this._feedRequests = { info: 0, devices: 0, groups: 0 };
+    // Which feeds have answered in THIS session. What is on screen before that may
+    // have come from the last session's cache and is not to be presented as live.
+    this._live = { info: false, devices: false, groups: false };
+    this._pendingScroll = null;
     this._filter = '';
     // Recorded on every keystroke in the devices search box (§5.2): the source of
     // truth for the caret when a real push forces a full re-render mid-word, since
@@ -1482,7 +1523,7 @@ class Z2MPanel extends HTMLElement {
       startedAt: null,
       setup: { saving: false, completed: false, device: null },
       wait: null,
-      // Set while a '#pair' history entry from _openPairDialog is still
+      // Set while the dialog's own history entry (marked with DIALOG_MARK) is still
       // unpopped, so _closePairDialog knows whether a button-driven close
       // owes the browser a Back of its own (§ routing).
       historyPushed: false,
@@ -1493,9 +1534,14 @@ class Z2MPanel extends HTMLElement {
 
   set hass(hass) {
     const first = !this._hass;
+    const wasDown = this._linkDown();
     this._hass = hass;
     if (first) {
       this._boot();
+      return;
+    }
+    if (this._linkDown() !== wasDown) {
+      this._onLinkChange();
       return;
     }
     // HA re-sets `hass` on every state change, and the registry collections it
@@ -1621,23 +1667,40 @@ class Z2MPanel extends HTMLElement {
     this._navigate(view, false);
   }
 
-  /** The native Back/Forward event. A dialog owns the one '#pair' entry it
-   * pushed on open (§ pairing); only a press past that entry is a real view
-   * change, so the dialog gets first refusal. */
+  /**
+   * The native Back/Forward event: the iOS edge swipe, the Android back button and
+   * the browser's own buttons all arrive here, and HA's router hears the same event
+   * and echoes the route. Whichever speaks first applies the view; the other finds
+   * it on screen and does nothing.
+   *
+   * A dialog owns the one entry it pushed on open; the press that pops it closes the
+   * dialog and is not also a view change. Landing on that entry with no dialog open
+   * (Forward, or a reload) would show a page that looks unchanged but eats a Back
+   * press, so it is stepped over.
+   */
   _onPopState() {
     if (this._pairing.open) {
       this._closePairDialog(true);
+    } else if (this._onStaleDialogEntry()) {
+      history.back();
       return;
     }
+    // Back past the panel's first entry lands on another Home Assistant page: that
+    // is the router's to show, and nothing here to repaint.
+    if (!/^\/z2m(\/|$)/.test(window.location.pathname || '')) return;
     this._syncRouteView(this._locationSubpath());
   }
 
   connectedCallback() {
     if (!this.shadowRoot) this.attachShadow({ mode: 'open' });
     if (!this._onPopStateBound) this._onPopStateBound = () => this._onPopState();
+    if (!this._onResizeBound) this._onResizeBound = () => this._detectSafeArea();
     if (typeof window !== 'undefined' && window.addEventListener) {
       window.addEventListener('popstate', this._onPopStateBound);
+      window.addEventListener('resize', this._onResizeBound);
+      window.addEventListener('orientationchange', this._onResizeBound);
     }
+    this._detectSafeArea();
   }
 
   disconnectedCallback() {
@@ -1645,13 +1708,70 @@ class Z2MPanel extends HTMLElement {
     Object.keys(this._subs).forEach((k) => this._unsub(k));
     this._stopTicker();
     this._stopEnergyPoll();
+    this._clearWaitTimer();
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+      this._persist();
+    }
     if (this._logTimer) {
       clearTimeout(this._logTimer);
       this._logTimer = null;
     }
-    if (this._onPopStateBound && typeof window !== 'undefined' && window.removeEventListener) {
-      window.removeEventListener('popstate', this._onPopStateBound);
+    if (typeof window !== 'undefined' && window.removeEventListener) {
+      if (this._onPopStateBound) window.removeEventListener('popstate', this._onPopStateBound);
+      if (this._onResizeBound) {
+        window.removeEventListener('resize', this._onResizeBound);
+        window.removeEventListener('orientationchange', this._onResizeBound);
+      }
     }
+  }
+
+  /**
+   * Does the container around this panel already pad for the device's safe areas?
+   *
+   * Home Assistant's `ha-panel-custom` pads its content with the safe-area insets
+   * unless the panel was registered with `handle_safe_area`. Registered that way
+   * (what this integration does) the panel draws under the status bar and its header
+   * pads for it. A release that ignores the option, or an older one that predates it,
+   * pads the container instead, and then padding again here would count the inset
+   * twice: the empty band above the header. So the panel looks, and sets
+   * `data-safe` on itself to `own` (it handles the insets) or `padded` (the container
+   * did; the insets are zero inside, and the panel is sized to the padded box).
+   */
+  _detectSafeArea() {
+    const box = this.parentElement;
+    let padded = false;
+    if (box && box.style) {
+      const inline = `${box.style.paddingTop || ''}${box.style.paddingBottom || ''}${
+        box.style.paddingLeft || ''
+      }${box.style.paddingRight || ''}`;
+      padded = /safe-area/.test(inline);
+      if (!padded && typeof getComputedStyle === 'function' && typeof document !== 'undefined') {
+        // The container may pad by a stylesheet rule rather than inline: compare its
+        // real padding with what the inset resolves to, measured with a probe.
+        try {
+          const probe = document.createElement('div');
+          probe.style.cssText =
+            'position:absolute;visibility:hidden;pointer-events:none;' +
+            'padding-top:var(--safe-area-inset-top,0px);padding-bottom:var(--safe-area-inset-bottom,0px)';
+          box.appendChild(probe);
+          const inset = getComputedStyle(probe);
+          const outer = getComputedStyle(box);
+          const top = parseFloat(inset.paddingTop) || 0;
+          const bottom = parseFloat(inset.paddingBottom) || 0;
+          padded =
+            (top > 0 || bottom > 0) &&
+            Math.abs((parseFloat(outer.paddingTop) || 0) - top) < 0.5 &&
+            Math.abs((parseFloat(outer.paddingBottom) || 0) - bottom) < 0.5;
+          box.removeChild(probe);
+        } catch (_) {
+          /* an unmeasurable container is treated as unpadded */
+        }
+      }
+    }
+    const mode = padded ? 'padded' : 'own';
+    if (this.getAttribute('data-safe') !== mode) this.setAttribute('data-safe', mode);
   }
 
   _boot() {
@@ -1665,6 +1785,13 @@ class Z2MPanel extends HTMLElement {
       this._view = this._parseRoute(this._locationSubpath());
       this._routeApplied = true;
     }
+    // A reload or a cold start can land on the entry a pairing dialog left behind.
+    if (this._onStaleDialogEntry()) history.back();
+
+    // What was last seen, so a page opened during an outage is not an empty one, and
+    // a normal open does not flash "0 devices" while the first answer is on its way.
+    this._loadCache();
+    this._startWaitTimer();
 
     // Paint before any network or helper work. A cold panel is useful immediately,
     // even while the individual feeds are still being read.
@@ -1672,17 +1799,7 @@ class Z2MPanel extends HTMLElement {
     this._warmUp();
 
     // Retained feeds make command responses authoritative without a guessed delay.
-    // They stay independent: one unavailable bridge topic never blanks the others.
-    this._sub('summary', { type: 'z2m/subscribe' }, (ev) => {
-      if (!ev || !ev.summary) return;
-      this._applyFeed('info', ev.summary);
-    }).catch((err) => this._failFeed('info', err));
-    this._sub('devices', { type: 'z2m/devices/subscribe' }, (ev) => {
-      this._receiveDevices(ev);
-    }).catch((err) => this._failFeed('devices', err));
-    this._sub('groups', { type: 'z2m/groups/subscribe' }, (ev) => {
-      this._receiveGroups(ev);
-    }).catch((err) => this._failFeed('groups', err));
+    this._subscribeFeeds();
     this._refresh();
   }
 
@@ -1749,6 +1866,9 @@ class Z2MPanel extends HTMLElement {
     if (key === 'info') this._summary = value || null;
     else if (key === 'devices') this._devices = Array.isArray(value) ? value : [];
     else if (key === 'groups') this._groups = Array.isArray(value) ? value : [];
+    this._live[key] = true;
+    if (key === 'info') this._clearWaitTimer();
+    this._persistSoon();
     // The pairing dialog paints itself outside the normal render loop (see
     // _paintPairDialog), so a summary push -- the only way the debug chip's
     // log_level ever changes while the dialog is open -- needs its own nudge.
@@ -1763,6 +1883,176 @@ class Z2MPanel extends HTMLElement {
   _failFeed(key, err) {
     this._feedErrors[key] = this._feedMessage(err, `Could not load ${key}`);
     this._renderFeedUpdate();
+  }
+
+  /* ------------------------------------------------------- connection and cache */
+
+  /**
+   * Home Assistant's websocket is down. The frontend keeps `hass.connected` current;
+   * a host that never reports it counts as up, so only an explicit `false` is a loss.
+   */
+  _linkDown() {
+    return !!this._hass && this._hass.connected === false;
+  }
+
+  /** The link went down or came back. Coming back re-subscribes and re-reads on its
+   * own, so nothing needs a manual refresh and a missed push cannot stay missed. */
+  _onLinkChange() {
+    if (this._map.el) this._map.el.hass = this._hass;
+    if (!this._linkDown()) {
+      this._subscribeFeeds();
+      this._refresh();
+      this._reenterView();
+    }
+    this._render();
+  }
+
+  /** The three retained feeds, independent of each other: one unavailable bridge
+   * topic never blanks the others. Safe to call again; each replaces its own
+   * subscription. */
+  _subscribeFeeds() {
+    this._sub('summary', { type: 'z2m/subscribe' }, (ev) => {
+      if (!ev || !ev.summary) return;
+      this._applyFeed('info', ev.summary);
+    }).catch((err) => this._failFeed('info', err));
+    this._sub('devices', { type: 'z2m/devices/subscribe' }, (ev) => {
+      this._receiveDevices(ev);
+    }).catch((err) => this._failFeed('devices', err));
+    this._sub('groups', { type: 'z2m/groups/subscribe' }, (ev) => {
+      this._receiveGroups(ev);
+    }).catch((err) => this._failFeed('groups', err));
+  }
+
+  /** Re-open the view-scoped subscriptions that a lost connection drops. The map
+   * keeps its own: it is a canvas with state of its own, and its feed is replayed by
+   * the websocket client. */
+  _reenterView() {
+    this._unsub('logs');
+    this._unsub('devstate');
+    this._enter();
+  }
+
+  /** The browser's storage, or null where it is blocked. It holds what this panel last
+   * saw: one integration instance, so one record. */
+  _storage() {
+    try {
+      return (typeof window !== 'undefined' && window.localStorage) || null;
+    } catch (_) {
+      return null; // storage can be blocked outright
+    }
+  }
+
+  /** Fill the feeds from the last session, until the live ones arrive. */
+  _loadCache() {
+    const store = this._storage();
+    if (!store) return;
+    try {
+      const saved = JSON.parse(store.getItem(CACHE_KEY) || 'null');
+      if (!saved || saved.v !== CACHE_VERSION) return;
+      if (!this._live.info && saved.summary && typeof saved.summary === 'object') {
+        this._summary = saved.summary;
+      }
+      if (!this._live.devices && Array.isArray(saved.devices)) this._devices = saved.devices;
+      if (!this._live.groups && Array.isArray(saved.groups)) this._groups = saved.groups;
+    } catch (_) {
+      /* an unreadable cache is no cache */
+    }
+  }
+
+  _persistSoon() {
+    if (this._persistTimer || !this._storage()) return;
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      this._persist();
+    }, CACHE_WRITE_MS);
+  }
+
+  _persist() {
+    const store = this._storage();
+    // Only what Zigbee2MQTT said this session is worth keeping: writing back what was
+    // read from the cache would keep an old picture looking fresh forever. A feed that
+    // has not answered yet keeps whatever the last session stored for it.
+    if (!store || !this._live.info) return;
+    try {
+      let before = null;
+      try {
+        before = JSON.parse(store.getItem(CACHE_KEY) || 'null');
+      } catch (_) {
+        before = null;
+      }
+      before = before && before.v === CACHE_VERSION ? before : {};
+      store.setItem(
+        CACHE_KEY,
+        JSON.stringify({
+          v: CACHE_VERSION,
+          at: Date.now(),
+          summary: this._summary,
+          devices: this._live.devices ? this._devices : before.devices || [],
+          groups: this._live.groups ? this._groups : before.groups || [],
+        })
+      );
+    } catch (_) {
+      /* quota or a blocked store: the cache is a convenience, never an error */
+    }
+  }
+
+  /** If nothing has answered for a few seconds, say so instead of looking empty. */
+  _startWaitTimer() {
+    if (this._waitTimer || this._live.info) return;
+    this._waitTimer = setTimeout(() => {
+      this._waitTimer = null;
+      this._waitedLong = true;
+      this._render();
+    }, WAIT_NOTICE_MS);
+  }
+
+  _clearWaitTimer() {
+    clearTimeout(this._waitTimer);
+    this._waitTimer = null;
+    this._waitedLong = false;
+  }
+
+  /** Is there anything on screen to call "last known"? */
+  _haveData() {
+    return this._summary !== null || this._devices.length > 0 || this._groups.length > 0;
+  }
+
+  /** A feed that has neither answered this session nor failed: its absence means
+   * "not here yet", which a page must not word as "does not exist". */
+  _feedPending(key) {
+    return !this._live[key] && !this._feedErrors[key];
+  }
+
+  /**
+   * The notice above the page when what is shown is not live.
+   *
+   * "Offline" is reserved for Zigbee2MQTT itself saying so; not being able to reach
+   * Home Assistant, or not having been answered yet, is a different fact and says
+   * a different thing.
+   */
+  _linkBanner() {
+    const last = this._haveData() ? 'Showing the last data this page received. ' : '';
+    if (this._linkDown()) {
+      return `<ha-alert alert-type="warning" title="Reconnecting to Home Assistant">${last}It
+          updates by itself when the connection is back.</ha-alert>`;
+    }
+    if (this._waitedLong && !this._live.info && !this._feedErrors.info) {
+      return `<ha-alert alert-type="info" title="Waiting for Zigbee2MQTT">${last}This
+          page updates as soon as it answers.</ha-alert>`;
+    }
+    return '';
+  }
+
+  /**
+   * The bridge's state as the status card tells it: `online` and `offline` are what
+   * Zigbee2MQTT reported, `pending` is everything we do not know yet (no answer, a
+   * lost connection, or a bridge that has not announced itself).
+   */
+  _bridgeStatus() {
+    const state = (this._summary || {}).state;
+    if (this._linkDown()) return 'pending';
+    if (state === 'online' || state === 'offline') return state;
+    return 'pending';
   }
 
   _renderFeedUpdate() {
@@ -1859,21 +2149,45 @@ class Z2MPanel extends HTMLElement {
        * lands at a pushed-down static position. dvh sidesteps all of it: the host
        * is exactly one viewport tall, never scrolls, and scrolling lives in the
        * chrome's own content region (hass-subpage .content, or #scroll in the
-       * fallback). */
+       * fallback).
+       *
+       * Safe areas (the notch, Dynamic Island, home indicator) are counted once.
+       * data-safe="own": the panel was registered to handle them itself, the
+       * container is not padded, and the header and content pad for the insets.
+       * data-safe="padded": the container already padded by them (a Home Assistant
+       * that ignores the registration option), so inside the panel they are zero
+       * and the host is the padded box's size, not a full viewport on top of the
+       * padding. */
       :host { display:block; height:100vh; height:100dvh; overflow:hidden;
               /* No background here: since 2026.11 Home Assistant paints one theme
                * background behind every panel (--ha-panel-background, which defaults
                * to --primary-background-color), and a host fill would cover it. */
               color:var(--primary-text-color);
               font-family:var(--ha-font-family-body, var(--paper-font-body1_-_font-family, sans-serif)); }
+      :host([data-safe="padded"]) {
+              height:calc(100vh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
+              height:calc(100dvh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px)); }
+      :host([data-safe="padded"]) #app { --safe-area-inset-top:0px; --safe-area-inset-right:0px;
+              --safe-area-inset-bottom:0px; --safe-area-inset-left:0px;
+              --safe-area-content-inset-left:0px; --safe-area-content-inset-right:0px; }
       /* The chrome's flex column lives on #app, the wrapper _ensureApp keeps as
        * the shadow root's only child -- :host flex would style the wrapper, not
        * the toolbar and scroller inside it. */
       #app { display:flex; flex-direction:column; height:100%; min-height:0; }
-      hass-subpage { flex:1; min-height:0; }
-      #scroll { flex:1; min-height:0; overflow:auto; -webkit-overflow-scrolling:touch; }
-      .container { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px)
-                   calc(var(--ha-space-16, 64px) + var(--safe-area-inset-bottom, 0px)); }
+      /* hass-subpage is position:fixed (and so sized by the viewport, not by this
+       * box) when narrow. Relative keeps it inside the panel, whichever way the
+       * insets are handled. */
+      hass-subpage { position:relative; flex:1; min-height:0; }
+      #scrollwrap { position:relative; flex:1; min-height:0; display:flex; flex-direction:column; }
+      #scroll { flex:1; min-height:0; overflow:auto; -webkit-overflow-scrolling:touch;
+                padding-right:var(--safe-area-inset-right, 0px);
+                padding-bottom:var(--safe-area-inset-bottom, 0px); }
+      #scrollwrap.narrow #scroll { padding-left:var(--safe-area-inset-left, 0px); }
+      /* The bottom inset is the chrome's to pad (hass-subpage's content does, #scroll
+       * does above), so the page's own padding never adds it a second time. */
+      .container { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) var(--ha-space-16, 64px); }
+      /* Room for the floating button, so the last row is never behind it. */
+      .container.hasfab { padding-bottom:calc(var(--ha-space-16, 64px) + var(--ha-space-8, 32px)); }
       ha-card { display:block; max-width:600px; margin:var(--ha-space-4, 16px) auto 0; }
       .nav-card { overflow:hidden; }
       .card-header { display:flex; align-items:center; justify-content:space-between;
@@ -1893,21 +2207,23 @@ class Z2MPanel extends HTMLElement {
                                     var(--ha-space-4, 16px); }
       .card-content.pad ha-form { display:block; }
 
-      /* Extended FAB, drawn by hand because ha-fab is not in this bundle. */
-      .fab { position:fixed; z-index:6;
-             right:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-right, 0px));
-             bottom:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-bottom, 0px));
+      /* Extended FAB, drawn by hand because ha-fab is not in this bundle. Under
+       * hass-subpage it sits in the chrome's own fab slot, which anchors it above the
+       * home indicator; in the fallback chrome it is anchored to the scroll area. One
+       * elevation style (the theme's), no shadows of its own. */
+      .fab { z-index:6;
              display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px);
              height:56px; padding:0 var(--ha-space-5, 20px) 0 var(--ha-space-4, 16px);
              border:none; border-radius:var(--ha-border-radius-lg, 16px);
-             background:var(--primary-color); color:var(--text-primary-color, #fff);
+             background:var(--primary-color); color:var(--text-primary-color);
              font-family:inherit; font-size:var(--ha-font-size-m, 14px);
              font-weight:var(--ha-font-weight-medium, 500); letter-spacing:.1px;
              cursor:pointer;
-             box-shadow:0 3px 5px -1px rgba(0,0,0,.2), 0 6px 10px 0 rgba(0,0,0,.14),
-                        0 1px 18px 0 rgba(0,0,0,.12); }
-      .fab:hover { box-shadow:0 5px 5px -3px rgba(0,0,0,.2), 0 8px 10px 1px rgba(0,0,0,.14),
-                   0 3px 14px 2px rgba(0,0,0,.12); }
+             box-shadow:var(--ha-box-shadow-l, var(--ha-card-box-shadow, none)); }
+      #scrollwrap > .fab { position:absolute;
+             right:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-right, 0px));
+             bottom:calc(var(--ha-space-4, 16px) + var(--safe-area-inset-bottom, 0px)); }
+      .fab:hover { filter:brightness(1.08); }
       .fab:focus-visible { outline:var(--ha-outline-width, 2px) solid var(--primary-color);
                            outline-offset:var(--ha-space-1, 4px); }
       .fab ha-svg-icon { width:var(--ha-icon-size-m, 24px); height:var(--ha-icon-size-m, 24px); }
@@ -2016,6 +2332,7 @@ class Z2MPanel extends HTMLElement {
               border-radius:var(--ha-border-radius-2xl, 28px); --icon-color:var(--primary-color); }
       .network-status .heading .icon.success { --icon-color:var(--success-color); }
       .network-status .heading .icon.error { --icon-color:var(--error-color); }
+      .network-status .heading .icon.pending { --icon-color:var(--secondary-text-color); }
       .network-status .heading .icon:before { position:absolute; inset:0; display:block;
               content:""; background-color:var(--icon-color); opacity:var(--ha-opacity-disabled, .2); }
       .network-status .heading .icon ha-svg-icon { z-index:1; width:var(--ha-icon-size-m, 24px);
@@ -2217,7 +2534,7 @@ class Z2MPanel extends HTMLElement {
        * registered ha-textfield. Metrics copied from HA's own text field so the
        * substitution is not visible. */
       input.fallback { box-sizing:border-box; flex:1; min-width:0;
-              min-height:var(--ha-touch-target-min-size, 40px);
+              min-height:max(44px, var(--ha-touch-target-min-size, 44px));
               padding:var(--ha-space-2, 8px);
               border:var(--ha-border-width, 1px) solid var(--divider-color);
               border-radius:var(--ha-border-radius-md, 8px);
@@ -2248,7 +2565,7 @@ class Z2MPanel extends HTMLElement {
       .ota-bar { position:relative; width:72px; height:6px; overflow:hidden;
                  border-radius:var(--ha-border-radius-pill, 999px);
                  background:var(--divider-color); }
-      .ota-fill { height:100%; background:var(--warning-color, #ff9800);
+      .ota-fill { height:100%; background:var(--warning-color);
                   transition:width .3s ease; }
       .ota-bar.unknown .ota-fill { width:40%; animation:otasweep 1.2s ease-in-out infinite; }
       @keyframes otasweep {
@@ -2311,16 +2628,16 @@ class Z2MPanel extends HTMLElement {
       .setnumwrap input.fallback { width:136px; }
       .setunit { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
       input.fallback.invalid { border-color:var(--error-color); }
-      select.fallback { box-sizing:border-box; min-height:var(--ha-touch-target-min-size, 40px);
+      select.fallback { box-sizing:border-box; min-height:max(44px, var(--ha-touch-target-min-size, 44px));
                          padding:var(--ha-space-2, 8px);
                          border:var(--ha-border-width, 1px) solid var(--divider-color);
                          border-radius:var(--ha-border-radius-md, 8px);
                          background:var(--card-background-color); color:var(--primary-text-color);
                          font:inherit; font-size:var(--ha-font-size-m, 14px); }
-      select.fallback.compact, input.fallback.compact { min-height:var(--ha-space-8, 32px);
+      select.fallback.compact, input.fallback.compact { min-height:44px;
                          padding:var(--ha-space-1, 4px) var(--ha-space-2, 8px); width:96px; }
       .setseg { display:inline-flex; gap:var(--ha-space-2, 8px); }
-      .fallback-btn { box-sizing:border-box; min-height:var(--ha-touch-target-min-size, 40px);
+      .fallback-btn { box-sizing:border-box; min-height:max(44px, var(--ha-touch-target-min-size, 44px));
                       padding:0 var(--ha-space-4, 16px);
                       border:var(--ha-border-width, 1px) solid var(--divider-color);
                       border-radius:var(--ha-border-radius-md, 8px);
@@ -2349,20 +2666,21 @@ class Z2MPanel extends HTMLElement {
 
       /* ------------------------------------------------- gslider primitive */
       .gslider { -webkit-appearance:none; appearance:none; display:block; width:100%;
-                 height:32px; margin:0; background:transparent; touch-action:pan-y;
+                 height:44px; margin:0; background:transparent; touch-action:pan-y;
                  /* Plain K sliders carry no gradient class, so the track needs a real default. */
-                 --gs-track:var(--divider-color, rgba(127,127,127,.35));
+                 --gs-track:var(--divider-color);
                  cursor:pointer; }
       .gslider::-webkit-slider-runnable-track { height:12px; border-radius:6px; background:var(--gs-track); }
       .gslider::-moz-range-track { height:12px; border-radius:6px; background:var(--gs-track); }
       .gslider::-webkit-slider-thumb { -webkit-appearance:none; width:22px; height:22px;
-                 margin-top:-5px; border-radius:50%; background:#fff;
-                 border:2px solid rgba(0,0,0,.16); box-shadow:0 1px 4px rgba(0,0,0,.4); }
-      .gslider::-moz-range-thumb { width:22px; height:22px; border-radius:50%; background:#fff;
-                 border:2px solid rgba(0,0,0,.16); box-shadow:0 1px 4px rgba(0,0,0,.4); }
+                 margin-top:-5px; border-radius:50%; background:var(--card-background-color);
+                 border:2px solid var(--divider-color); box-shadow:var(--ha-box-shadow-s, none); }
+      .gslider::-moz-range-thumb { width:22px; height:22px; border-radius:50%;
+                 background:var(--card-background-color);
+                 border:2px solid var(--divider-color); box-shadow:var(--ha-box-shadow-s, none); }
       .gslider:focus-visible::-webkit-slider-thumb, .gslider:focus-visible::-moz-range-thumb {
                  outline:2px solid var(--primary-color); outline-offset:2px; }
-      .gslider.mini { width:132px; height:32px; }
+      .gslider.mini { width:132px; height:44px; }
       .gslider.mini::-webkit-slider-runnable-track, .gslider.mini::-moz-range-track { height:8px; border-radius:4px; }
       .gslider.mini::-webkit-slider-thumb { width:18px; height:18px; margin-top:-5px; }
       .gslider.mini::-moz-range-thumb { width:18px; height:18px; }
@@ -2376,18 +2694,18 @@ class Z2MPanel extends HTMLElement {
                  hsl(300,100%,50%) 83.3%, hsl(358.6,100%,50%) 99.6%, #fff 99.6% 100%); }
 
       /* ---------------------------------------------------- pchip and seg */
-      .pchip { display:inline-flex; align-items:center; gap:6px; min-height:32px;
+      .pchip { display:inline-flex; align-items:center; gap:6px; min-height:44px;
                padding:0 var(--ha-space-3, 12px); border-radius:var(--ha-border-radius-pill, 999px);
                border:var(--ha-border-width,1px) solid var(--divider-color);
                background:none; color:var(--primary-text-color);
                font:inherit; font-size:var(--ha-font-size-s, 13px); cursor:pointer; }
       .pchip[aria-pressed="true"], .pchip[aria-checked="true"] { background:var(--primary-color);
                border-color:var(--primary-color); color:var(--text-primary-color); }
-      .pchip .dot { width:10px; height:10px; border-radius:50%; flex:none; border:1px solid rgba(0,0,0,.12); }
+      .pchip .dot { width:10px; height:10px; border-radius:50%; flex:none; border:1px solid var(--divider-color); }
       .pchips { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); margin-top:var(--ha-space-2, 8px); }
       .seg { display:flex; border:var(--ha-border-width,1px) solid var(--divider-color);
              border-radius:var(--ha-border-radius-pill, 999px); padding:2px; gap:2px; }
-      .seg button { flex:1; min-height:32px; border:0; border-radius:inherit;
+      .seg button { flex:1; min-height:44px; border:0; border-radius:inherit;
              background:none; color:var(--secondary-text-color); font:inherit;
              font-size:var(--ha-font-size-s, 13px); cursor:pointer; }
       .seg button[aria-selected="true"] { background:var(--primary-color); color:var(--text-primary-color); }
@@ -2435,7 +2753,7 @@ class Z2MPanel extends HTMLElement {
       .lt-hex { display:flex; justify-content:flex-end; padding-top:var(--ha-space-1, 4px);
                 font-family:var(--ha-font-family-code, monospace); font-size:var(--ha-font-size-s, 12px); }
       .lt-hex button.linklike { font-family:inherit; }
-      .lt-hexfield { width:96px; min-height:32px; font-family:var(--ha-font-family-code, monospace); text-align:right; }
+      .lt-hexfield { width:96px; min-height:44px; font-family:var(--ha-font-family-code, monospace); text-align:right; }
       .lt-err { padding:0 var(--ha-space-4, 16px) var(--ha-space-3, 12px);
                 color:var(--error-color); font-size:var(--ha-font-size-s, 13px); }
       .lt-err[hidden] { display:none; }
@@ -2506,7 +2824,7 @@ class Z2MPanel extends HTMLElement {
        * cannot measure: nothing here knows when a device will decide to join. */
       .pair-spin { flex:none; width:28px; height:28px; border-radius:50%;
                    border:3px solid var(--divider-color);
-                   border-top-color:var(--primary-color, #03a9f4);
+                   border-top-color:var(--primary-color);
                    animation:pairspin 1s linear infinite; }
       @keyframes pairspin { to { transform:rotate(360deg); } }
       @media (prefers-reduced-motion: reduce) {
@@ -2529,13 +2847,14 @@ class Z2MPanel extends HTMLElement {
       /* Stand-in for ha-dialog on a cold load, before HA's components arrive. It only
        * has to be honest and usable -- it is on screen for a moment. */
       .pairdlg { position:fixed; inset:0; z-index:9; display:grid; place-items:center; }
-      .pairdlg-scrim { position:absolute; inset:0; background:rgba(0,0,0,.32); }
+      .pairdlg-scrim { position:absolute; inset:0;
+                       background:color-mix(in srgb, var(--primary-text-color) 32%, transparent); }
       .pairdlg-sheet { position:relative; width:min(92vw, 33rem);
                        max-height:86vh; overflow:auto;
                        box-sizing:border-box; padding:var(--ha-space-5, 20px);
-                       background:var(--card-background-color, #fff);
+                       background:var(--card-background-color);
                        border-radius:var(--ha-border-radius-lg, 12px);
-                       box-shadow:0 8px 24px rgba(0,0,0,.28); }
+                       box-shadow:var(--ha-box-shadow-l, var(--ha-card-box-shadow, none)); }
       .pairdlg-head { display:flex; align-items:center; gap:var(--ha-space-3, 12px); }
       .pairdlg-head h2 { flex:1; margin:0;
                          font-size:var(--ha-font-size-xl, 20px);
@@ -2551,9 +2870,14 @@ class Z2MPanel extends HTMLElement {
        * safe-area padding hanging out of the scroller on a notched phone. */
       .container.mapview { padding:0; height:100%; box-sizing:border-box; }
       .stage { height:100%; min-height:360px; }
-      .logwrap { min-height:280px; overflow:auto;
-                 height:calc(100vh - 320px - var(--safe-area-inset-top, 0px));
-                 height:calc(100dvh - 320px - var(--safe-area-inset-top, 0px));
+      /* The log fills what the page has left: the container is the scroller's full
+       * height, the card takes all of it, and the log takes the card's remainder. No
+       * viewport arithmetic, so nothing here depends on how the insets are handled. */
+      .container.logsview { height:100%; box-sizing:border-box; display:flex;
+                            flex-direction:column; min-height:360px; }
+      .logcard { flex:1; min-height:0; display:flex; flex-direction:column; width:100%;
+                 box-sizing:border-box; }
+      .logwrap { flex:1; min-height:200px; overflow:auto;
                  border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
       .log { display:flex; gap:var(--ha-space-2, 8px); padding:var(--ha-space-1, 4px) var(--ha-space-4, 16px);
              font-family:var(--ha-font-family-code, monospace); font-size:var(--ha-font-size-s, 12px);
@@ -2568,17 +2892,18 @@ class Z2MPanel extends HTMLElement {
                  gap:var(--ha-space-2, 8px); box-sizing:border-box;
                  height:calc(var(--header-height, 56px) + var(--safe-area-inset-top, 0px));
                  padding:calc(var(--ha-space-2, 8px) + var(--safe-area-inset-top, 0px))
-                         var(--ha-space-3, 12px) var(--ha-space-2, 8px);
+                         calc(var(--ha-space-3, 12px) + var(--safe-area-inset-right, 0px))
+                         var(--ha-space-2, 8px) var(--ha-space-3, 12px);
                  background-color:var(--app-header-background-color, var(--primary-color));
                  color:var(--app-header-text-color, var(--primary-text-color));
                  border-bottom:var(--app-header-border-bottom, none); }
+      .toolbar.narrow { padding-left:calc(var(--ha-space-3, 12px) + var(--safe-area-inset-left, 0px)); }
       .toolbar ha-icon-button { color:var(--app-header-text-color, var(--primary-text-color)); }
       .maintitle { flex:1; min-width:0; margin-inline-start:var(--ha-space-2, 8px);
                    overflow-wrap:anywhere; font-size:var(--ha-font-size-xl, 20px);
                    font-weight:var(--ha-font-weight-normal, 400); line-height:var(--ha-line-height-normal, 1.4); }
       @media (max-width:600px) {
-        .container { padding:var(--ha-space-1, 4px) var(--ha-space-2, 8px)
-                     calc(var(--ha-space-12, 48px) + var(--safe-area-inset-bottom, 0px)); }
+        .container { padding:var(--ha-space-1, 4px) var(--ha-space-2, 8px) var(--ha-space-12, 48px); }
         /* Give the title the full width and let the actions take their own row,
            rather than squeezing a two-word heading into two lines. */
         .card-header { align-items:flex-start; flex-wrap:wrap; }
@@ -2592,8 +2917,6 @@ class Z2MPanel extends HTMLElement {
         .kv .k { flex:none; }
         .form-row { align-items:stretch; flex-direction:column; }
         input[type=text], input[type=number], select { max-width:none; width:100%; }
-        .logwrap { height:calc(100vh - 280px - var(--safe-area-inset-top, 0px));
-                   height:calc(100dvh - 280px - var(--safe-area-inset-top, 0px)); }
       }
     `;
   }
@@ -2607,6 +2930,10 @@ class Z2MPanel extends HTMLElement {
    * does not use is not this view's error.
    */
   _feedAlert() {
+    // While Home Assistant itself is unreachable every read fails for the same reason,
+    // and the reconnect notice already says it; a red alert per feed would only repeat
+    // it in worse words.
+    if (this._linkDown()) return '';
     const relevant = { info: true };
     // The dialog reads the inventory too: it is where the list of routers to join
     // through comes from.
@@ -2650,35 +2977,19 @@ class Z2MPanel extends HTMLElement {
   _render() {
     if (!this.shadowRoot) return;
 
-    // The companion apps enter sidebar panels with history.state.root set, which
-    // flips hass-subpage's header to a menu button (its render checks
-    // `this.mainPage || history.state?.root` before backPath). This page's
-    // contract is a back arrow to Settings from every entry point, so the root
-    // marker is stripped before the chrome renders. replaceState keeps the URL
-    // and the rest of the state untouched.
-    if (typeof history !== 'undefined' && history.state && history.state.root) {
-      try {
-        history.replaceState({ ...history.state, root: false }, '');
-      } catch (_) {
-        /* History API refusing replaceState (e.g. detached webview) must never
-         * block a render; the cost is a menu button, not a broken panel. */
-      }
-    }
-
     this._counts = this._countKey();
     const wide = this._view.name === 'devices' || this._view.name === 'bindsall';
     const body = `<div class="container${this._view.name === 'map' ? ' mapview' : ''}${
-      wide ? ' wide' : ''
-    }">
+      this._view.name === 'logs' ? ' logsview' : ''
+    }${wide ? ' wide' : ''}${this._hasFab() ? ' hasfab' : ''}">
         ${this._error ? `<ha-alert alert-type="error">${esc(this._error)}</ha-alert>` : ''}
+        ${this._linkBanner()}
         ${this._feedAlert()}
         ${this._bodyFor()}
-        ${this._fab()}
       </div>`;
 
-    const top = this._view.name === 'dashboard';
     const markup = `<style>${this._styles()}</style>${
-      this._has(CHROME) ? this._subpageChrome(body, top) : this._plainChrome(body, top)
+      this._has(CHROME) ? this._subpageChrome(body) : this._plainChrome(body)
     }`;
 
     // Pushes arrive on every retained bridge topic change, and per-device
@@ -2686,7 +2997,10 @@ class Z2MPanel extends HTMLElement {
     // screen. Rebuilding anyway would recreate HA's components, drop the scroll
     // position and steal the caret, so a render that would produce identical markup
     // is simply not performed.
-    if (markup === this._markup) return;
+    if (markup === this._markup) {
+      this._pendingScroll = null;
+      return;
+    }
     this._markup = markup;
 
     // The operator may be mid-word in the devices or settings search when a push
@@ -2708,8 +3022,17 @@ class Z2MPanel extends HTMLElement {
       }
     }
 
+    // Whatever scroll position was asked for (a Back arrival) or is current (a push
+    // changed what is shown): a page that rebuilds because a feed moved must not jump
+    // to the top.
+    const scroller = this._scroller();
+    const keep = this._pendingScroll !== null
+      ? this._pendingScroll
+      : scroller ? scroller.scrollTop : 0;
+    this._pendingScroll = null;
     this._ensureApp().innerHTML = markup;
     this._hydrate();
+    this._setScroll(keep);
     // _syncFw/_syncCoord also call _hydrate() after a scoped box patch, while
     // the device page's own settings boxes already hold real content -- forcing
     // a fresh sync there would blow the per-row memo away and repaint every row
@@ -2762,13 +3085,14 @@ class Z2MPanel extends HTMLElement {
   }
 
   /** HA's own page chrome: header, back arrow and refresh action. */
-  _subpageChrome(body, top) {
-    return `<hass-subpage id="page" header="${esc(this._title())}"${
-      top ? ' back-path="/config"' : ''
-    }${this._narrow ? ' narrow' : ''}>
+  _subpageChrome(body) {
+    return `<hass-subpage id="page" header="${esc(this._title())}" back-path="${esc(
+      this._parentPath(this._view)
+    )}"${this._narrow ? ' narrow' : ''}>
         <ha-icon-button id="reload" slot="toolbar-icon" data-act="refresh"
           data-path="${MDI.refresh}" data-label="Refresh"></ha-icon-button>
         ${body}
+        ${this._fab(true)}
       </hass-subpage>`;
   }
 
@@ -2777,15 +3101,18 @@ class Z2MPanel extends HTMLElement {
    * has not been fetched. The content and action hierarchy stay the same; only the
    * native page shell is temporarily unavailable.
    */
-  _plainChrome(body, top) {
-    return `<div class="toolbar">
-        <ha-icon-button id="back" data-act="${top ? 'backtop' : 'back'}" data-path="${MDI.back}"
+  _plainChrome(body) {
+    return `<div class="toolbar${this._narrow ? ' narrow' : ''}">
+        <ha-icon-button id="back" data-act="back" data-path="${MDI.back}"
           data-label="Back"></ha-icon-button>
         <div class="maintitle">${esc(this._title())}</div>
         <ha-icon-button id="reload" data-act="refresh" data-path="${MDI.refresh}"
           data-label="Refresh"></ha-icon-button>
       </div>
-      <div id="scroll">${body}</div>`;
+      <div id="scrollwrap"${this._narrow ? ' class="narrow"' : ''}>
+        <div id="scroll">${body}</div>
+        ${this._fab(false)}
+      </div>`;
   }
 
   _title() {
@@ -2822,12 +3149,21 @@ class Z2MPanel extends HTMLElement {
   /**
    * The floating action button for "Add device", hand-drawn because `ha-fab` is not
    * registered in the bundle this panel loads into (verified on 2026.8.3, same story
-   * as ha-textfield). Only where adding a device is the primary action; the container
-   * already reserves bottom padding, so it never covers the last row.
+   * as ha-textfield). Only where adding a device is the primary action.
+   *
+   * It is not `position:fixed`: inside hass-subpage it goes into the shell's own `fab`
+   * slot, which places it above the home indicator and beside the right inset; in the
+   * fallback chrome it is positioned against the scroller's wrapper. Either way it
+   * stays inside the panel's own box, whatever the container around the panel did.
+   * `.container.hasfab` reserves the room that keeps the last row clear of it.
    */
-  _fab() {
-    if (this._view.name !== 'dashboard' && this._view.name !== 'devices') return '';
-    return `<button class="fab" data-act="pair" aria-label="Add device">
+  _hasFab() {
+    return this._view.name === 'dashboard' || this._view.name === 'devices';
+  }
+
+  _fab(slotted) {
+    if (!this._hasFab()) return '';
+    return `<button class="fab"${slotted ? ' slot="fab"' : ''} data-act="pair" aria-label="Add device">
         ${icon(MDI.plus)}<span>Add device</span>
       </button>`;
   }
@@ -3440,11 +3776,12 @@ class Z2MPanel extends HTMLElement {
     const page = r.getElementById('page');
     if (page) {
       page.hass = this._hass;
-      // Sub-views step back through the panel's own view state. The top level
-      // matches HA's Z-Wave dashboard exactly: a back arrow to Settings via
-      // back-path, never a menu button, so the header reads the same from the
-      // sidebar, from Configure, and inside the companion apps.
-      page.backCallback = this._view.name === 'dashboard' ? undefined : () => this._back();
+      // The arrow is the same from every entry point: it runs `_back()`, which is also
+      // what the browser's Back does. `back-path` (set in the markup) keeps it an arrow
+      // -- without one HA shows the menu button when the app opened this page as a
+      // root entry -- and names the parent for open-in-new-tab. The callback wins
+      // over the path on every release this integration supports.
+      page.backCallback = () => this._back();
     }
 
     const q = r.getElementById('q');
@@ -3519,14 +3856,87 @@ class Z2MPanel extends HTMLElement {
     this._startTicker();
   }
 
+  /* ------------------------------------------------------------- navigation */
+
+  /**
+   * Back, from every entry point: the header arrow, the fallback chrome's arrow, the
+   * browser's Back, the iOS edge swipe and the Android back button.
+   *
+   * The last three never reach this method -- the browser pops the entry and
+   * `popstate` / HA's route echo apply the view -- so this one does the same thing a
+   * browser would. Going Back therefore never pushes: the history only ever shrinks.
+   * Home Assistant marks every entry it creates with `from` (the page it was opened
+   * from); an entry without one is the first in this tab, a deep link or a cold
+   * start, where Back has nowhere to go and the arrow must still lead somewhere:
+   * the logical parent, put in place of the current entry so the stack does not
+   * grow and a second Back does not undo the first.
+   */
   _back() {
-    if (this._view.name === 'device') this._go({ name: 'devices' });
-    else if (this._view.name === 'binds') this._go({ name: 'device', ieee: this._view.ieee });
-    else if (this._view.name === 'group') this._go({ name: 'groups' });
-    else this._go({ name: 'dashboard' });
+    if (this._pairing.open) {
+      this._closePairDialog();
+      return;
+    }
+    if (this._canGoBack()) {
+      history.back();
+      return;
+    }
+    const parent = this._parentOf(this._view);
+    if (parent) this._navigate(parent, true, { replace: true });
+    else this._haNavigate(INTEGRATION_PAGE, { replace: true });
+  }
+
+  /** Home Assistant's own rule (`canGoBack` in its navigate helper). */
+  _canGoBack() {
+    return typeof history !== 'undefined' && !!history.state && history.state.from !== undefined;
+  }
+
+  /**
+   * Where "up" is for a view: a device returns to the list it is in, its bindings to
+   * the device, the dashboard's sub-pages to the dashboard. The dashboard itself has
+   * no parent inside the panel; its parent is the integration page it is configured
+   * from, so it is `null` here.
+   */
+  _parentOf(view) {
+    switch (view.name) {
+      case 'dashboard':
+        return null;
+      case 'device':
+        return { name: 'devices' };
+      case 'binds':
+        return { name: 'device', ieee: view.ieee };
+      case 'group':
+        return { name: 'groups' };
+      default:
+        return { name: 'dashboard' };
+    }
+  }
+
+  /** The parent's URL, for the header arrow's `back-path` (also what a middle-click
+   * or "open in new tab" on the arrow opens). */
+  _parentPath(view) {
+    const parent = this._parentOf(view);
+    return parent ? this._viewPath(parent) : INTEGRATION_PAGE;
+  }
+
+  /**
+   * Leave a view that no longer has a reason to exist (the group or device that was
+   * just deleted). When the entry underneath already is the destination, step back
+   * onto it; otherwise replace this entry. Either way Back from the destination does
+   * not return to a page for something that is gone.
+   */
+  _leaveTo(view) {
+    const target = this._viewPath(view);
+    if (typeof history !== 'undefined' && history.state && history.state.from === target) {
+      history.back();
+      return;
+    }
+    this._navigate(view, true, { replace: true });
   }
 
   _go(view) {
+    // A second tap on the same row, or a route echo racing a tap, must not stack an
+    // identical entry.
+    if (this._viewsEqual(view, this._view)) return;
     this._navigate(view, true);
   }
 
@@ -3534,35 +3944,125 @@ class Z2MPanel extends HTMLElement {
    * Every panel-internal navigation funnels through here. `push` is false
    * only when the URL already says this -- Home Assistant's `route` setter or
    * a native `popstate` -- so the two never fight over the same history
-   * entry (§ routing).
+   * entry (§ routing). `replace` puts the new view in place of the current entry.
+   *
+   * The view changes first and the URL second, so the screen answers a tap at once;
+   * HA's route echo for the URL then finds the view already on screen and does nothing.
    */
-  _navigate(view, push) {
+  _navigate(view, push, { replace = false } = {}) {
+    // The dialog's own entry, if one is on top, is the one the new view replaces:
+    // leaving it behind would put a dead entry under the new page.
+    const ownsDialog = this._ownsDialogEntry();
+    if (push && !replace && !ownsDialog) this._rememberScroll();
     this._leave();
     this._view = view;
     this._filter = '';
     this._filterCaret = null;
     this._setFilter = '';
     this._setFilterCaret = null;
-    if (push) this._pushRoute(view);
+    if (push) this._pushRoute(view, replace || ownsDialog);
+    // A page reached by Back or Forward returns to where it was left; a new page
+    // starts at the top.
+    const saved = !push && history.state && history.state.z2mScroll;
+    this._pendingScroll = typeof saved === 'number' ? saved : 0;
     this._render();
-    // The scroller is the chrome's content region: hass-subpage's .content when
-    // the native shell is up, the fallback's #scroll otherwise. The host itself
-    // never scrolls (overflow:hidden), so resetting it would be a no-op.
-    const fallback = this.shadowRoot.getElementById('scroll');
-    if (fallback) fallback.scrollTop = 0;
-    const page = this.shadowRoot.getElementById('page');
-    const content = page && page.shadowRoot && page.shadowRoot.querySelector('.content');
-    if (content) content.scrollTop = 0;
   }
 
   /** Pushes a real history entry for `view`, so the browser's own Back walks
    * panel views one at a time instead of leaving the panel on the first press. */
-  _pushRoute(view) {
-    if (typeof history === 'undefined' || !history.pushState) return;
-    const path = this._routePath(view);
-    history.pushState(null, '', `/z2m${path ? `/${path}` : ''}`);
+  _pushRoute(view, replace = false) {
+    this._haNavigate(this._viewPath(view), { replace });
   }
 
+  /** The URL of a view, with the panel's prefix. */
+  _viewPath(view) {
+    const path = this._routePath(view);
+    return `${ROUTE_BASE}${path ? `/${path}` : ''}`;
+  }
+
+  /** The address bar's path and query, without the fragment. */
+  _currentPath() {
+    const loc = (typeof window !== 'undefined' && window.location) || {};
+    return `${loc.pathname || ROUTE_BASE}${loc.search || ''}`;
+  }
+
+  /**
+   * Navigate through Home Assistant's own router, so the history entry carries what
+   * HA's Back logic reads (`from`) and its route state updates the normal way.
+   *
+   * `ha-panel-custom` exposes the router's `navigate`; it is used when this panel
+   * lives inside one. Without it (a test, or a host that does not offer it) the same
+   * entry is made by hand: HA's own state shape, then the `location-changed` event
+   * its router listens for.
+   */
+  _haNavigate(path, { replace = false, data } = {}) {
+    const host = this.closest ? this.closest('ha-panel-custom') : null;
+    if (host && typeof host.navigate === 'function') {
+      Promise.resolve(host.navigate(path, { replace, data })).catch(() => {});
+      return;
+    }
+    navigateHa(path, { replace, data });
+  }
+
+  _ownsDialogEntry() {
+    return !!(this._pairing && this._pairing.open && this._pairing.historyPushed);
+  }
+
+  /** The history entry the pairing dialog pushed is still the current one but the
+   * dialog is not open: Forward or a reload landed on it. */
+  _onStaleDialogEntry() {
+    return (
+      typeof history !== 'undefined' &&
+      !!history.state &&
+      !!history.state[DIALOG_MARK] &&
+      !this._pairing.open
+    );
+  }
+
+  /* ------------------------------------------------------------------ scroll */
+
+  /** The chrome's content region: hass-subpage's .content when the native shell is
+   * up, the fallback's #scroll otherwise. The host itself never scrolls. */
+  _scroller() {
+    const r = this.shadowRoot;
+    if (!r) return null;
+    const fallback = r.getElementById('scroll');
+    if (fallback) return fallback;
+    const page = r.getElementById('page');
+    return (page && page.shadowRoot && page.shadowRoot.querySelector('.content')) || null;
+  }
+
+  /** Leaving a page by a forward navigation records where it was scrolled to, in
+   * the entry that is being left, so Back can return to it. The rest of the entry's
+   * state is Home Assistant's and is carried over untouched. */
+  _rememberScroll() {
+    const el = this._scroller();
+    if (!el || typeof history === 'undefined' || !history.replaceState) return;
+    try {
+      history.replaceState({ ...(history.state || {}), z2mScroll: el.scrollTop }, '');
+    } catch (_) {
+      /* a webview that refuses replaceState only loses the scroll position */
+    }
+  }
+
+  /**
+   * Scroll the content region. The native shell renders its scroller a moment after
+   * the element is created, and a list may still be filling, so a non-zero position
+   * is applied again once the shell has rendered and once more on the next frame.
+   */
+  _setScroll(top) {
+    const apply = () => {
+      const el = this._scroller();
+      if (el) el.scrollTop = top;
+    };
+    apply();
+    if (!top) return;
+    const page = this.shadowRoot.getElementById('page');
+    if (page && page.updateComplete && typeof page.updateComplete.then === 'function') {
+      page.updateComplete.then(apply).catch(() => {});
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+  }
 
   /** Tear down whatever the view being left had running. */
   _leave() {
@@ -3570,9 +4070,9 @@ class Z2MPanel extends HTMLElement {
     if (this._view.name === 'device') this._unsub('devstate');
     // The dialog floats above whatever view is beneath it, and navigating out
     // from under it would leave the network open with nothing on screen
-    // saying so. `_navigate` is about to push (or already answered) its own
-    // history entry for wherever this is going, so the dialog's own '#pair'
-    // entry is not this close's to pop -- see _closePairDialog.
+    // saying so. `_navigate` is about to put its own entry in place of the
+    // dialog's (see _ownsDialogEntry), so the dialog's close must not pop it --
+    // see _closePairDialog.
     if (this._pairing.open) this._closePairDialog(true);
     if (this._view.name === 'map') {
       this._unsub('map');
@@ -3715,10 +4215,22 @@ class Z2MPanel extends HTMLElement {
 
   _statusCard() {
     const s = this._summary || {};
-    const online = s.state === 'online';
+    const status = this._bridgeStatus();
+    const known = this._summary !== null;
     const offline = s.offline_count || 0;
     const c = s.coordinator || {};
     const rev = (c.meta && (c.meta.revision || c.meta.version)) || null;
+    // `Offline` is Zigbee2MQTT's own report. Home Assistant being unreachable, or no
+    // answer yet, is shown as what it is, never as an outage of the Zigbee network.
+    const head = {
+      online: ['success', MDI.check, 'Online'],
+      offline: ['error', MDI.alert, 'Offline'],
+      pending: [
+        'pending',
+        MDI.refresh,
+        this._linkDown() ? 'Reconnecting' : known ? 'Checking' : 'Waiting for Zigbee2MQTT',
+      ],
+    }[status];
     return `
       <ha-card class="content network-status">
         ${
@@ -3731,16 +4243,22 @@ class Z2MPanel extends HTMLElement {
         }
         <div class="card-content">
           <div class="heading">
-            <div class="icon ${online ? 'success' : 'error'}">
-              ${icon(online ? MDI.check : MDI.alert, '')}
+            <div class="icon ${head[0]}">
+              ${icon(head[1], '')}
             </div>
             <div class="details">
-              ${online ? 'Online' : 'Offline'}<br>
-              <small>${s.device_count || 0} device${(s.device_count || 0) === 1 ? '' : 's'}</small>
+              ${head[2]}
+              ${
+                known
+                  ? `<br><small>${s.device_count || 0} device${
+                      (s.device_count || 0) === 1 ? '' : 's'
+                    }</small>
               ${offline ? `<small class="offline">(${offline} offline)</small>` : ''}
               <br><small id="joinstate">${esc(this._joinText())}</small>
               ${rev ? `<br><small>Coordinator ${esc(c.type || '')} ${esc(String(rev))}</small>` : ''}
-              <br><small>Zigbee2MQTT ${esc(String(s.version || '?'))}</small>
+              ${s.version ? `<br><small>Zigbee2MQTT ${esc(String(s.version))}</small>` : ''}`
+                  : ''
+              }
             </div>
             <img class="logo" alt="Zigbee2MQTT" src="/api/panel_custom/z2m/brand-logo.png">
           </div>
@@ -3750,6 +4268,10 @@ class Z2MPanel extends HTMLElement {
 
   _networkCard() {
     const s = this._summary || {};
+    // Before the first answer there is no count to give, and "0 devices" would be a
+    // claim; the row says what it is until it can say how many.
+    const count = (n, one, many, none) =>
+      this._summary === null ? none : `${n || 0} ${(n || 0) === 1 ? one : many}`;
     const rows = [
       // The panel's own device list, not HA's device table: the Zigbee side of each
       // device -- rename, reconfigure, re-interview, remove, per-device settings --
@@ -3757,15 +4279,15 @@ class Z2MPanel extends HTMLElement {
       // wants it, so it does not need a row here.
       row({
         icon: MDI.devices,
-        headline: `${s.device_count || 0} device${(s.device_count || 0) === 1 ? '' : 's'}`,
+        headline: count(s.device_count, 'device', 'devices', 'Devices'),
         text: s.offline_count
-          ? `${s.offline_count} offline \u00b7 rename, settings, firmware and removal`
-          : 'Rename, settings, firmware and removal',
+          ? `${s.offline_count} offline \u00b7 settings and firmware`
+          : 'Settings, firmware and removal',
         go: 'devices',
       }),
       row({
         icon: MDI.groups,
-        headline: `${s.group_count || 0} group${(s.group_count || 0) === 1 ? '' : 's'}`,
+        headline: count(s.group_count, 'group', 'groups', 'Groups'),
         go: 'groups',
       }),
     ].join('');
@@ -3791,32 +4313,37 @@ class Z2MPanel extends HTMLElement {
     const cap = this._devices.filter((d) => d.update_entity);
     const avail = cap.filter((d) => (this._fw(d) || {}).available).length;
     const unassessed = cap.filter((d) => !(this._fw(d) || {}).assessed).length;
-    const fwText = avail
-      ? `${avail} update${avail === 1 ? '' : 's'} available`
-      : unassessed
-        ? `${unassessed} of ${cap.length} not assessed yet`
-        : `${cap.length} devices, all up to date`;
+    const fwText = !cap.length
+      ? // Nothing to count yet (or nothing that can update): "0 devices, all up to date"
+        // would be a claim about a list that has not arrived.
+        this._devices.length
+        ? 'No device offers firmware updates'
+        : 'Check for firmware updates'
+      : avail
+        ? `${avail} update${avail === 1 ? '' : 's'} available`
+        : unassessed
+          ? `${unassessed} of ${cap.length} not assessed yet`
+          : `${cap.length} devices, all up to date`;
 
     return card(
       list(
         row({
           icon: MDI.options,
             headline: 'Options',
-            text: `Log level, permit join and restart${
-              s.log_level ? ` \u00b7 now ${esc(s.log_level)}` : ''
-            }`,
+            // One line on a phone: the list row clips what does not fit.
+            text: `Permit join, logging, restart${s.log_level ? ` \u00b7 ${esc(s.log_level)}` : ''}`,
             go: 'options',
           }) +
           row({
             icon: MDI.link,
             headline: 'Bindings',
-            text: 'Which devices control each other directly, radio to radio',
+            text: 'Direct device-to-device control',
             go: 'bindsall',
           }) +
           row({
             icon: MDI.diagnostics,
             headline: 'Diagnostics',
-            text: 'Mesh health, coordinator status and channel energy scan',
+            text: 'Mesh, coordinator, energy scan',
             go: 'diagnostics',
           }) +
           row({
@@ -3833,7 +4360,7 @@ class Z2MPanel extends HTMLElement {
           row({
             icon: MDI.info,
             headline: 'Network information',
-            text: 'Coordinator, channel, PAN ID and adapter',
+            text: 'Coordinator, channel and PAN ID',
             go: 'network',
           })
       )
@@ -3874,6 +4401,11 @@ class Z2MPanel extends HTMLElement {
    * running `_render()`, which is what used to steal the caret on every keystroke.
    */
   _devRowsHtml(matches) {
+    if (!this._devices.length && !this._filter) {
+      return this._feedPending('devices')
+        ? `<div class="empty">Loading devices\u2026</div>`
+        : `<div class="empty">No devices yet. Add one with the Add device button.</div>`;
+    }
     if (!matches.length) {
       return `<div class="empty">No devices match &ldquo;${esc(this._filter)}&rdquo;.
           <div class="actions"><ha-button appearance="plain" size="s"
@@ -4004,7 +4536,13 @@ class Z2MPanel extends HTMLElement {
 
   _deviceView(ieee) {
     const d = this._dev(ieee);
-    if (!d) return `<div class="empty">Device not found.</div>`;
+    if (!d) {
+      if (this._feedPending('devices')) return `<div class="empty">Loading\u2026</div>`;
+      return `<div class="empty">Device not found.
+          <div class="actions"><ha-button appearance="plain" size="s"
+            data-go="devices">Back to devices</ha-button></div>
+        </div>`;
+    }
 
     const live = this._liveEntities(ieee);
     const offline = d.availability === 'offline';
@@ -6688,7 +7226,10 @@ class Z2MPanel extends HTMLElement {
   _groupView(id) {
     const g = this._group(id);
     if (!g) {
-      return `<ha-card class="nav-card"><div class="empty">This group no longer exists.</div></ha-card>`;
+      const text = this._feedPending('groups') ? 'Loading\u2026' : 'This group no longer exists.';
+      return `<ha-card class="nav-card"><div class="empty">${text}
+          ${this._feedPending('groups') ? '' : `<div class="actions"><ha-button appearance="plain" size="s"
+            data-go="groups">Back to groups</ha-button></div>`}</div></ha-card>`;
     }
 
     const members = g.members || [];
@@ -7172,15 +7713,14 @@ class Z2MPanel extends HTMLElement {
     this._paintPairDialog();
     if (d.native) d.el.open = true;
     this._startTicker();
-    // A Back press while the dialog is open closes the dialog instead of
-    // leaving the panel view underneath it (§ routing): this entry exists
-    // only to be popped, either by that press or by the dialog's own close
-    // affordances.
-    if (typeof history !== 'undefined' && history.pushState) {
-      const path = this._locationSubpath();
-      history.pushState(null, '', `/z2m${path ? `/${path}` : ''}#pair`);
-      p.historyPushed = true;
-    }
+    // A Back press while the dialog is open closes the dialog instead of leaving the
+    // panel view underneath it (§ routing). The entry is Home Assistant's own kind
+    // (`from` and all, pushed through its router) carrying a marker of ours; it is
+    // deliberately NOT the `dialog` key HA's dialog manager owns, which would make
+    // HA's `navigate()` stall for half a second waiting for a dialog it cannot close.
+    // It exists only to be popped, by that press or by the dialog's own close.
+    this._haNavigate(this._currentPath(), { data: { [DIALOG_MARK]: 'pair' } });
+    p.historyPushed = true;
     // Watching starts immediately; the radio waits for Start.
     await this._openPairing();
   }
@@ -7190,7 +7730,7 @@ class Z2MPanel extends HTMLElement {
    *
    * Closing is the same event however it arrives -- the button, Escape, the
    * scrim, navigating away, or the operator's own Back press -- so all of
-   * them land here. Only the first four owe the '#pair' history entry a pop:
+   * them land here. Only the first four owe the dialog's history entry a pop:
    * a Back-driven close (`skipHistoryPop`) already consumed it by definition,
    * and popping it here too would walk one entry too far.
    */
@@ -9069,7 +9609,7 @@ class Z2MPanel extends HTMLElement {
     const levelChoices = ['all'].concat(LOG_LEVELS).map((l) => ({ value: l, label: l }));
     const levels = selectItems(levelChoices);
     return (
-      `<ha-card class="nav-card">
+      `<ha-card class="nav-card logcard">
         <div class="search">
           ${icon(MDI.logs, '')}
           <div class="grow">Minimum level</div>
@@ -9448,10 +9988,17 @@ class Z2MPanel extends HTMLElement {
     }
   }
 
-  /** Navigate with Home Assistant's own router rather than a bare link. */
+  /**
+   * Open one of Home Assistant's own pages (the device page, here) through its router.
+   *
+   * When the pairing dialog's history entry is on top, the page takes that entry's
+   * place: Back from it then lands on the view the dialog was opened over, not on a
+   * dead dialog entry that would close nothing.
+   */
   _openHaDevice(deviceId) {
-    history.pushState(null, '', `/config/devices/device/${deviceId}`);
-    window.dispatchEvent(new CustomEvent('location-changed', { detail: { replace: false } }));
+    const replace = this._ownsDialogEntry();
+    if (replace) this._pairing.historyPushed = false;
+    this._haNavigate(`/config/devices/device/${deviceId}`, { replace });
   }
 
   async _dispatch(act, el) {
@@ -9469,16 +10016,10 @@ class Z2MPanel extends HTMLElement {
       case 'devsearchclear':
         return this._clearDeviceSearch();
 
-      // Only reachable from the fallback chrome; hass-subpage owns its own back arrow.
+      // The header arrow of the fallback chrome. hass-subpage's own arrow reaches the
+      // same `_back()` through backCallback, so both behave identically.
       case 'back':
         return this._back();
-
-      // Top-level back leaves the panel for Settings, the same target as the
-      // Z-Wave dashboard's back arrow.
-      case 'backtop':
-        history.pushState(null, '', '/config');
-        window.dispatchEvent(new CustomEvent('location-changed', { detail: { replace: false } }));
-        return undefined;
 
       case 'map':
         return this._go({ name: 'map' });
@@ -9566,7 +10107,7 @@ class Z2MPanel extends HTMLElement {
         )
           return undefined;
         return this._groupWrite('z2m/group/remove', { group, force }, () =>
-          this._go({ name: 'groups' })
+          this._leaveTo({ name: 'groups' })
         );
       }
 
@@ -9802,7 +10343,12 @@ class Z2MPanel extends HTMLElement {
         const force = confirm(
           'Device unreachable? OK = force removal (needs a factory reset before it can pair again).'
         );
-        return this._act('z2m/device/remove', { device, force });
+        // The device is gone: leave its page for the list rather than stay on a
+        // "Device not found" for something that no longer exists.
+        if (await this._act('z2m/device/remove', { device, force })) {
+          this._leaveTo({ name: 'devices' });
+        }
+        return undefined;
       }
 
       case 'rename': {
@@ -9819,16 +10365,19 @@ class Z2MPanel extends HTMLElement {
     }
   }
 
+  /** Sends one command. Answers whether Zigbee2MQTT accepted it. */
   async _act(type, extra = {}) {
-    if (this._busy) return;
+    if (this._busy) return false;
     this._busy = true;
     try {
       await this._call(type, extra);
       // Z2M answers by republishing its retained topics; give it a beat.
       setTimeout(() => this._refresh(), 1200);
+      return true;
     } catch (err) {
       this._error = (err && (err.message || err.code)) || 'Request failed';
       this._render();
+      return false;
     } finally {
       this._busy = false;
     }

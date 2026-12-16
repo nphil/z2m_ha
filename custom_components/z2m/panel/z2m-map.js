@@ -1282,12 +1282,12 @@ class Z2MNetworkMap extends HTMLElement {
         .hud.tl { right:8px; flex-wrap:wrap; }
         .hud.tr { top:auto; bottom:8px; right:8px; }
         input.search { width:100%; min-width:96px; }
-        button.tool { width:40px; height:40px; }
+        button.tool { width:44px; height:44px; }
         .legend { display:none; }
         .detail { left:8px; right:8px; top:auto; bottom:0;
                   width:auto; max-height:52%;
                   border-bottom-left-radius:0; border-bottom-right-radius:0;
-                  padding-bottom:calc(10px + var(--safe-area-inset-bottom, 0px));
+                  padding-bottom:10px;
                   touch-action:pan-y; }
       }
     `;
@@ -2046,10 +2046,16 @@ class Z2MNetworkMap extends HTMLElement {
     else this._cullLabels();
   }
 
-  /** Navigate with Home Assistant's own router rather than a bare link. */
+  /**
+   * Navigate with Home Assistant's own router rather than a bare link. The entry
+   * carries `from`, the page it was opened from: that is what Home Assistant's own
+   * Back arrow reads to decide between "back" and "up", so without it Back from the
+   * device page would skip the map. (This file is also a Lovelace card and loads on
+   * its own, so the helper is not shared with the panel.)
+   */
   _openDevice(deviceId) {
     if (!deviceId) return;
-    history.pushState(null, '', `/config/devices/device/${deviceId}`);
+    history.pushState({ from: window.location.pathname }, '', `/config/devices/device/${deviceId}`);
     window.dispatchEvent(new CustomEvent('location-changed', { detail: { replace: false } }));
   }
 
