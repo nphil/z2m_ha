@@ -35,8 +35,10 @@ jobs:
       - run: node --check custom_components/z2m/panel/z2m-panel.js
       - run: node --check custom_components/z2m/panel/z2m-map.js
       - run: node --check custom_components/z2m/z2m_ha_lqi.js
+      - run: node --check custom_components/z2m/z2m_ha_timing.js
       - run: node tests/render.test.mjs
       - run: node tests/map.test.mjs
+      - run: node tests/timing.test.mjs
 
   naming:
     name: naming tests
