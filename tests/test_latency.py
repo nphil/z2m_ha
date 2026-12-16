@@ -66,6 +66,7 @@ CAPS = {
     "attempts": True,
     "radio_clock": True,
     "routes": True,
+    "hops": True,
     "probe": True,
 }
 
@@ -115,6 +116,25 @@ def route(relays, hops=1, changes=0, discoveries=0, at=NOON * 1000) -> dict:
         "changes": changes,
         "discoveries": discoveries,
         "at": at,
+    }
+
+
+def rx_hops(
+    dist: dict[int, int],
+    via: dict[str, int] | None = None,
+    *,
+    assumed: bool = False,
+) -> dict:
+    """An `rx` block that carries hop counts; every frame direct unless `via` says otherwise."""
+    heard = sum(dist.values())
+    return {
+        "n": heard,
+        "lqi": 120,
+        "transport": None,
+        "proc": None,
+        "hops": {str(k): v for k, v in dist.items()},
+        "hops_assumed": assumed,
+        "via": {"self": heard} if via is None else via,
     }
 
 
@@ -255,6 +275,26 @@ def test_over_the_last_bound_the_exact_maximum_is_the_only_upper_end() -> None:
             {"rx": {"n": 9, "lqi": 120, "transport": None, "proc": hist({7: 4}, 150.0)}},
             [],
         ),
+        # Distance: the most common hop count, over enough frames
+        ("far at the line", {"rx": rx_hops({4: 10})}, ["far"]),
+        ("far, one frame short", {"rx": rx_hops({4: 9})}, []),
+        ("three hops is not far", {"rx": rx_hops({3: 50})}, []),
+        ("far is the usual distance, not the worst", {"rx": rx_hops({3: 8, 4: 7, 6: 1})}, []),
+        ("far when most frames are far", {"rx": rx_hops({4: 8, 3: 7})}, ["far"]),
+        # Path: no single last relay carries 70 % of at least 20 frames
+        ("path varies under 70 %", {"rx": rx_hops({2: 20}, {RELAY: 13, FAR: 7})}, ["path_varies"]),
+        ("exactly 70 % is a steady path", {"rx": rx_hops({2: 20}, {RELAY: 14, FAR: 6})}, []),
+        ("too few frames to say the path varies", {"rx": rx_hops({2: 19}, {RELAY: 12, FAR: 7})}, []),
+        (
+            "direct is a path too",
+            {"rx": rx_hops({1: 10, 2: 10}, {"self": 10, RELAY: 10})},
+            ["path_varies"],
+        ),
+        (
+            "far and varying are both said, varying first",
+            {"rx": rx_hops({4: 20}, {RELAY: 10, FAR: 10})},
+            ["path_varies", "far"],
+        ),
         # Several at once, listed most important first
         (
             "slow, unreliable and unstable together",
@@ -321,6 +361,210 @@ def test_a_relay_that_is_only_worth_watching_does_not_condemn_what_is_behind_it(
     assert devices[FAR]["flags"] == ["watch"]
     assert devices[PLUG]["flags"] == []
     assert devices[PLUG]["via"] is None
+
+
+# ------------------------------------------------------------- hops and last relay
+
+
+def test_hops_are_summarised_as_typical_min_max_and_the_whole_spread(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    view = plug_view(engine, clock, {"rx": rx_hops({1: 2, 2: 7, 3: 4}, {"self": 2, RELAY: 11})})
+
+    assert view["rx"]["hops"] == {
+        "typical": 2,
+        "min": 1,
+        "max": 3,
+        "dist": {"1": 2, "2": 7, "3": 4},
+        "assumed": False,
+    }
+    assert view["rx"]["last_hop"] == [
+        {"ieee": RELAY, "share": 0.846, "n": 11},
+        {"ieee": None, "share": 0.154, "n": 2},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dist", "typical"),
+    [({1: 5, 3: 5}, 1), ({3: 5, 2: 5, 4: 1}, 2), ({4: 6, 2: 5}, 4)],
+)
+def test_typical_is_the_most_common_hop_count_and_the_smaller_one_on_a_tie(
+    engine: Z2MLatency, clock: Clock, dist: dict[int, int], typical: int
+) -> None:
+    view = plug_view(engine, clock, {"rx": rx_hops(dist)})
+
+    assert view["rx"]["hops"]["typical"] == typical
+
+
+def test_last_relays_are_listed_largest_share_first_with_direct_first_on_a_tie(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    via = {"self": 4, RELAY: 4, FAR: 5, "unknown": 1}
+    view = plug_view(engine, clock, {"rx": rx_hops({1: 4, 2: 10}, via)})
+
+    assert [(e["ieee"], e["n"]) for e in view["rx"]["last_hop"]] == [
+        (FAR, 5),
+        (None, 4),
+        (RELAY, 4),
+        ("unknown", 1),
+    ]
+    assert sum(e["share"] for e in view["rx"]["last_hop"]) == pytest.approx(1.0, abs=0.01)
+
+
+def test_hop_counts_add_up_across_windows_hours_and_days(engine: Z2MLatency, clock: Clock) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rx": rx_hops({1: 3, 2: 2}, {"self": 3, RELAY: 2})}}))
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"rx": rx_hops({2: 4, 3: 1}, {RELAY: 4, FAR: 1})}}))
+
+    for span in ("1h", "24h", "7d", "14d"):
+        rx = engine.report(span, now=clock.now)["devices"][PLUG]["rx"]
+        assert rx["n"] == 10, span
+        assert rx["hops"]["dist"] == {"1": 3, "2": 6, "3": 1}, span
+        assert {e["ieee"]: e["n"] for e in rx["last_hop"]} == {None: 3, RELAY: 6, FAR: 1}, span
+
+
+def test_a_guessed_initial_radius_marks_the_hops_assumed_for_as_long_as_that_window_counts(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rx": rx_hops({2: 3}, {RELAY: 3}, assumed=True)}}))
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"rx": rx_hops({1: 3})}}))
+
+    assert engine.report("1h", now=clock.now)["devices"][PLUG]["rx"]["hops"]["assumed"] is True
+    # An hour later only the exact window is left in the one-hour view.
+    later = engine.report("1h", now=NOON + 3600 + 30)["devices"][PLUG]["rx"]["hops"]
+    assert later["assumed"] is False
+    assert later["dist"] == {"1": 3}
+
+
+def test_a_window_from_an_extension_that_cannot_read_hops_has_none_and_flags_nothing(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    win = window(NOON, {PLUG: {"rx": {"n": 30, "lqi": 100, "transport": None, "proc": None}}})
+    win["caps"] = {**CAPS, "hops": False}
+    deliver(engine, clock, win)
+
+    report = engine.report("24h", now=clock.now)
+
+    assert report["caps"]["hops"] is False
+    assert report["devices"][PLUG]["rx"]["n"] == 30
+    assert report["devices"][PLUG]["rx"]["hops"] is None
+    assert report["devices"][PLUG]["rx"]["last_hop"] is None
+    assert report["devices"][PLUG]["flags"] == []
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    [
+        {"hops": {"x": 3, "0": 2, "99": 1, "2": -1, "3": True, "4": 2.5}, "hops_assumed": "yes", "via": {"": 1, "a": True, "b": 0}},
+        {"hops": [1, 2], "via": "text"},
+        {"hops": 7, "hops_assumed": True, "via": None},
+    ],
+)
+def test_garbage_in_the_hop_fields_is_ignored_and_the_rest_of_the_window_is_kept(
+    engine: Z2MLatency, clock: Clock, garbage: dict
+) -> None:
+    view = plug_view(engine, clock, {"rx": {"n": 3, "lqi": 100, "transport": None, "proc": None, **garbage}})
+
+    assert view["rx"]["n"] == 3
+    assert view["rx"]["hops"] is None
+    assert view["rx"]["last_hop"] is None
+
+
+def test_a_window_naming_a_flood_of_relays_keeps_the_busiest_and_loses_no_frame(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    flood = {f"0x00158d00000010{i:02d}": 1 for i in range(30)}
+    flood[RELAY] = 9
+    view = plug_view(engine, clock, {"rx": rx_hops({2: 44}, {"self": 5, **flood})})
+
+    last = view["rx"]["last_hop"]
+    assert len(last) <= 16
+    assert sum(e["n"] for e in last) == 44
+    named = {e["ieee"]: e["n"] for e in last}
+    assert named[RELAY] == 9, "the busiest relay is kept by name"
+    assert named[None] == 5
+    assert named["unknown"] > 0, "the quietest were folded into unknown"
+
+
+def test_a_device_whose_frames_mostly_come_through_a_bad_relay_is_flagged_without_a_route_record(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    quiet = rt({1: 5}, 10.0)
+    deliver(
+        engine,
+        clock,
+        window(
+            NOON,
+            {
+                RELAY: {"rt": rt({1: 2}, 10.0, fail=2)},
+                # Half of the frames through it: at the line.
+                PLUG: {"rt": quiet, "rx": rx_hops({1: 5, 2: 5}, {"self": 5, RELAY: 5})},
+                # Four in ten: not enough to blame it.
+                LEAF: {"rt": quiet, "rx": rx_hops({1: 6, 2: 4}, {"self": 6, RELAY: 4})},
+                # Mostly through a healthy relay.
+                SENSOR: {"rt": quiet, "rx": rx_hops({2: 10}, {LEAF: 10})},
+            },
+        ),
+    )
+
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[PLUG]["flags"] == ["slow_route"]
+    assert devices[PLUG]["via"] == RELAY
+    assert devices[LEAF]["flags"] == []
+    assert devices[LEAF]["via"] is None
+    assert devices[SENSOR]["flags"] == []
+
+
+def test_the_route_record_is_looked_at_first_and_the_last_relay_adds_to_it(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    quiet = rt({1: 5}, 10.0)
+    deliver(
+        engine,
+        clock,
+        window(
+            NOON,
+            {
+                RELAY: {"rt": rt({1: 2}, 10.0, fail=2)},
+                FAR: {"rt": rt({10: 5}, 500.0)},
+                # The route record names the failing relay; the frames came through a healthy one.
+                PLUG: {"rt": quiet, "route": route([RELAY], hops=2), "rx": rx_hops({2: 10}, {LEAF: 10})},
+                # Both name a bad relay: the route record's is the one given.
+                SENSOR: {"rt": quiet, "route": route([FAR], hops=2), "rx": rx_hops({2: 10}, {RELAY: 10})},
+                # The route record is healthy but the frames really came through the failing relay.
+                LEAF: {"rt": quiet, "route": route([PLUG], hops=2), "rx": rx_hops({2: 10}, {RELAY: 10})},
+            },
+        ),
+    )
+
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[PLUG]["via"] == RELAY
+    assert devices[SENSOR]["via"] == FAR
+    assert devices[LEAF]["via"] == RELAY
+    assert all(devices[d]["flags"] == ["slow_route"] for d in (PLUG, SENSOR, LEAF))
+
+
+def test_a_relay_we_cannot_name_or_the_device_itself_never_condemns_anything(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(
+        engine,
+        clock,
+        window(
+            NOON,
+            {
+                # Failing itself, and every one of its frames is direct.
+                RELAY: {"rt": rt({1: 2}, 10.0, fail=2), "rx": rx_hops({1: 10})},
+                PLUG: {"rt": rt({1: 5}, 10.0), "rx": rx_hops({2: 10}, {"unknown": 10})},
+            },
+        ),
+    )
+
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[RELAY]["flags"] == ["failing"]
+    assert devices[PLUG]["flags"] == []
 
 
 def test_the_percentiles_and_counts_a_device_is_given_are_the_merged_ones(
@@ -683,6 +927,61 @@ async def test_hourly_and_daily_history_survive_a_restart_but_the_minute_ring_do
     assert len(reloaded.hourly) == 1
 
 
+async def test_hop_counts_survive_a_restart_and_merge_into_the_restored_hour(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rx": rx_hops({2: 5, 4: 12}, {RELAY: 17}, assumed=True)}}))
+    await engine.async_flush()
+
+    reloaded = Z2MLatency(hass, BASE, lambda: DEVICES)
+    reloaded._time = clock
+    await reloaded.async_load()
+
+    view = reloaded.report("24h", now=clock.now)["devices"][PLUG]
+    assert view["rx"]["hops"] == {
+        "typical": 4,
+        "min": 2,
+        "max": 4,
+        "dist": {"2": 5, "4": 12},
+        "assumed": True,
+    }
+    assert view["flags"] == ["far"]
+
+    deliver(reloaded, clock, window(NOON + 60, {PLUG: {"rx": rx_hops({4: 3}, {RELAY: 3})}}, boot="boot-2"))
+    again = reloaded.report("24h", now=clock.now)["devices"][PLUG]["rx"]
+    assert again["hops"]["dist"] == {"2": 5, "4": 15}
+    assert again["last_hop"] == [{"ieee": RELAY, "share": 1.0, "n": 20}]
+    assert len(reloaded.hourly) == 1
+
+
+async def test_history_saved_before_hops_existed_still_loads_and_takes_new_data(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rx": rx_hops({2: 5}, {RELAY: 5})}}))
+    await engine.async_flush()
+    saved = hass_storage["z2m.latency"]["data"]
+    for tier in ("hourly", "daily"):
+        for bucket in saved[tier].values():
+            for key in ("hops", "assumed", "via"):
+                del bucket["dev"][PLUG]["rx"][key]
+
+    reloaded = Z2MLatency(hass, BASE, lambda: DEVICES)
+    reloaded._time = clock
+    await reloaded.async_load()
+
+    old = reloaded.report("24h", now=clock.now)["devices"][PLUG]["rx"]
+    assert old["n"] == 5
+    assert old["hops"] is None
+    assert old["last_hop"] is None
+
+    deliver(reloaded, clock, window(NOON + 60, {PLUG: {"rx": rx_hops({3: 4}, {RELAY: 4})}}, boot="boot-2"))
+    new = reloaded.report("24h", now=clock.now)["devices"][PLUG]["rx"]
+    assert new["n"] == 9
+    assert new["hops"]["dist"] == {"3": 4}
+    assert new["hops"]["assumed"] is False
+    assert new["last_hop"] == [{"ieee": RELAY, "share": 1.0, "n": 4}]
+
+
 async def test_history_older_than_the_retention_is_dropped_when_it_is_loaded(
     hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
 ) -> None:
@@ -876,6 +1175,23 @@ async def test_one_device_can_be_asked_for_by_name_and_an_unknown_one_is_a_clean
     assert unknown["success"] is False
     assert unknown["error"]["code"] == "z2m_error"
     assert "Nobody" in unknown["error"]["message"]
+
+
+async def test_hops_and_the_last_relay_reach_the_card_in_both_commands(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    now = latency_of(hass, loaded)._time()
+    fire_window(hass, window(now - 5, {PLUG: {"rx": rx_hops({1: 2, 2: 18}, {"self": 2, RELAY: 18})}}))
+    await settle()
+
+    everything = (await ask(client, 1, {"type": "z2m/latency", "window": "1h"}))["result"]
+    one = (await ask(client, 2, {"type": "z2m/latency/device", "device": "Kitchen plug", "window": "1h"}))["result"]
+
+    assert everything["caps"]["hops"] is True
+    assert everything["devices"][PLUG]["rx"]["hops"]["typical"] == 2
+    assert one["rx"]["last_hop"][0] == {"ieee": RELAY, "share": 0.9, "n": 18}
+    assert one["rx"] == everything["devices"][PLUG]["rx"]
 
 
 async def test_a_device_removed_from_the_network_disappears_from_the_answer(

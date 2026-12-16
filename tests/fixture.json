@@ -736,14 +736,14 @@
           "flags": ["slow", "unreliable"],
           "via": null,
           "rt": {"n": 40, "fail": 4, "attempts": 44, "ok_pct": 90.9, "p50": 480, "p95": 2100, "max": 3200, "last": 500, "retried": 3, "probes": 12, "errors": {"timeout": 4}, "queue_max": 2},
-          "rx": {"n": 900, "lqi": 143, "radio_to_z2m_ms": {"p50": 6, "p95": 20, "max": 45}, "z2m_proc_ms": {"p50": 4, "p95": 9, "max": 30}},
+          "rx": {"n": 900, "lqi": 143, "radio_to_z2m_ms": {"p50": 6, "p95": 20, "max": 45}, "z2m_proc_ms": {"p50": 4, "p95": 9, "max": 30}, "hops": {"typical": 1, "min": 1, "max": 1, "dist": {"1": 900}, "assumed": false}, "last_hop": [{"ieee": null, "share": 1, "n": 900}]},
           "route": {"relays": [], "hops": 1, "changes": 0, "discoveries": 0}
         },
         "0x0000000000000005": {
-          "flags": ["watch"],
-          "via": null,
+          "flags": ["watch", "slow_route"],
+          "via": "0x0000000000000001",
           "rt": {"n": 30, "fail": 0, "attempts": 30, "ok_pct": 100, "p50": 150, "p95": 600, "max": 900, "last": 140, "retried": 0, "probes": 10, "errors": {}, "queue_max": 1},
-          "rx": {"n": 200, "lqi": 201, "radio_to_z2m_ms": {"p50": 5, "p95": 15, "max": 30}, "z2m_proc_ms": {"p50": 3, "p95": 8, "max": 20}},
+          "rx": {"n": 200, "lqi": 201, "radio_to_z2m_ms": {"p50": 5, "p95": 15, "max": 30}, "z2m_proc_ms": {"p50": 3, "p95": 8, "max": 20}, "hops": {"typical": 2, "min": 2, "max": 2, "dist": {"2": 200}, "assumed": false}, "last_hop": [{"ieee": "0x0000000000000001", "share": 1, "n": 200}]},
           "route": {"relays": [], "hops": 1, "changes": 0, "discoveries": 0}
         },
         "0x0000000000000002": {
@@ -754,10 +754,10 @@
           "route": {"relays": ["0x0000000000000001", "0x0000000000000005"], "hops": 3, "changes": 0, "discoveries": 0}
         },
         "0x0000000000000004": {
-          "flags": ["route_unstable", "held_back", "slow_route"],
+          "flags": ["route_unstable", "held_back", "slow_route", "far", "path_varies"],
           "via": "0x0000000000000005",
           "rt": null,
-          "rx": {"n": 20, "lqi": 60, "radio_to_z2m_ms": {"p50": 9, "p95": 30, "max": 60}, "z2m_proc_ms": {"p50": 1500, "p95": 1600, "max": 1700}},
+          "rx": {"n": 20, "lqi": 60, "radio_to_z2m_ms": {"p50": 9, "p95": 30, "max": 60}, "z2m_proc_ms": {"p50": 1500, "p95": 1600, "max": 1700}, "hops": {"typical": 4, "min": 2, "max": 4, "dist": {"2": 8, "4": 12}, "assumed": false}, "last_hop": [{"ieee": "0x0000000000000005", "share": 0.55, "n": 11}, {"ieee": "0x0000000000000001", "share": 0.45, "n": 9}]},
           "route": {"relays": ["0x0000000000000005"], "hops": 2, "changes": 5, "discoveries": 6}
         }
       }

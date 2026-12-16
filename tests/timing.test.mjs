@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import Timing, { BOUNDS, RadioClock, bucketIndex, classifyError } from "../custom_components/z2m/z2m_ha_timing.js";
+import Timing, { BOUNDS, RadioClock, UnpiReader, bucketIndex, classifyError } from "../custom_components/z2m/z2m_ha_timing.js";
 
 const unhandled = [];
 process.on("unhandledRejection", (reason) => unhandled.push(reason));
@@ -181,11 +181,59 @@ const IEEE = {
     bulb: "0x00158d00000000d4",
 };
 
+/** One UNPI frame: 0xFE, length, cmd0, cmd1, data, checksum (XOR of everything after the 0xFE). */
+function unpi(cmd0, cmd1, data) {
+    const frame = Buffer.alloc(data.length + 5);
+    frame[0] = 0xfe;
+    frame[1] = data.length;
+    frame[2] = cmd0;
+    frame[3] = cmd1;
+    Buffer.from(data).copy(frame, 4);
+    let fcs = 0;
+    for (let i = 1; i < frame.length - 1; i++) fcs ^= frame[i];
+    frame[frame.length - 1] = fcs;
+    return frame;
+}
+
+/**
+ * AF_INCOMING_MSG as this firmware sends it: the usual fields, then `trailer` extra
+ * bytes after the payload (3 = macsrc uint16 LE + radius; any other count is
+ * written as zeros, which is what a firmware with another layout would look like).
+ */
+function incomingFrame({ nwk, ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], cluster = 6, macsrc = nwk, radius = 30, broadcast = 0, trailer = 3 }) {
+    const d = Buffer.alloc(17 + data.length + trailer);
+    d.writeUInt16LE(cluster, 2);
+    d.writeUInt16LE(nwk, 4);
+    d[6] = 1;
+    d[7] = 1;
+    d[8] = broadcast;
+    d[9] = lqi;
+    d.writeUInt32LE(ts >>> 0, 11);
+    d[16] = data.length;
+    Buffer.from(data).copy(d, 17);
+    if (trailer === 3) {
+        d.writeUInt16LE(macsrc, 17 + data.length);
+        d[19 + data.length] = radius;
+    }
+    return unpi(0x44, 0x81, d);
+}
+
+function srcRtgFrame(nwk, relays) {
+    const d = Buffer.alloc(3 + 2 * relays.length);
+    d.writeUInt16LE(nwk, 0);
+    d[2] = relays.length;
+    relays.forEach((relay, i) => d.writeUInt16LE(relay, 3 + 2 * i));
+    return unpi(0x45, 0xc4, d);
+}
+
 /** A whole fake Zigbee2MQTT around one extension instance. */
-function world({ adapterName = "ZStackAdapter", withAdapter = true, extra = {}, devices } = {}) {
+function world({ adapterName = "ZStackAdapter", withAdapter = true, extra = {}, devices, raw = false } = {}) {
     const clock = new FakeClock();
     const Adapter = makeAdapterClass(clock, adapterName);
     const adapter = new Adapter();
+    // `raw`: the adapter's znp has the byte-stream transport the extension reads; otherwise
+    // only the parsed `received` events exist (what an older Zigbee2MQTT offers).
+    if (raw) adapter.znp.transport = new EventEmitter();
     const list = devices ?? [
         makeDevice(adapter, { ieee: IEEE.coordinator, nwk: 0, name: "Coordinator", type: "Coordinator" }),
         makeDevice(adapter, { ieee: IEEE.plug, nwk: 0x1111, name: "Kitchen plug" }),
@@ -258,14 +306,32 @@ function world({ adapterName = "ZStackAdapter", withAdapter = true, extra = {}, 
                 adapter.queueMs = 0;
             }
         },
-        report: (nwk, { ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0] } = {}) =>
-            adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: nwk, linkquality: lqi, timestamp: ts, clusterid: 6, data: Buffer.from(data) } }),
-        route: (nwk, relays) => adapter.znp.emit("received", { command: { name: "srcRtgInd" }, payload: { dstaddr: nwk, relaycount: relays.length, relaylist: relays } }),
+        /** One frame heard from `nwk`: on the raw stream (`raw`) or as herdsman's parsed event. */
+        report: (nwk, { ts = 1, lqi = 100, data = [0x18, 1, 0x0a, 0, 0], macsrc = nwk, radius = 30, broadcast = 0, trailer = 3 } = {}) =>
+            raw
+                ? adapter.znp.transport.emit("data", incomingFrame({ nwk, ts, lqi, data, macsrc, radius, broadcast, trailer }))
+                : adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: nwk, linkquality: lqi, timestamp: ts, clusterid: 6, data: Buffer.from(data) } }),
+        route: (nwk, relays) =>
+            raw
+                ? adapter.znp.transport.emit("data", srcRtgFrame(nwk, relays))
+                : adapter.znp.emit("received", { command: { name: "srcRtgInd" }, payload: { dstaddr: nwk, relaycount: relays.length, relaylist: relays } }),
     };
     return w;
 }
 
 const plugRound = (w, ms) => w.send(w.by("Kitchen plug"), [{ delay: ms, value: { data: 1 } }]);
+
+/** Run a test once with herdsman's parsed events and once with the raw byte stream: same measurements. */
+async function eachMode(name, fn) {
+    await test(`${name} [parsed events]`, () => fn(false));
+    await test(`${name} [raw stream]`, () => fn(true));
+}
+
+/** Let a window pass and return the newest one. */
+const lastWindow = async (w) => {
+    await w.clock.advance(60_000);
+    return w.windows().at(-1);
+};
 
 /* ------------------------------------------------------------------ pure helpers */
 
@@ -597,7 +663,7 @@ await test("another adapter, or missing methods, only switch features off in cap
     await plugRound(w, 55);
     await w.clock.advance(60_000);
     const [window] = w.windows();
-    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, probe: true });
+    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, hops: false, probe: true });
     assert.equal(window.devices[IEEE.plug].rt.n, 1);
     assert.equal(window.devices[IEEE.plug].rt.queue_max, null);
     assert.equal(window.bridge.clock.state, "unavailable");
@@ -627,8 +693,8 @@ await test("a ZStack adapter whose znp object has an unexpected shape loses only
 
 /* ------------------------------------------------------------------ what gets measured */
 
-await test("a full window: round trips, failures, retries, queue wait, rx, proc, routes, bridge", async () => {
-    const w = world();
+await eachMode("a full window: round trips, failures, retries, queue wait, rx, proc, routes, bridge", async (raw) => {
+    const w = world({ raw });
     await w.ext.start();
     const plug = w.by("Kitchen plug");
     const sensor = w.by("Hall sensor");
@@ -660,7 +726,7 @@ await test("a full window: round trips, failures, retries, queue wait, rx, proc,
     assert.ok(win.sent_at >= win.t1);
     assert.equal(win.boot, w.clock.epoch + 1000);
     assert.deepEqual(win.config, { background: true, interval: 300 });
-    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, probe: true });
+    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, hops: raw, probe: true });
     assert.deepEqual(win.bridge.loop_lag_ms, { p50: 0.4, p99: 3.1, max: 12 });
     assert.deepEqual(win.bridge.clock.state, "learning");
     assert.deepEqual(win.bridge.transport, { n: 0, h: {}, max: null }, "no transport before the clock locks");
@@ -702,8 +768,8 @@ await test("a full window: round trips, failures, retries, queue wait, rx, proc,
     await w.ext.stop();
 });
 
-await test("routes are re-sent at least every ten windows, and unknown relays are null", async () => {
-    const w = world();
+await eachMode("routes are re-sent at least every ten windows, and unknown relays are null", async (raw) => {
+    const w = world({ raw });
     await w.ext.start();
     w.route(0x2222, [0x7777, 0x3333]);
     w.report(0x2222);
@@ -719,8 +785,8 @@ await test("routes are re-sent at least every ten windows, and unknown relays ar
     await w.ext.stop();
 });
 
-await test("a route learned for a quiet device is still sent once", async () => {
-    const w = world();
+await eachMode("a route learned for a quiet device is still sent once", async (raw) => {
+    const w = world({ raw });
     await w.ext.start();
     w.route(0x4444, []);
     await w.clock.advance(60_000);
@@ -742,8 +808,8 @@ await test("devices that are gone, and windows with nothing in them, are handled
     await w.ext.stop();
 });
 
-await test("the radio clock goes live end to end: transport is reported, drift is published", async () => {
-    const w = world();
+await eachMode("the radio clock goes live end to end: transport is reported, drift is published", async (raw) => {
+    const w = world({ raw });
     await w.ext.start();
     const rnd = mulberry32(7);
     // 2.5 minutes of silence handling is not needed: 5 minutes of traffic at ~4 frames/s.
@@ -763,6 +829,321 @@ await test("the radio clock goes live end to end: transport is reported, drift i
     assert.ok(last.bridge.transport.max < 50);
     assert.ok(last.devices[IEEE.plug].rx.transport.max < 50);
     assert.equal(windows[0].bridge.clock.state, "learning");
+    await w.ext.stop();
+});
+
+/* ------------------------------------------------------------------ the raw radio stream: hops and last relay */
+
+await test("unpi reader: split chunks, several frames per chunk, garbage first; the chunk is never modified", () => {
+    const frames = [];
+    const reader = new UnpiReader((cmd0, cmd1, data, fresh) => frames.push({ cmd0, cmd1, data: [...data], fresh }));
+    const a = unpi(0x44, 0x81, [1, 2, 3]);
+    const b = unpi(0x45, 0xc4, [9]);
+    const c = unpi(0x61, 0x02, []);
+    for (const byte of Buffer.concat([a, b, c])) reader.push(Buffer.from([byte]));
+    assert.deepEqual(
+        frames.map((f) => [f.cmd0, f.cmd1, f.data, f.fresh]),
+        [
+            [0x44, 0x81, [1, 2, 3], true],
+            [0x45, 0xc4, [9], true],
+            [0x61, 0x02, [], true],
+        ],
+    );
+    assert.equal(reader.pending, 0);
+
+    frames.length = 0;
+    const chunk = Buffer.concat([Buffer.from([0x00, 0x11, 0x22]), a, b, c.subarray(0, 3)]);
+    const copy = Buffer.from(chunk);
+    reader.push(chunk);
+    assert.equal(frames.length, 2);
+    assert.deepEqual(chunk, copy, "the chunk Zigbee2MQTT also reads is untouched");
+    assert.equal(reader.pending, 3, "the unfinished frame is waited for");
+    reader.push(c.subarray(3));
+    assert.equal(frames.length, 3);
+    assert.equal(reader.pending, 0);
+    reader.push("not bytes");
+    reader.push(null);
+    assert.equal(frames.length, 3);
+});
+
+await test("unpi reader: a wrong checksum is dropped; a real frame hidden inside it is found, and marked as not fresh", () => {
+    const frames = [];
+    const reader = new UnpiReader((cmd0, cmd1, data, fresh) => frames.push({ cmd0, data: [...data], fresh }));
+    const real = unpi(0x44, 0x81, [7, 7, 7, 7]);
+    // A false start byte whose length (20) claims the real frame, then padding up to its end with a wrong checksum.
+    reader.push(Buffer.concat([Buffer.from([0xfe, 20, 0x00, 0x00]), real]));
+    assert.equal(frames.length, 0, "the false frame is still waited for");
+    reader.push(Buffer.alloc(12));
+    assert.deepEqual(frames, [{ cmd0: 0x44, data: [7, 7, 7, 7], fresh: false }], "found only now, so it was received earlier");
+    reader.push(real);
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].fresh, true);
+    assert.equal(reader.pending, 0);
+});
+
+await test("unpi reader: a stream that never makes sense never makes it hold more than one frame", () => {
+    let delivered = 0;
+    const reader = new UnpiReader(() => delivered++);
+    const rnd = mulberry32(3);
+    let worst = 0;
+    for (let i = 0; i < 4000; i++) {
+        const chunk = Buffer.alloc(1 + Math.floor(rnd() * 300));
+        for (let j = 0; j < chunk.length; j++) chunk[j] = rnd() < 0.3 ? 0xfe : Math.floor(rnd() * 256);
+        reader.push(chunk);
+        worst = Math.max(worst, reader.pending);
+    }
+    assert.ok(worst < 260, `held ${worst} bytes`);
+    reader.push(Buffer.alloc(300)); // runs out whatever half-frame is waiting
+    const before = delivered;
+    reader.push(unpi(0x44, 0x81, [1, 2, 3]));
+    assert.equal(delivered, before + 1, "and the next real frame is read");
+});
+
+await test("hops: a direct frame is 1 hop and teaches the exact initial radius; relayed frames count down from it", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { radius: 20 }); // sent by the device itself: direct, initial radius 20
+    w.report(0x2222, { macsrc: 0x3333, radius: 19 });
+    w.report(0x2222, { macsrc: 0x3333, radius: 17 });
+    w.report(0x2222, { radius: 20 });
+    const win = await lastWindow(w);
+    const rx = win.devices[IEEE.sensor].rx;
+    assert.equal(win.caps.hops, true);
+    assert.equal(rx.n, 4);
+    assert.deepEqual(rx.hops, { 1: 2, 2: 1, 4: 1 });
+    assert.equal(rx.hops_assumed, false);
+    assert.deepEqual(rx.via, { self: 2, [IEEE.relay]: 2 });
+    await w.ext.stop();
+});
+
+await test("hops: until a direct frame is seen the initial radius is a guess of 30, flagged as assumed", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { macsrc: 0x3333, radius: 29 });
+    w.report(0x2222, { macsrc: 0x3333, radius: 27 });
+    let rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 2: 1, 4: 1 });
+    assert.equal(rx.hops_assumed, true);
+
+    w.report(0x2222, { radius: 30 });
+    w.report(0x2222, { macsrc: 0x3333, radius: 28 });
+    rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 1: 1, 3: 1 });
+    assert.equal(rx.hops_assumed, false, "a window of exact counts is not assumed");
+    await w.ext.stop();
+});
+
+await test("hops: the route record's relay count fixes the guess for a device that does not start at 30", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.route(0x2222, [0x3333, 0x4444]); // two relays
+    w.report(0x2222, { macsrc: 0x3333, radius: 18 }); // the highest radius seen: initial radius 18 + 2
+    w.report(0x2222, { macsrc: 0x3333, radius: 17 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 3: 1, 4: 1 }, "a plain guess of 30 would have said 13 and 14");
+    assert.equal(rx.hops_assumed, true);
+    await w.ext.stop();
+});
+
+await test("hops: a relayed frame with more radius than the learned initial radius means that changed", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { radius: 30 });
+    w.report(0x2222, { macsrc: 0x3333, radius: 31 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 1: 1, 2: 1 });
+    assert.equal(rx.hops_assumed, true);
+    await w.ext.stop();
+});
+
+await test("hops: broadcast frames still count as heard but are not used for hops or the last relay", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { macsrc: 0x3333, radius: 5, broadcast: 1 });
+    let rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.equal(rx.n, 1);
+    assert.equal(rx.hops, undefined);
+    assert.equal(rx.via, undefined);
+    w.report(0x2222, { radius: 30 });
+    w.report(0x2222, { macsrc: 0x3333, radius: 5, broadcast: 1 });
+    rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.equal(rx.n, 2);
+    assert.deepEqual(rx.hops, { 1: 1 });
+    assert.deepEqual(rx.via, { self: 1 });
+    await w.ext.stop();
+});
+
+await test("via: unknown routers and the coordinator are 'unknown'; only the six busiest relays are named", async () => {
+    const w = world({ raw: true });
+    for (let i = 0; i < 9; i++) w.list.push(makeDevice(w.adapter, { ieee: `0x00158d00000000e${i}`, nwk: 0x5000 + i, name: `Router ${i}` }));
+    await w.ext.start();
+    w.report(0x2222, { radius: 30 });
+    w.report(0x2222, { radius: 30 });
+    for (let i = 0; i < 9; i++) {
+        for (let k = 0; k <= i; k++) w.report(0x2222, { macsrc: 0x5000 + i, radius: 29 }); // router i: i + 1 frames
+    }
+    w.report(0x2222, { macsrc: 0x7777, radius: 29 }); // not a device we know
+    w.report(0x2222, { macsrc: 0x0000, radius: 29 }); // the coordinator itself
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    const named = Object.keys(rx.via).filter((key) => key.startsWith("0x"));
+    assert.deepEqual(named.sort(), [3, 4, 5, 6, 7, 8].map((i) => `0x00158d00000000e${i}`));
+    assert.equal(rx.via["0x00158d00000000e8"], 9);
+    assert.equal(rx.via.self, 2);
+    assert.equal(rx.via.unknown, 2 + (1 + 2 + 3), "unknown nodes, the coordinator, and the three quietest routers folded in");
+    const total = (counts) => Object.values(counts).reduce((a, b) => a + b, 0);
+    assert.equal(total(rx.via), total(rx.hops), "every counted frame has exactly one last relay");
+    assert.equal(total(rx.via), rx.n);
+    await w.ext.stop();
+});
+
+await test("via: a flood of different relays inside one window stays bounded and loses no frame", async () => {
+    const w = world({ raw: true });
+    for (let i = 0; i < 40; i++) w.list.push(makeDevice(w.adapter, { ieee: `0x00158d0000001${String(i).padStart(3, "0")}`, nwk: 0x6000 + i, name: `Flood ${i}` }));
+    await w.ext.start();
+    for (let i = 0; i < 40; i++) w.report(0x2222, { macsrc: 0x6000 + i, radius: 29 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    const total = Object.values(rx.via).reduce((a, b) => a + b, 0);
+    assert.equal(total, 40);
+    assert.ok(Object.keys(rx.via).length <= 7 + 1, "six named relays and unknown");
+    await w.ext.stop();
+});
+
+await test("hops are left out unless the stream is readable and every frame carried the extra bytes", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222);
+    let win = await lastWindow(w);
+    assert.equal(win.caps.hops, true);
+    assert.ok(win.devices[IEEE.sensor].rx.hops);
+
+    w.report(0x2222, { trailer: 0 }); // a frame without them: another firmware, so nothing can be trusted
+    win = await lastWindow(w);
+    assert.equal(win.caps.hops, false);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 1, "the frame is still heard");
+    assert.equal(win.devices[IEEE.sensor].rx.hops, undefined);
+    assert.equal(win.devices[IEEE.sensor].rx.via, undefined);
+    w.report(0x2222);
+    assert.equal((await lastWindow(w)).caps.hops, false, "and it stays off until Zigbee2MQTT restarts");
+    await w.ext.stop();
+
+    for (const trailer of [1, 2, 4]) {
+        const other = world({ raw: true });
+        await other.ext.start();
+        other.report(0x2222, { trailer });
+        const win2 = await lastWindow(other);
+        assert.equal(win2.caps.hops, false, `${trailer} extra bytes are not the layout we know`);
+        assert.equal(win2.devices[IEEE.sensor].rx.n, 1);
+        await other.ext.stop();
+    }
+
+    const parsedOnly = world({ raw: false });
+    await parsedOnly.ext.start();
+    parsedOnly.report(0x2222);
+    const win3 = await lastWindow(parsedOnly);
+    assert.equal(win3.caps.hops, false, "herdsman's parsed event does not have them");
+    assert.equal(win3.devices[IEEE.sensor].rx.hops, undefined);
+    await parsedOnly.ext.stop();
+});
+
+await test("the raw stream: split frames, several per chunk, garbage and a bad checksum all come out right", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    const transport = w.adapter.znp.transport;
+    const f1 = incomingFrame({ nwk: 0x2222, lqi: 10 });
+    const f2 = incomingFrame({ nwk: 0x2222, lqi: 20 });
+    const f3 = incomingFrame({ nwk: 0x1111, lqi: 30 });
+    transport.emit("data", f1.subarray(0, 7));
+    transport.emit("data", f1.subarray(7, 20));
+    transport.emit("data", Buffer.concat([f1.subarray(20), f2, Buffer.from([0x00, 0x11])]));
+    transport.emit("data", Buffer.concat([Buffer.from([0x00, 0x11]), f3]));
+    const bad = Buffer.from(f2);
+    bad[bad.length - 1] ^= 0xff;
+    transport.emit("data", bad);
+    transport.emit("data", srcRtgFrame(0x2222, [0x3333]));
+    const win = await lastWindow(w);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 2, "two good frames; the corrupt one is not counted");
+    assert.equal(win.devices[IEEE.sensor].rx.lqi, 20);
+    assert.equal(win.devices[IEEE.plug].rx.n, 1);
+    assert.equal(win.devices[IEEE.plug].rx.lqi, 30);
+    assert.deepEqual(win.devices[IEEE.sensor].route.relays, [IEEE.relay]);
+    assert.equal(win.bridge.faults, undefined);
+    await w.ext.stop();
+});
+
+await test("the raw listener goes first, leaves the chunk alone, and is removed by stop() and by a newer copy", async () => {
+    const w = world({ raw: true });
+    const transport = w.adapter.znp.transport;
+    const seen = [];
+    const herdsman = (chunk) => seen.push(chunk);
+    transport.on("data", herdsman);
+    await w.ext.start();
+    const listeners = transport.listeners("data");
+    assert.equal(listeners.length, 2);
+    assert.equal(listeners[1], herdsman, "ours runs before Zigbee2MQTT's own");
+    const chunk = incomingFrame({ nwk: 0x2222 });
+    const copy = Buffer.from(chunk);
+    transport.emit("data", chunk);
+    assert.equal(seen[0], chunk);
+    assert.deepEqual(chunk, copy);
+    assert.equal(w.adapter.znp.listenerCount("received"), 1);
+
+    const second = w.create();
+    await second.start();
+    assert.equal(transport.listenerCount("data"), 2, "the old copy's reader is gone, the new one is in");
+    assert.equal(w.adapter.znp.listenerCount("received"), 1);
+    await second.stop();
+    assert.deepEqual(transport.listeners("data"), [herdsman]);
+    assert.equal(w.adapter.znp.listenerCount("received"), 0);
+    await w.ext.stop(); // stopping the retired copy again takes nothing of anyone else's
+    assert.deepEqual(transport.listeners("data"), [herdsman]);
+});
+
+await test("the parsed event is a fallback only: used while the stream is silent, ignored once it delivers", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    const parsed = (lqi) =>
+        w.adapter.znp.emit("received", { command: { name: "incomingMsg" }, payload: { srcaddr: 0x2222, linkquality: lqi, timestamp: 1, clusterid: 6, data: Buffer.from([0x18, 1, 0x0a, 0, 0]) } });
+    parsed(50); // nothing has been read from the stream yet
+    let win = await lastWindow(w);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 1);
+    assert.equal(win.caps.hops, false);
+
+    w.report(0x2222, { lqi: 60 }); // the stream delivers ...
+    parsed(60); // ... and herdsman's parse of the same frame is not a second frame
+    win = await lastWindow(w);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 1);
+    assert.equal(win.devices[IEEE.sensor].rx.lqi, 60);
+    assert.equal(win.caps.hops, true);
+    await w.ext.stop();
+});
+
+await test("one bad frame costs only that frame; faults are counted and never thrown", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    const lookup = w.zigbee.deviceByNetworkAddress;
+    let calls = 0;
+    w.zigbee.deviceByNetworkAddress = (nwk) => {
+        if (calls++ === 0) throw new Error("boom");
+        return lookup(nwk);
+    };
+    const transport = w.adapter.znp.transport;
+    assert.doesNotThrow(() => transport.emit("data", Buffer.concat([incomingFrame({ nwk: 0x2222 }), incomingFrame({ nwk: 0x2222 })])));
+    for (const junk of ["text", null, 42, {}, Buffer.alloc(0), Buffer.from([0xfe])]) assert.doesNotThrow(() => transport.emit("data", junk));
+    const win = await lastWindow(w);
+    assert.equal(win.devices[IEEE.sensor].rx.n, 1, "the second frame of the chunk is still counted");
+    assert.equal(win.bridge.faults, 1);
+    await w.ext.stop();
+});
+
+await test("a removed device's learned initial radius is forgotten with it", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { radius: 20 });
+    await w.bus.emit("removed", { id: IEEE.sensor });
+    w.report(0x2222, { macsrc: 0x3333, radius: 18 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 13: 1 }, "back to the guess of 30");
+    assert.equal(rx.hops_assumed, true);
     await w.ext.stop();
 });
 

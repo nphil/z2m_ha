@@ -1626,6 +1626,191 @@ check('the list is worst-first by default', (() => {
   return list.indexOf(`data-ieee="${D(1)}"`) < list.indexOf(`data-ieee="${D(5)}"`);
 })());
 
+console.log('=== diagnostics: hops and the delivering relay ===');
+const listRow = (n) => rowIn(html().slice(html().indexOf('All devices')), D(n));
+check('a router that is heard directly says so', listRow(1).includes('Direct to the coordinator'));
+check('hops are measured from the messages and the relay is named', listRow(5).includes(
+  'Usually 2 hops, delivered by Hallway Dimmer') && !listRow(5).includes('Direct to the coordinator'));
+check('when messages arrive by several relays the main one is named plus a count, with its speed',
+  listRow(4).includes('Usually 4 hops, delivered by Attic Repeater (150 ms) and 1 other'));
+check('a device without measured hops still shows its route record',
+  listRow(2).includes('3 hops via Hallway Dimmer (480 ms), Attic Repeater (150 ms)')
+  && !listRow(2).includes('Usually'));
+check('a far device is explained in plain words', rowIn(attnText(), D(4)).includes(
+  'Its messages take 4 hops to arrive; each hop adds delay and a chance of loss.'));
+check('a device whose messages arrive by different relays shows the split', rowIn(attnText(), D(4)).includes(
+  'Its messages keep arriving by different relays: Attic Repeater 55 %, Hallway Dimmer 45 %.'));
+check('a slow delivering relay is blamed when it is not on the route record', rowIn(attnText(), D(5)).includes(
+  'Its messages mostly reach the coordinator through Hallway Dimmer, which often fails to answer.'));
+check('the measuring note says where hops come from',
+  html().includes('is read from every message.'));
+(() => {
+  const lat5 = p._lat.data.devices[D(5)];
+  const saved = JSON.stringify(lat5.rx);
+  const redo = () => { p._syncMesh(); return listRow(5); };
+  lat5.rx.hops.assumed = true;
+  const assumed = redo();
+  lat5.rx.hops.assumed = false;
+  lat5.rx.last_hop = [
+    { ieee: D(1), share: 0.5, n: 100 }, { ieee: D(4), share: 0.3, n: 60 }, { ieee: null, share: 0.2, n: 40 },
+  ];
+  const several = redo();
+  lat5.rx = JSON.parse(saved);
+  lat5.rx.last_hop = null;
+  const noRelay = redo();
+  lat5.rx = JSON.parse(saved);
+  lat5.rx.hops = null;
+  const noHops = redo();
+  lat5.rx = JSON.parse(saved);
+  p._lat.data.caps.hops = false;
+  const capOff = redo();
+  delete p._lat.data.caps.hops;
+  p._syncMesh();
+  check('an uncertain hop count says "about"', assumed.includes('About 2 hops, delivered by Hallway Dimmer')
+    && !assumed.includes('Usually'));
+  check('three delivering relays read "and 2 others"',
+    several.includes('Usually 2 hops, delivered by Hallway Dimmer and 2 others'));
+  check('hops without a relay list show no empty relay', noRelay.includes('Usually 2 hops')
+    && !noRelay.includes('delivered by') && !/\bby\s*(,|\.|<)/.test(noRelay));
+  check('without measured hops the route record is used and nothing says 0 hops',
+    noHops.includes('Direct to the coordinator') && !/\b0 hops/.test(noHops));
+  check('an older backend (hops capability off) shows no measured hops at all',
+    capOff.includes('Direct to the coordinator') && !capOff.includes('Usually')
+    && !capOff.includes('delivered by') && !/\b0 hops/.test(capOff));
+})();
+await clickV('latsort', 'hops');
+check('sorting by hops uses the measured count and falls back to the route record', (() => {
+  const list = html().slice(html().indexOf('All devices'));
+  const at = (n) => list.indexOf(`data-ieee="${D(n)}"`);
+  return at(4) < at(2) && at(2) < at(5) && at(5) < at(1) && at(1) < at(3);
+})());
+await clickV('latsort', 'worst');
+
+/* What a failed command means and what to try first, from the failure counts. */
+const FAIL_TEXT = {
+  timeout: {
+    meaning: 'The device never answered, even though the message was sent.',
+    mains: 'Check that it has power and is not too far from the coordinator; a plug-in repeater halfway between them often fixes it.',
+    battery: 'Check its battery and wake it by pressing its button; if it keeps happening, re-pair it close to a plugged-in device.',
+  },
+  no_route: {
+    meaning: 'The coordinator could not find a path to the device, so the message never left.',
+    mains: 'Make sure it and the plugged-in devices around it have power; if they do, add a plug-in repeater nearby to close the gap.',
+    battery: 'Check its battery and wake it with its button; if that does not help, re-pair it close to a plugged-in device.',
+  },
+  no_ack: {
+    meaning: 'The next device on its path did not confirm that it heard the message.',
+    mains: 'The neighbour it talks through is not hearing it well, so add or move a plug-in repeater between them.',
+    battery: 'The plugged-in neighbour it talks through is not hearing it well, so put a plug-in repeater close to where it lives or re-pair it next to one.',
+  },
+  expired: {
+    meaning: 'The message waited for the device to wake up and collect it, but it never did.',
+    mains: 'A plugged-in device should always be awake, so check that it has power and signal, then switch it off and on again.',
+    battery: 'It is not waking to collect messages, so check the battery and re-pair it close to where it lives.',
+  },
+  busy: {
+    meaning: 'The coordinator\u2019s radio was too busy to send the message, usually because of radio noise or heavy traffic.',
+    mains: 'This is about the coordinator, not this device, and it affects other devices too, so look at the channel scan on the Diagnostics page.',
+    battery: 'This is about the coordinator, not this device, and it affects other devices too, so look at the channel scan on the Diagnostics page.',
+  },
+  other: {
+    meaning: 'The message failed for a reason the coordinator did not name.',
+    mains: 'Check that it has power and signal, and switch it off and on again if it keeps failing.',
+    battery: 'Check its battery and wake it with its button; if it keeps failing, re-pair it close to where it lives.',
+  },
+};
+const BAD_RT = (errors) => ({
+  n: 20, fail: 10, attempts: 30, ok_pct: 66.7, p50: 300, p95: 900, max: 1200, last: 300,
+  retried: 2, probes: 0, errors, queue_max: 1,
+});
+
+console.log('=== diagnostics: what failures mean and what to try ===');
+(() => {
+  const devs = p._lat.data.devices;
+  const saved = JSON.stringify([devs[D(1)], devs[D(2)], devs[D(5)]]);
+  const set = (n, errors, flags) => {
+    devs[D(n)].rt = BAD_RT(errors);
+    devs[D(n)].flags = flags || ['unreliable'];
+  };
+  const rowOf = (n) => { p._syncMesh(); return rowIn(attnText(), D(n)); };
+  const cardText = () => html().slice(html().indexOf('id="meshbox"'), html().indexOf('All devices'))
+    .replace(/<[^>]*>/g, ' ');
+
+  const jargon = [];
+  const tidy = (t) => { jargon.push(t); };
+  Object.keys(FAIL_TEXT).forEach((k) => {
+    set(1, { [k]: 4 });
+    set(2, { [k]: 4 });
+    if (k === 'busy') set(2, { timeout: 4 });
+    const mains = rowOf(1);
+    check(`${k}, mains powered: what it means and what to try first`,
+      mains.includes(FAIL_TEXT[k].meaning) && mains.includes(FAIL_TEXT[k].mains), mains.slice(0, 300));
+    tidy(cardText());
+    set(1, { timeout: 4 });
+    set(2, { [k]: 4 });
+    const batt = rowOf(2);
+    check(`${k}, battery powered: what it means and what to try first`,
+      batt.includes(FAIL_TEXT[k].meaning) && batt.includes(FAIL_TEXT[k].battery), batt.slice(0, 300));
+    check(`${k}: mains and battery advice are not mixed up`,
+      k === 'busy' || (!batt.includes(FAIL_TEXT[k].mains) && !mains.includes(FAIL_TEXT[k].battery)));
+    tidy(cardText());
+  });
+
+  set(1, { no_ack: 6, timeout: 3 });
+  let r = rowOf(1);
+  check('a second kind appears at exactly one third of the failures',
+    r.includes(FAIL_TEXT.no_ack.meaning) && r.includes(FAIL_TEXT.timeout.meaning));
+  check('the biggest kind comes first', r.indexOf(FAIL_TEXT.no_ack.meaning) < r.indexOf(FAIL_TEXT.timeout.meaning));
+  set(1, { no_ack: 7, timeout: 2 });
+  r = rowOf(1);
+  check('a second kind below one third stays out',
+    r.includes(FAIL_TEXT.no_ack.meaning) && !r.includes(FAIL_TEXT.timeout.meaning));
+  set(1, { no_ack: 4, timeout: 4, expired: 4 });
+  r = rowOf(1);
+  check('never more than two kinds', (r.match(/class="lhelp"/g) || []).length === 2
+    && !r.includes(FAIL_TEXT.expired.meaning));
+  set(1, { mystery: 4 });
+  r = rowOf(1);
+  check('an unknown failure kind falls back to the plain one', r.includes(FAIL_TEXT.other.meaning));
+  tidy(cardText());
+
+  set(1, { busy: 4 });
+  set(2, { busy: 3 });
+  r = rowOf(1);
+  const card = cardText();
+  check('radio busy for several devices is said once, for the card',
+    html().includes('title="Several devices are failing for the same reason"')
+    && card.includes('2 devices had commands fail because the coordinator\u2019s radio was busy.')
+    && card.split(FAIL_TEXT.busy.meaning).length === 2
+    && !r.includes(FAIL_TEXT.busy.meaning) && !rowOf(2).includes(FAIL_TEXT.busy.meaning));
+  tidy(card);
+  set(2, { timeout: 4 });
+  r = rowOf(1);
+  check('radio busy for one device stays on its row, with no card-level notice',
+    r.includes(FAIL_TEXT.busy.meaning) && !html().includes('Several devices are failing for the same reason'));
+
+  set(1, { timeout: 4 });
+  devs[D(1)].flags = ['slow'];
+  check('failures without a failing or unreliable flag add nothing to the list',
+    !rowOf(1).includes('lhelp'));
+  set(1, {});
+  set(5, {}, ['watch', 'slow_route']);
+  check('devices without failures show no help', !rowOf(1).includes('lhelp') && !rowOf(5).includes('lhelp'));
+  set(1, { timeout: 0, busy: 0 });
+  check('zero counts show no help', !rowOf(1).includes('lhelp'));
+
+  const jargonRe = /0x[0-9a-f]+|\b(?:MAC|APS|NWK|CSMA|indirect|SRSP|ZNP|0xCD)\b/i;
+  check('no hex code or protocol jargon in anything the card says',
+    jargon.length >= 13 && jargon.every((t) => !jargonRe.test(t)),
+    jargon.map((t) => (t.match(jargonRe) || [''])[0]).filter(Boolean).join(','));
+
+  const back = JSON.parse(saved);
+  devs[D(1)] = back[0];
+  devs[D(2)] = back[1];
+  devs[D(5)] = back[2];
+  p._syncMesh();
+})();
+
 console.log('=== diagnostics: filters, sorting, windows and live updates ===');
 await clickV('latfilter', 'mains');
 check('Mains powered keeps routers only', (() => {
@@ -1785,6 +1970,48 @@ check('reports to Home Assistant add the coordinator, Zigbee2MQTT and Home Assis
 check('the trend chart has a text alternative with the failure counted',
   html().includes('role="img"') && html().includes(
     'Response time over the last 24 hours: typically 140 ms to 160 ms, worst 900 ms, 1 command got no answer.'));
+check('the device page says how many hops and who delivers',
+  html().includes('Usually 2 hops, delivered by Hallway Dimmer.'));
+check('and flags a route record that disagrees with the messages',
+  html().includes('This route record (1 hop)') && html().includes('differs from what the messages actually did'));
+console.log('=== device page: what failures mean and what to try ===');
+(() => {
+  const mainDevs = fx.latency.main.devices;
+  mainDevs[D(5)].rt.errors = { no_ack: 4, timeout: 2 };
+  mainDevs[D(2)].rt = BAD_RT({ expired: 3 });
+  mainDevs[D(1)].rt.errors = { busy: 4 };
+  mainDevs[D(4)].rt = BAD_RT({ busy: 2 });
+})();
+for (const [n, kinds] of [[5, ['no_ack', 'timeout']], [2, ['expired']], [1, ['busy']]]) {
+  p._go({ name: 'device', ieee: D(3) });
+  await tick(40);
+  p._go({ name: 'device', ieee: D(n) });
+  await tick(80);
+  const battery = n === 2;
+  check(`device ${n}: its page explains each failure kind with advice for ${battery ? 'battery' : 'mains'} power`,
+    kinds.every((k) => html().includes(FAIL_TEXT[k].meaning)
+      && html().includes(FAIL_TEXT[k][battery ? 'battery' : 'mains'])
+      && (k === 'busy' || !html().includes(FAIL_TEXT[k][battery ? 'mains' : 'battery']))));
+}
+check('the device page still says it for busy when other devices share it', html().includes(FAIL_TEXT.busy.meaning));
+p._go({ name: 'device', ieee: D(3) });
+await tick(40);
+p._go({ name: 'device', ieee: D(4) });
+await tick(80);
+check('and so does a second device with the same cause', html().includes(FAIL_TEXT.busy.meaning));
+p._go({ name: 'device', ieee: D(3) });
+await tick(80);
+check('a device without counted failures shows no advice', !html().includes('class="lat-line lhelp"'));
+{
+  const mainDevs = fx.latency.main.devices;
+  mainDevs[D(5)].rt.errors = {};
+  mainDevs[D(2)].rt = null;
+  mainDevs[D(1)].rt.errors = { timeout: 4 };
+  mainDevs[D(4)].rt = null;
+}
+p._go({ name: 'device', ieee: D(5) });
+await tick(80);
+check('and a healthy device page has no advice after the counts clear', !html().includes('class="lat-line lhelp"'));
 sent.length = 0;
 await act('latdevtest');
 await tick(60);
@@ -1807,6 +2034,19 @@ check('a battery device shows its route and the response time of each relay', ((
 })());
 check('and is told why it cannot be tested on demand', html().includes('sleeps most of the time')
   && !html().includes('Test response time') && !html().includes('Typical response'));
+check('a device without measured hops shows no hop claims of its own',
+  !html().includes('Delivered by') && !html().includes('Usually') && !html().includes('differs from what'));
+p._go({ name: 'device', ieee: D(4) });
+await tick(80);
+check('the device page lists who delivers its messages and the hop range', (() => {
+  const h = html();
+  return h.includes('Usually 4 hops, delivered by Attic Repeater and 1 other.')
+    && h.includes('Delivered by: Attic Repeater 55 %, Hallway Dimmer 45 %.')
+    && h.includes('Messages took between 2 and 4 hops.')
+    && h.includes('Its messages take 4 hops to arrive');
+})());
+check('the route record is still shown, and called out because it says 2 hops',
+  html().includes('class="lchain"') && html().includes('This route record (2 hops)'));
 lat.mode = 'missing';
 p._go({ name: 'device', ieee: D(1) });
 await tick(80);

@@ -353,3 +353,13 @@ LATENCY_BRIDGE_LATE_MIN_SAMPLES = 20
 LATENCY_BRIDGE_BUSY_P99_MS = 100.0
 LATENCY_MQTT_SLOW_P95_MS = 100.0
 LATENCY_MQTT_SLOW_MIN_SAMPLES = 5
+# Hops and last relay, from the frames counted in `rx.hops` / `rx.via`. `far`: the
+# most common hop count is at least FAR_HOPS, over at least FAR_MIN_SAMPLES frames.
+# `path_varies`: no single last relay carries PATH_VARIES_SHARE of at least
+# PATH_VARIES_MIN_SAMPLES frames. `slow_route` also fires when the last relay
+# carrying at least LAST_RELAY_SHARE of a device's frames is itself flagged.
+LATENCY_FAR_HOPS = 4
+LATENCY_FAR_MIN_SAMPLES = 10
+LATENCY_PATH_VARIES_SHARE = 0.7
+LATENCY_PATH_VARIES_MIN_SAMPLES = 20
+LATENCY_LAST_RELAY_SHARE = 0.5
