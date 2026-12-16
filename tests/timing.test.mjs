@@ -946,6 +946,20 @@ await test("hops: the route record's relay count fixes the guess for a device th
     await w.ext.stop();
 });
 
+await test("hops: a route record one relay off from the path a frame took does not shift the guess of 30", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.route(0x2222, [0x3333, 0x4444, 0x5555]); // the record says three relays ...
+    w.report(0x2222, { macsrc: 0x3333, radius: 28 }); // ... but this frame came back through two
+    w.report(0x2222, { macsrc: 0x3333, radius: 27 });
+    w.route(0x2222, [0x3333]); // and a shorter record later changes nothing either
+    w.report(0x2222, { macsrc: 0x3333, radius: 27 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 3: 1, 4: 2 }, "30 - radius + 1, whatever the record said at the time");
+    assert.equal(rx.hops_assumed, true);
+    await w.ext.stop();
+});
+
 await test("hops: a relayed frame with more radius than the learned initial radius means that changed", async () => {
     const w = world({ raw: true });
     await w.ext.start();
