@@ -164,7 +164,7 @@ reports* (the wake-up test) for battery devices.
 | Zigbee2MQTT to Home Assistant, `bridge.z2m_to_ha_ms` | The MQTT hop, from the time stamp on the summary to its arrival here | Both sharing one wall clock (same machine, or NTP) |
 | Event-loop lag, `bridge.loop_lag_ms` | How long Zigbee2MQTT's process is too busy to react | — |
 | Route, `route` | The relays the coordinator last saw for the device, how often they changed, how often a route had to be rediscovered | Z-Stack |
-| Hops and last relay, `rx.hops`, `rx.last_hop` | How many radio hops each frame took to reach the coordinator, and which router handed it over last (`null` address: heard from the device itself) | Z-Stack firmware that appends the radio details to every message (`caps.hops`); a hop count is exact only once a direct frame from the device has shown its starting radius, until then it is marked `assumed` |
+| Hops and last relay, `rx.hops`, `rx.last_hop` | How many radio hops each frame took to reach the coordinator, and which router handed it over last (`null` address: heard from the device itself) | Z-Stack firmware that appends the radio details to every message (`caps.hops`); a hop count is exact once a direct frame from the device has shown its starting radius or its own route records have confirmed it, until then it is marked `assumed` |
 | Report numbering, `rx.reports` | How many of a device's own messages the coordinator never heard, counted from the sequence number the device puts on every message: the numbers it skipped are the messages lost on the way here. Only shown for a device whose counter is shown to be a plain one (see below) | A Z-Stack firmware whose raw stream the extension can read (`caps.seq`) |
 | Wake-up test, `wake` | How long a *battery* device takes to answer one question the moment it wakes up and talks. Only when you run the test; kept apart from round trips and never raises a flag | An adapter whose device read the extension can call (`caps.wake`) |
 
@@ -186,8 +186,9 @@ result.
 **Coordinator telemetry (SMLIGHT ZeroStack, opt-in, off by default).** SMLIGHT's
 ZeroStack firmware (SLZB-MRW10 and other CC26x2/CC2674 coordinators) can report what its
 radio sees, which no frame Zigbee2MQTT receives carries: the signal each device is heard
-at, its real hop count and last relay, how many MAC retries each command needed and how
-strongly the first hop acknowledged it, and how many repeated copies were turned away.
+at, when and through which relay its newest message came, the route the coordinator
+keeps to it, how many MAC retries each command needed and how strongly the first hop
+acknowledged it, and how many repeated copies were turned away.
 Switch it on in *Mesh health → Coordinator telemetry (ZeroStack)* or with
 `z2m/latency/config` (`zs_telemetry: true`; `topo_interval`, 60–3600 s, default 300, sets
 how often the coordinator's device table is read). The setting is kept by the
@@ -215,9 +216,17 @@ What it asks for, and what it never does:
   and duplicate polling switch themselves off after 3 failures in a row; nothing here
   throws into Zigbee2MQTT.
 
-A hop count from the coordinator's table (known or direct, not estimated) replaces the
-one worked out from the messages; a device the coordinator hears far away is flagged
-`far` even before it has sent anything.
+The coordinator's table never replaces the hops counted on a device's own messages.
+The two are different facts: `rx.hops` is how
+each message arrived, `topo.hops` is the route the coordinator keeps for sending, read
+once per `topo_interval`. Measured on a 65-device network on 2026-12-17, the table's
+count matched the device's own route record on 37 of 49 devices and read one or two
+lower on 12; one device whose every message arrived directly was listed at 2 to 3 hops.
+So `topo.hops` is passed through as it is, the panel shows it ("The route the
+coordinator keeps to it has N hops") only for a device none of whose messages has had
+its hops counted, and it is used for one thing: such a device is noted `far` when that
+route is 4 hops or longer. `topo.last_hop` and `topo.age_s` describe the newest message
+the coordinator heard and are shown as "Last heard through ...".
 
 **How it stays out of the way.** It sits in the send path of a live network, so it only
 observes. Each hook calls the original with the same arguments and returns the original
@@ -250,6 +259,23 @@ nearly every Zigbee stack uses) and the counts say `assumed`. The route record's
 count replaces that guess only when 30 would put the device three or more hops further
 than the record does, which means the device starts well below 30; a record that is one
 relay off (it describes the path to the device, at another moment) changes nothing.
+
+The guess of 30 is confirmed, never adjusted, by the device's own route records. A
+device sends its route record just ahead of the frame that needs it, along the same
+path, so a relayed frame that arrives within 2 s after the record, handed over by the
+record's last relay, travelled the recorded relays: its radius plus the record's relay
+count is where the radius started. Each record counts once. When at least 3 said 30,
+and at least three times as many as said anything else, the counts stop being
+`assumed`. A record that says 29 or 31 is what a record one relay off the frame's path
+looks like, so it only ever holds the confirmation back; it never moves a count (taking
+the start from the records is what shifted counts by one before 1.17.1). A relayed
+frame arriving with 30 or more left withdraws the confirmation. A device that starts
+below 30 and is never heard directly stays `assumed`: for it the records are the only
+source, so there is nothing to check them against. Each window says where a device
+stands: `rx.hops_basis` (`"direct"`, `"route"` or `"assumed"`) and `rx.hops_votes`
+(`[records that said 30, records that said something else]`). The integration does not
+store these two; they are there to check the counting on a live network
+(`mosquitto_sub -t zigbee2mqtt/bridge/z2m_timing`).
 Broadcasts are left out of both counts (they are sent on at a
 different radius); a firmware that does not append the bytes makes `caps.hops` false
 and the fields `null`.
@@ -328,7 +354,7 @@ thresholds; each needs a minimum number of samples so one slow answer does not c
 | --- | --- |
 | `route_unstable` | At least 20 route changes or rediscoveries per hour of data, and at least 12 in total |
 | `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
-| `far` | The most common hop count is 4 or more, over at least 10 frames |
+| `far` | The most common hop count is 4 or more, over at least 10 frames; for a device none of whose messages had its hops counted, telemetry on and the route the coordinator keeps to it is 4 hops or longer |
 | `link_retries` | Telemetry on: at least 10 commands sent and at least 30 % needed a MAC retry |
 | `weak_signal` | Telemetry on: at least 5 acknowledgements, mean acknowledgement signal at or below −85 dBm |
 | `dup_repeats` | Telemetry on: at least 30 repeated copies turned away |
@@ -379,7 +405,9 @@ appears only while the setting is on, and `caps` gains `zs`
 `rx.hops` and `rx.last_hop` are `null` when the extension could not read them
 (`caps.hops` is false) or when nothing carrying them has been heard yet. `typical` is
 the most common hop count (the smaller one on a tie), `dist` the whole spread, and
-`assumed` is true if any counted window had to estimate the starting radius.
+`assumed` is true if any counted window had to estimate the starting radius, so after
+a device's starting radius is confirmed the mark fades as the older windows leave the
+chosen period.
 `last_hop` is every router that handed frames over, biggest share first; `ieee: null`
 is the device itself (heard directly) and `ieee: "unknown"` a router whose address
 could not be matched to a device, or the quietest ones beyond the 16 kept per summary.

@@ -2228,25 +2228,16 @@ def test_repeats_the_coordinator_rejected_add_up(engine: Z2MLatency, clock: Cloc
     assert engine.report("24h", now=clock.now)["devices"][PLUG]["dup"] == {"aps": 5, "nwk": 1}
 
 
-def test_the_coordinators_hop_count_replaces_the_guess_when_it_is_known_or_direct(
-    engine: Z2MLatency, clock: Clock
-) -> None:
-    guessed = rx_hops({2: 12}, {RELAY: 12}, assumed=True)
-    view = plug_view(engine, clock, {"rx": guessed, "topo": topo_block(hops=4, kind=0)})
-    assert view["rx"]["hops"] == {
-        "typical": 4, "min": 4, "max": 4, "dist": {"4": 12}, "assumed": False, "source": "coordinator",
-    }
-    assert view["notes"] == ["far"], "a known 4 hops is far even before enough frames were counted"
-    assert view["topo"]["hops"] == 4
-
-
-@pytest.mark.parametrize(("kind", "hops"), [(2, 4), (None, None)])
-def test_an_estimated_or_unknown_hop_count_from_the_coordinator_is_not_trusted_over_ours(
+@pytest.mark.parametrize(("kind", "hops"), [(0, 4), (1, 1), (2, 4), (None, None)])
+def test_the_coordinators_hop_count_never_replaces_the_hops_counted_on_the_messages(
     engine: Z2MLatency, clock: Clock, kind: int | None, hops: int | None
 ) -> None:
-    view = plug_view(engine, clock, {"rx": rx_hops({2: 12}, {RELAY: 12}), "topo": topo_block(hops=hops, kind=kind)})
-    assert view["rx"]["hops"]["typical"] == 2
-    assert "source" not in view["rx"]["hops"]
+    """Its table holds the route it sends by, read every few minutes: another fact, shown as that."""
+    counted = rx_hops({2: 11, 3: 1}, {RELAY: 12}, assumed=True)
+    view = plug_view(engine, clock, {"rx": counted, "topo": topo_block(hops=hops, kind=kind)})
+    assert view["rx"]["hops"] == {"typical": 2, "min": 2, "max": 3, "dist": {"2": 11, "3": 1}, "assumed": True}
+    assert view["notes"] == [], "a longer route for sending does not make its messages far"
+    assert view["topo"]["hops"] == hops
 
 
 def test_a_far_device_that_sent_nothing_is_still_far_by_the_coordinators_table(
