@@ -17,8 +17,9 @@
  *          state; a `debounce` setting or a busy Zigbee2MQTT shows up here).
  *          `rx.n` counts every frame heard from the device, not only reports.
  *          With the raw radio stream (see "Hops and last relay") also `hops` (radio
- *          hops per frame, {"1": 12, "2": 3}), `hops_assumed` and `via` (who handed
- *          each frame to the coordinator: {"self": 12, "<ieee>": 3, "unknown": 0}).
+ *          hops per frame, {"1": 12, "2": 3}), `hops_assumed`, `hops_basis`,
+ *          `hops_votes` and `via` (who handed each frame to the coordinator:
+ *          {"self": 12, "<ieee>": 3, "unknown": 0}).
  *   route  The relay list the coordinator last saw for the device (`srcRtgInd`),
  *          how often it changed, and how often the adapter ran route discovery.
  *   bridge Node event-loop delay, the all-device `transport` histogram, clock state.
@@ -82,6 +83,20 @@
  * compared). `caps.hops` is false, and `hops`/`via` are left out, unless the raw
  * stream is readable and every frame seen so far carried the three bytes.
  *
+ * Confirming the 30. A device sends its route record just ahead of the frame that needs
+ * it, along the same path. So a relayed frame that arrives within 2 s after the device's
+ * route record, handed over by that record's last relay, travelled the recorded relays:
+ * its radius plus the record's relay count is where the radius started. Each record is
+ * such a witness once (`hops_votes`: [said 30, said something else]). When at least 3
+ * said 30, and at least three times as many as said otherwise, the 30 stops being a
+ * guess: `hops_assumed` is false and `hops_basis` is "route" ("direct" after a direct
+ * frame, "assumed" otherwise). The records only ever confirm; they never move the count.
+ * A witness that says 29 or 31 is what a record one relay off the frame's path looks
+ * like, which is why an earlier version that took the start from the records shifted
+ * counts by one. The coordinator's own device table (ZeroStack topology) is not used
+ * here: its hop count is the route it keeps for sending, and it reads one lower than the
+ * device's route record on about one device in five.
+ *
  * Report numbering (`rx.seq`). A ZCL frame a device originates carries that device's own
  * transaction sequence number (TSN), normally counting up by one (mod 256). From the
  * raw payload (frame control byte, a 2-byte manufacturer code when bit 2 is set, then
@@ -131,7 +146,7 @@
  */
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
-const VERSION = "4";
+const VERSION = "5";
 const WINDOW_TOPIC = "bridge/z2m_timing";
 const REQUEST_TOPIC = "bridge/request/z2m_timing";
 const RESPONSE_TOPIC = "bridge/response/z2m_timing";
@@ -161,6 +176,10 @@ const AF_INCOMING_FIXED = 17; // bytes of AF_INCOMING_MSG before the ZCL payload
 const AF_INCOMING_TRAILER = 3; // macsrc (2) + radius (1) after it, on this firmware
 const DEFAULT_RADIUS = 30;
 const LOW_RADIUS_MARGIN = 3; // 30 vs the route record: this many hops apart means the device starts lower
+const RADIUS_PAIR_MS = 2000; // a relayed frame this soon after its device's route record took the recorded path
+const RADIUS_PROOF_MIN = 3; // route records that must say 30 before it stops being a guess ...
+const RADIUS_PROOF_RATIO = 3; // ... and this many times the ones that said something else
+const RADIUS_VOTES_KEEP = 32; // older witnesses count half beyond this, so the answer can still change
 const MAX_HOPS = 32;
 const VIA_KEEP = 6;
 const VIA_MAX_KEYS = 16;
@@ -596,6 +615,11 @@ function newRt() {
     return { n: 0, h: newCounts(), max: null, last: null, lastAt: null, fail: 0, errors: {}, retried: 0, probes: 0, unconfirmed: 0, queueMax: null };
 }
 
+/** True once the device's own route records have borne out an initial radius of 30. See "Confirming the 30". */
+function radiusConfirmed(st) {
+    return st.agree >= RADIUS_PROOF_MIN && st.agree >= RADIUS_PROOF_RATIO * st.differ && st.maxR < DEFAULT_RADIUS;
+}
+
 function newRx() {
     return { n: 0, lqi: null, transport: new Hist(), proc: new Hist(), hops: null, assumed: false, via: null, seq: null };
 }
@@ -892,6 +916,7 @@ export default class Z2MHomeAssistantTiming {
     #clockMissing = false;
     #loop = null;
     #routes = new Map();
+    #routeSerial = 0;
     #pending = new Map();
     #last = new Map();
     #faults = 0;
@@ -1460,7 +1485,7 @@ export default class Z2MHomeAssistantTiming {
                 const p = parseSrcRtgInd(data);
                 if (p === null) return;
                 this.#rawSeen = true;
-                this.#onRoute(p);
+                this.#onRoute(p, this.#rawAt);
             } else if (cmd0 === 0x44 && cmd1 === 0x80) {
                 this.#onConfirm(data);
             } else if (cmd0 === 0x41 && cmd1 === 0x80) {
@@ -1477,7 +1502,7 @@ export default class Z2MHomeAssistantTiming {
             if (this.#stopped || this.#rawSeen) return;
             const name = obj?.command?.name;
             if (name === "incomingMsg") this.#onIncoming(obj.payload, this.#now(), true);
-            else if (name === "srcRtgInd") this.#onRoute(obj.payload);
+            else if (name === "srcRtgInd") this.#onRoute(obj.payload, this.#now());
         } catch (error) {
             this.#fault(error);
         }
@@ -1511,7 +1536,7 @@ export default class Z2MHomeAssistantTiming {
         rx.n++;
         if (typeof p.linkquality === "number") rx.lqi = p.linkquality;
         if (transport !== null) rx.transport.add(transport);
-        if (typeof p.macsrc === "number" && typeof p.radius === "number" && !p.wasbroadcast) this.#hop(ieee, rx, p);
+        if (typeof p.macsrc === "number" && typeof p.radius === "number" && !p.wasbroadcast) this.#hop(ieee, rx, p, h);
         const z = countable(p);
         if (z !== null && !this.#isOurAnswer(ieee, p.clusterid, z)) {
             if (raw) this.#seqCount(ieee, rx, p, z, h);
@@ -1522,12 +1547,12 @@ export default class Z2MHomeAssistantTiming {
         if ((first === undefined || h - first > PROC_STALE_MS) && isReportFrame(p)) this.#pending.set(ieee, h);
     }
 
-    /** Count one frame's hops and last relay. See "Hops and last relay" at the top. */
-    #hop(ieee, rx, p) {
+    /** Count one frame's hops and last relay. See "Hops and last relay" at the top. `h`: when it reached the host. */
+    #hop(ieee, rx, p, h) {
         let st = this.#radii.get(ieee);
         if (st === undefined) {
             if (this.#radii.size >= MAX_DEVICES) return;
-            st = { exact: false, init: DEFAULT_RADIUS, maxR: -1, maxK: null };
+            st = { exact: false, init: DEFAULT_RADIUS, maxR: -1, maxK: null, agree: 0, differ: 0, paired: 0 };
             this.#radii.set(ieee, st);
         }
         let hops = 1;
@@ -1541,6 +1566,8 @@ export default class Z2MHomeAssistantTiming {
                 // A relay can only lower the radius, so the initial radius changed.
                 st.exact = false;
                 st.maxR = -1;
+                st.agree = 0;
+                st.differ = 0;
             }
             if (p.radius > st.maxR) {
                 st.maxR = p.radius;
@@ -1549,15 +1576,20 @@ export default class Z2MHomeAssistantTiming {
             }
             let init = st.init;
             if (!st.exact) {
-                // Nearly every stack starts at 30, so that is the guess. The route record
-                // describes the path TO the device at another moment; a frame coming back
-                // by a path one relay shorter or longer would shift a guess built on it by
-                // one hop. It is only believed when 30 would put the device several hops
-                // further than the record does: a device that starts well below 30.
-                const standard = Math.max(DEFAULT_RADIUS, st.maxR + 1);
-                const recorded = st.maxK !== null ? st.maxR + st.maxK : standard;
-                init = standard - recorded >= LOW_RADIUS_MARGIN ? recorded : standard;
-                assumed = true;
+                this.#radiusWitness(ieee, st, p, h);
+                if (radiusConfirmed(st)) {
+                    init = DEFAULT_RADIUS;
+                } else {
+                    // Nearly every stack starts at 30, so that is the guess. The route record
+                    // describes the path TO the device at another moment; a frame coming back
+                    // by a path one relay shorter or longer would shift a guess built on it by
+                    // one hop. It is only believed when 30 would put the device several hops
+                    // further than the record does: a device that starts well below 30.
+                    const standard = Math.max(DEFAULT_RADIUS, st.maxR + 1);
+                    const recorded = st.maxK !== null ? st.maxR + st.maxK : standard;
+                    init = standard - recorded >= LOW_RADIUS_MARGIN ? recorded : standard;
+                    assumed = true;
+                }
             }
             hops = Math.min(MAX_HOPS, Math.max(2, init - p.radius + 1));
             key = this.#ieeeOf(p.macsrc) ?? "unknown";
@@ -1569,7 +1601,23 @@ export default class Z2MHomeAssistantTiming {
         via.set(key, (via.get(key) ?? 0) + 1);
     }
 
-    #onRoute(p) {
+    /** One route record, once, as a witness for an initial radius of 30. See "Confirming the 30". */
+    #radiusWitness(ieee, st, p, h) {
+        const route = this.#routes.get(ieee);
+        if (route === undefined || route.serial === st.paired || route.near !== p.macsrc) return;
+        const age = h - route.heard;
+        if (age < 0 || age > RADIUS_PAIR_MS) return;
+        st.paired = route.serial;
+        if (p.radius + route.relays.length === DEFAULT_RADIUS) st.agree++;
+        else st.differ++;
+        if (st.agree + st.differ > RADIUS_VOTES_KEEP) {
+            st.agree >>= 1;
+            st.differ >>= 1;
+        }
+    }
+
+    /** `heard`: when the record reached the host, on the clock `#hop` gets its frames on. */
+    #onRoute(p, heard) {
         if (!isObject(p) || !Array.isArray(p.relaylist)) return;
         const device = this.#lookup(p.dstaddr);
         if (!device || device.zh?.type === "Coordinator" || typeof device.ieeeAddr !== "string") return;
@@ -1579,8 +1627,12 @@ export default class Z2MHomeAssistantTiming {
         const relays = list.map((nwk) => this.#ieeeOf(nwk));
         const prev = this.#routes.get(ieee);
         const at = this.#wall();
+        // For "Confirming the 30": the relay next to the coordinator (null for a longer
+        // list than is kept, whose last relay is unknown), when it was heard, and which record it is.
+        const near = list.length > 0 && list.length === p.relaylist.length ? list[list.length - 1] : null;
+        const serial = ++this.#routeSerial;
         if (prev === undefined) {
-            this.#routes.set(ieee, { key, relays, hops: relays.length + 1, at, dirty: true, sentIndex: -Infinity });
+            this.#routes.set(ieee, { key, relays, hops: relays.length + 1, at, near, heard, serial, dirty: true, sentIndex: -Infinity });
             return;
         }
         if (prev.key !== key) {
@@ -1592,6 +1644,9 @@ export default class Z2MHomeAssistantTiming {
         prev.relays = relays;
         prev.hops = relays.length + 1;
         prev.at = at;
+        prev.near = near;
+        prev.heard = heard;
+        prev.serial = serial;
     }
 
     #onPublished = (data) => {
@@ -1737,6 +1792,11 @@ export default class Z2MHomeAssistantTiming {
                 if (hopsOn && rx.hops !== null) {
                     out.rx.hops = sparse(rx.hops);
                     out.rx.hops_assumed = rx.assumed;
+                    const st = this.#radii.get(ieee);
+                    if (st !== undefined) {
+                        out.rx.hops_basis = st.exact ? "direct" : radiusConfirmed(st) ? "route" : "assumed";
+                        out.rx.hops_votes = [st.agree, st.differ];
+                    }
                     out.rx.via = viaJson(rx.via);
                 }
                 if (this.#caps.seq && rx.seq !== null) out.rx.seq = { ...rx.seq };

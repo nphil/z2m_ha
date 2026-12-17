@@ -1380,15 +1380,19 @@ class Z2MLatency:
     def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
         flags: list[str] = []
         notes: list[str] = []
-        rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = None
+        rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = hops_out = None
 
         # The coordinator's own record of the device (ZeroStack), when it is switched on.
+        # Its hop count is the route it keeps for sending to the device, read once every
+        # few minutes. It is shown as that and never replaces the hops counted on the
+        # device's own messages: measured against the route records, it reads one lower
+        # on about one device in five.
         topo = entry.get("topo")
         topo_hops = None
         if topo is not None:
             topo_out = {k: topo[k] for k in ("last_hop", "rssi", "lqi", "hops", "hops_kind", "age_s", "at")}
             if topo["hops"] and topo["hops_kind"] in (0, 1):
-                topo_hops = topo["hops"]  # known or direct: better than the per-frame guess
+                topo_hops = topo["hops"]  # a known route or heard directly, not the firmware's estimate
 
         rt = entry["rt"]
         if rt is not None and (rt["n"] or rt["fail"] or rt["probes"]):
@@ -1436,16 +1440,6 @@ class Z2MLatency:
             transport, proc = rx["tr"], rx["proc"]
             tr_n, proc_n = sum(transport["h"].values()), sum(proc["h"].values())
             hops_out, last_hop_out = _hops_view(rx)
-            if topo_hops is not None:
-                seen_n = sum(hops_out["dist"].values()) if hops_out else 0
-                hops_out = {
-                    "typical": topo_hops,
-                    "min": topo_hops,
-                    "max": topo_hops,
-                    "dist": {str(topo_hops): max(seen_n, 1)},
-                    "assumed": False,
-                    "source": "coordinator",
-                }
             reports, losing = _reports_view(rx)
             rx_out = {
                 "n": rx["n"],
@@ -1466,7 +1460,7 @@ class Z2MLatency:
             if (
                 hops_out is not None
                 and hops_out["typical"] >= LATENCY_FAR_HOPS
-                and (hops_out.get("source") == "coordinator" or sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES)
+                and sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES
             ):
                 notes.append("far")
             if last_hop_out is not None:
@@ -1493,7 +1487,9 @@ class Z2MLatency:
             if events >= LATENCY_ROUTE_EVENTS_MIN and events / hours >= LATENCY_ROUTE_EVENTS_PER_HOUR:
                 notes.append("route_unstable")
 
-        if rx is None and topo_hops is not None and topo_hops >= LATENCY_FAR_HOPS:
+        # A device none of whose messages had its hops counted is still far when the
+        # coordinator's own route to it is that long.
+        if hops_out is None and topo_hops is not None and topo_hops >= LATENCY_FAR_HOPS:
             notes.append("far")
 
         # First-hop delivery of the commands sent to it, and repeats the coordinator rejected.

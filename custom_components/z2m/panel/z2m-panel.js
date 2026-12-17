@@ -9359,19 +9359,20 @@ class Z2MPanel extends HTMLElement {
     if (topo) {
       const rssi = num(topo.rssi);
       if (rssi !== null && rssi < 0) line(`Signal at the coordinator: ${Math.round(rssi)} dBm.`);
-      const hops = num(topo.hops);
+      // The table describes the newest message the coordinator heard, at the moment it
+      // was asked. How many hops messages take is counted on the messages themselves
+      // (_latPath); the table's own hop count is the route it keeps for sending, and is
+      // only shown for a device none of whose messages has been counted.
       const via = typeof topo.last_hop === 'string' && topo.last_hop !== 'self' ? name(topo.last_hop) : null;
-      if (hops === 1 || (hops === null && topo.last_hop === 'self')) {
-        line('Heard directly by the coordinator.');
-      } else if (hops !== null) {
-        line(`${topo.hops_kind === 2 ? 'About ' : ''}${hops} hops to the coordinator${via ? `, the last through ${via}` : ''}.`);
-      } else if (via) {
-        line(`Last relay before the coordinator: ${via}.`);
-      }
       const secs = num(topo.age_s);
-      if (secs !== null && secs >= 0) {
-        const t = secs < 60 ? `${Math.round(secs)} s` : secs < 3600 ? `${Math.round(secs / 60)} min` : `${Math.round(secs / 3600)} h`;
-        line(`Last heard ${t} before it was read.`, true);
+      const ago = secs === null || secs < 0 ? null
+        : `${secs < 60 ? `${Math.round(secs)} s` : secs < 3600 ? `${Math.round(secs / 60)} min` : `${Math.round(secs / 3600)} h`} before the coordinator was asked`;
+      if (topo.last_hop === 'self') line(`Last heard directly by the coordinator${ago ? ` (${ago})` : ''}.`);
+      else if (via) line(`Last heard through ${via}${ago ? ` (${ago})` : ''}.`);
+      else if (ago) line(`Last heard ${ago}.`, true);
+      const hops = num(topo.hops);
+      if (hops !== null && hops >= 2 && topo.hops_kind === 0 && !this._latPath(m)) {
+        line(`The route the coordinator keeps to it has ${hops} hops.`);
       }
     }
     const zs = lat.zs;
@@ -9404,7 +9405,8 @@ class Z2MPanel extends HTMLElement {
         because Zigbee messages carry no time from the device. For battery devices the
         card shows the route instead, and how quickly the routers on it respond.</div>
       <div class="note">How many hops a message took, and which device handed it to the
-        coordinator, is read from every message.</div>
+        coordinator, is read from every message. The count says "about" until the device's
+        own route reports have confirmed it, or one of its messages has arrived directly.</div>
       <div class="note">Missed reports are counted from the running number most devices put on
         their own messages. Devices that do not number them steadily are left out, because
         a gap in their numbers would prove nothing.</div>

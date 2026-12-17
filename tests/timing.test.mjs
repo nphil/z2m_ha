@@ -913,6 +913,7 @@ await test("hops: a direct frame is 1 hop and teaches the exact initial radius; 
     assert.equal(rx.n, 4);
     assert.deepEqual(rx.hops, { 1: 2, 2: 1, 4: 1 });
     assert.equal(rx.hops_assumed, false);
+    assert.equal(rx.hops_basis, "direct");
     assert.deepEqual(rx.via, { self: 2, [IEEE.relay]: 2 });
     await w.ext.stop();
 });
@@ -968,6 +969,94 @@ await test("hops: a relayed frame with more radius than the learned initial radi
     const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
     assert.deepEqual(rx.hops, { 1: 1, 2: 1 });
     assert.equal(rx.hops_assumed, true);
+    await w.ext.stop();
+});
+
+/** What a device sends when its route is asked for: a route record and, right behind it on the same path, a frame. */
+const recorded = async (w, relays, radius) => {
+    w.route(0x2222, relays);
+    await w.clock.advance(20);
+    w.report(0x2222, { macsrc: relays.at(-1), radius });
+};
+
+await test("hops: three route records that bear out the 30 end the guess, and the counts stay where they were", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    await recorded(w, [0x4444, 0x3333], 28); // 28 left after 2 relays: started at 30
+    await recorded(w, [0x3333], 29);
+    let rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 2: 1, 3: 1 });
+    assert.equal(rx.hops_assumed, true, "two witnesses are not enough");
+    assert.equal(rx.hops_basis, "assumed");
+    assert.deepEqual(rx.hops_votes, [2, 0]);
+
+    await recorded(w, [0x4444, 0x3333], 28);
+    w.report(0x2222, { macsrc: 0x3333, radius: 27 }); // no record of its own: counted from the confirmed 30
+    rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 3: 1, 4: 1 }, "30 - radius + 1, as before it was confirmed");
+    assert.equal(rx.hops_assumed, false);
+    assert.equal(rx.hops_basis, "route");
+    assert.deepEqual(rx.hops_votes, [3, 0]);
+    await w.ext.stop();
+});
+
+await test("hops: route records one relay off the path never confirm the 30 and never move the count", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    for (let i = 0; i < 6; i++) await recorded(w, [0x4444, 0x3333], 29); // 29 + 2 relays would be a start of 31
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 2: 6 }, "30 - 29 + 1, whatever the records said");
+    assert.equal(rx.hops_assumed, true);
+    assert.equal(rx.hops_basis, "assumed");
+    assert.deepEqual(rx.hops_votes, [0, 6]);
+    await w.ext.stop();
+});
+
+await test("hops: a record is a witness only for a frame right behind it through its last relay, and only once", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    w.report(0x2222, { macsrc: 0x3333, radius: 29 }); // ahead of any record
+    w.route(0x2222, [0x3333]);
+    await w.clock.advance(2001);
+    w.report(0x2222, { macsrc: 0x3333, radius: 29 }); // too long after it to be the frame it was sent for
+    w.route(0x2222, [0x3333, 0x4444]);
+    w.report(0x2222, { macsrc: 0x3333, radius: 28 }); // handed over by another relay than the record's last
+    assert.deepEqual((await lastWindow(w)).devices[IEEE.sensor].rx.hops_votes, [0, 0]);
+
+    w.route(0x2222, [0x3333]);
+    for (let i = 0; i < 5; i++) w.report(0x2222, { macsrc: 0x3333, radius: 29 });
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops_votes, [1, 0], "five frames behind one record are one witness");
+    assert.equal(rx.hops_assumed, true);
+    await w.ext.stop();
+});
+
+await test("hops: witnesses that disagree hold the confirmation back until 30 leads three to one", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    for (let i = 0; i < 3; i++) await recorded(w, [0x3333], 29);
+    for (let i = 0; i < 2; i++) await recorded(w, [0x4444, 0x3333], 29);
+    let rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops_votes, [3, 2]);
+    assert.equal(rx.hops_basis, "assumed");
+
+    for (let i = 0; i < 3; i++) await recorded(w, [0x3333], 29);
+    rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops_votes, [6, 2]);
+    assert.equal(rx.hops_basis, "route");
+    await w.ext.stop();
+});
+
+await test("hops: a relayed frame with 30 or more left takes the confirmation back", async () => {
+    const w = world({ raw: true });
+    await w.ext.start();
+    for (let i = 0; i < 3; i++) await recorded(w, [0x3333], 29);
+    assert.equal((await lastWindow(w)).devices[IEEE.sensor].rx.hops_basis, "route");
+    w.report(0x2222, { macsrc: 0x3333, radius: 30 }); // a relay cannot hand over what the device started with
+    const rx = (await lastWindow(w)).devices[IEEE.sensor].rx;
+    assert.deepEqual(rx.hops, { 2: 1 }, "it must have started at 31 or more");
+    assert.equal(rx.hops_assumed, true);
+    assert.equal(rx.hops_basis, "assumed");
     await w.ext.stop();
 });
 

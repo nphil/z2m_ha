@@ -2084,8 +2084,25 @@ p._go({ name: 'device', ieee: D(3) });
 await tick(40);
 p._go({ name: 'device', ieee: D(5) });
 await tick(80);
-check('the device page shows its signal at the coordinator, hops, last relay and age', html().includes('Signal at the coordinator: -72 dBm.')
-  && html().includes('2 hops to the coordinator, the last through Hallway Dimmer.') && html().includes('Last heard 12 s before it was read.'));
+check('the device page shows its signal at the coordinator and how its newest message arrived', html().includes('Signal at the coordinator: -72 dBm.')
+  && html().includes('Last heard through Hallway Dimmer (12 s before the coordinator was asked).'));
+check('the hops stay the ones counted on its messages: the route the coordinator keeps is not a second hop count',
+  html().includes('Usually 2 hops') && !html().includes('route the coordinator keeps'));
+{
+  const dev5 = fx.latency.main.devices[D(5)];
+  const counted = dev5.rx.hops;
+  dev5.rx.hops = null;
+  dev5.topo.last_hop = 'self';
+  p._go({ name: 'device', ieee: D(3) });
+  await tick(40);
+  p._go({ name: 'device', ieee: D(5) });
+  await tick(80);
+  check('a device none of whose messages was counted shows the route the coordinator keeps, named as that',
+    html().includes('The route the coordinator keeps to it has 2 hops.')
+    && html().includes('Last heard directly by the coordinator (12 s before the coordinator was asked).'));
+  dev5.rx.hops = counted;
+  dev5.topo.last_hop = D(1);
+}
 check('and how its commands fared on the first hop', html().includes('needed a retry on the first hop 4 of 20 times (20%).')
   && html().includes('hears its replies at -70 dBm on average (weakest -85).') && html().includes('1 got no acknowledgement')
   && html().includes('turned away 6 repeated copies'));
