@@ -60,6 +60,7 @@ const lat = {
   // refusal (the backend's plain message) to answer the next subscribe with.
   wakeMsgs: [], wakeUnsubs: 0, wakeRefuse: null,
 };
+const latCfg = { background: false, interval: 300, zs_telemetry: false, topo_interval: 300 };
 const latMain = (window) => {
   const m = JSON.parse(JSON.stringify(fx.latency.main));
   m.window = window || '24h';
@@ -662,7 +663,9 @@ const hass = {
         case 'z2m/latency/probe':
           return latProbe(msg);
         case 'z2m/latency/config':
-          return Promise.resolve({ config: { background: !!msg.background, interval: 300 } });
+          if (msg.background !== undefined) latCfg.background = !!msg.background;
+          if (msg.zs_telemetry !== undefined) latCfg.zs_telemetry = !!msg.zs_telemetry;
+          return Promise.resolve({ config: { ...latCfg } });
         case 'z2m/energy_scan/list':
           return Promise.resolve({ scans: fx.energy_scans });
         case 'z2m/energy_scan/status':
@@ -1869,6 +1872,38 @@ check('turning it on sends z2m/latency/config', sent.some((m) => m.type === 'z2m
 check('and the switch shows it is on after the card repaints',
   p.shadowRoot.querySelectorAll('[data-latbg]')[0].checked === true);
 
+console.log('=== diagnostics: coordinator telemetry (ZeroStack) ===');
+check('an extension that does not know ZeroStack gets no switch', !html().includes('data-latzs'));
+fx.latency.main.caps.zs = 'off';
+fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: false, topo_interval: 300 };
+push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+await tick(60);
+check('with it, the switch is offered next to the background checks and starts off',
+  html().includes('Coordinator telemetry (ZeroStack)') && html().includes('Off until you switch it on')
+  && p.shadowRoot.querySelectorAll('[data-latzs]')[0].checked === false
+  && html().indexOf('data-latbg') < html().indexOf('data-latzs'));
+sent.length = 0;
+(() => { const sw = p.shadowRoot.querySelectorAll('[data-latzs]')[0]; sw.checked = true; sw.emit('change'); })();
+await tick(40);
+check('turning it on sends only zs_telemetry', sent.some((m) => m.type === 'z2m/latency/config'
+  && m.zs_telemetry === true && m.background === undefined));
+check('and the switch shows it is on after the card repaints',
+  p.shadowRoot.querySelectorAll('[data-latzs]')[0].checked === true);
+fx.latency.main.caps.zs = 'unsupported';
+fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: true };
+push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+await tick(60);
+check('a coordinator without ZeroStack says so in plain words', html().includes('this coordinator is not running SMLIGHT ZeroStack'));
+fx.latency.main.caps.zs = 'refused';
+push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+await tick(60);
+check('a refused negotiation says it was put back to normal', html().includes('put back to normal'));
+delete fx.latency.main.caps.zs;
+fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: false };
+latCfg.zs_telemetry = false;
+push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+await tick(60);
+
 console.log('=== diagnostics: Test now ===');
 const d03 = p._dev(D(3));
 const d05 = p._dev(D(5));
@@ -2035,6 +2070,33 @@ check('a device without counted failures shows no advice', !html().includes('cla
 p._go({ name: 'device', ieee: D(5) });
 await tick(80);
 check('and a healthy device page has no advice after the counts clear', !html().includes('class="lat-line lhelp"'));
+
+console.log('=== device page: what the coordinator itself knows ===');
+check('without telemetry the device page has no coordinator lines',
+  !html().includes('Signal at the coordinator') && !html().includes('without a retry'));
+{
+  const dev5 = fx.latency.main.devices[D(5)];
+  dev5.topo = { last_hop: D(1), rssi: -72, lqi: 90, hops: 2, hops_kind: 0, age_s: 12, at: Date.now() / 1000 };
+  dev5.zs = { n: 22, sent: 20, fail: 2, noack: 1, aps: 3, mac: { 0: 16, 1: 4 }, retried: 4, retried_pct: 20, rssi: { n: 20, last: -80, min: -85, mean: -70 } };
+  dev5.dup = { aps: 5, nwk: 1 };
+}
+p._go({ name: 'device', ieee: D(3) });
+await tick(40);
+p._go({ name: 'device', ieee: D(5) });
+await tick(80);
+check('the device page shows its signal at the coordinator, hops, last relay and age', html().includes('Signal at the coordinator: -72 dBm.')
+  && html().includes('2 hops to the coordinator, the last through Hallway Dimmer.') && html().includes('Last heard 12 s before it was read.'));
+check('and how its commands fared on the first hop', html().includes('needed a retry on the first hop 4 of 20 times (20%).')
+  && html().includes('hears its replies at -70 dBm on average (weakest -85).') && html().includes('1 got no acknowledgement')
+  && html().includes('turned away 6 repeated copies'));
+delete fx.latency.main.devices[D(5)].topo;
+delete fx.latency.main.devices[D(5)].zs;
+delete fx.latency.main.devices[D(5)].dup;
+p._go({ name: 'device', ieee: D(3) });
+await tick(40);
+p._go({ name: 'device', ieee: D(5) });
+await tick(80);
+check('empty rows stay hidden', !html().includes('Signal at the coordinator') && !html().includes('repeated copies'));
 sent.length = 0;
 await act('latdevtest');
 await tick(60);

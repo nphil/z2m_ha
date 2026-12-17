@@ -8590,7 +8590,7 @@ class Z2MPanel extends HTMLElement {
       filter: 'all', sort: 'worst',
       open: { all: false, honest: false },
       attnAll: false,
-      bgBusy: false, bgError: null,
+      bgBusy: false, bgError: null, zsBusy: false, zsError: null,
       test: this._newLatTest(),
       dev: this._newLatDev(null),
     };
@@ -8830,6 +8830,23 @@ class Z2MPanel extends HTMLElement {
       const n = path ? path.hops : null;
       add(45, `Its messages take ${n ? `${path.assumed ? 'about ' : ''}${n} hops` : 'many hops'} to arrive; `
         + 'each hop adds delay and a chance of loss.', { kind: 'far', note: soft('far') });
+    }
+    // Coordinator telemetry (SMLIGHT ZeroStack): always observations, never faults.
+    if (notes.has('link_retries')) {
+      const z = lat.zs;
+      add(34, z && num(z.sent) ? `Commands to it often need a retry on the first hop: ${z.retried} of ${z.sent} in ${win}.`
+        : 'Commands to it often need a retry on the first hop.', { kind: 'link_retries', note: true });
+    }
+    if (notes.has('weak_signal')) {
+      const mean = lat.zs && lat.zs.rssi ? num(lat.zs.rssi.mean) : null;
+      add(33, mean !== null ? `Its link is weak: the coordinator hears its replies at ${Math.round(mean)} dBm on average.`
+        : 'Its link is weak.', { kind: 'weak_signal', note: true });
+    }
+    if (notes.has('dup_repeats')) {
+      const dup = lat.dup;
+      const n = dup ? (num(dup.aps) || 0) + (num(dup.nwk) || 0) : 0;
+      add(32, n ? `The coordinator turned away ${n} repeated copies of its messages in ${win}.`
+        : 'The coordinator keeps turning away repeated copies of its messages.', { kind: 'dup_repeats', note: true });
     }
     if (seen('path_varies')) {
       if (soft('path_varies')) {
@@ -9113,8 +9130,8 @@ class Z2MPanel extends HTMLElement {
   _latWorth(model) {
     const list = model.watch || [];
     if (!list.length) return '';
-    const body = `<div class="note">These devices have no fault. Their messages take many hops, or
-        their route keeps changing, which can add delay.</div>${list.map((m) =>
+    const body = `<div class="note">These devices have no fault. Their messages take many hops, their route
+        keeps changing, or their link is weak, which can add delay.</div>${list.map((m) =>
       `<div class="lrow attn calm" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
         ${icon(MDI.info, '')}
         <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.notes.map(
@@ -9306,6 +9323,77 @@ class Z2MPanel extends HTMLElement {
         : ''}</div>`;
   }
 
+  /** Switch for the SMLIGHT ZeroStack readings; offered only when the extension knows the feature. */
+  _latTelemetry(model) {
+    const L = this._lat;
+    const cfg = model.data && model.data.config;
+    const caps = model.data && model.data.caps;
+    if (!model.sup.ok || !cfg || !caps || caps.zs === undefined) return '';
+    const on = !!cfg.zs_telemetry;
+    const states = {
+      on: 'On. Each device shows its signal at the coordinator, its retries and its route.',
+      starting: 'Starting\u2026',
+      unsupported: 'Not available: this coordinator is not running SMLIGHT ZeroStack.',
+      refused: 'Stopped: the coordinator answered in an unexpected way and was put back to normal. Restart Zigbee2MQTT to try again.',
+      error: 'Not working: the coordinator did not answer as expected. Nothing was left changed on it.',
+    };
+    const text = !on
+      ? 'Reads signal strength, retries and the route from an SMLIGHT coordinator running ZeroStack. Off until you switch it on.'
+      : caps.zs === 'off' ? states.starting : (states[caps.zs] || states.on);
+    return `<div class="lat-bg"><div class="ctl">
+        <div class="ctl-info"><div class="ctl-name">Coordinator telemetry (ZeroStack)</div>
+        <div class="ctl-state">${esc(text)}</div></div>
+        <ha-control-switch data-latzs aria-label="Coordinator telemetry (ZeroStack)"${L.zsBusy ? ' disabled' : ''}></ha-control-switch>
+      </div>${L.zsError
+        ? `<div class="lat-alerts"><ha-alert alert-type="error">${esc(L.zsError)}</ha-alert></div>`
+        : ''}</div>`;
+  }
+
+  /** What the coordinator itself knows about a device, one plain line each; nothing when it knows nothing. */
+  _latCoordLines(m) {
+    const lat = m.lat || {};
+    const out = [];
+    const line = (text, quiet) => out.push(`<div class="lat-line${quiet ? ' quiet' : ''}">${esc(text)}</div>`);
+    const name = (ieee) => (this._dev(ieee) || {}).friendly_name || ieee;
+    const topo = lat.topo;
+    if (topo) {
+      const rssi = num(topo.rssi);
+      if (rssi !== null && rssi < 0) line(`Signal at the coordinator: ${Math.round(rssi)} dBm.`);
+      const hops = num(topo.hops);
+      const via = typeof topo.last_hop === 'string' && topo.last_hop !== 'self' ? name(topo.last_hop) : null;
+      if (hops === 1 || (hops === null && topo.last_hop === 'self')) {
+        line('Heard directly by the coordinator.');
+      } else if (hops !== null) {
+        line(`${topo.hops_kind === 2 ? 'About ' : ''}${hops} hops to the coordinator${via ? `, the last through ${via}` : ''}.`);
+      } else if (via) {
+        line(`Last relay before the coordinator: ${via}.`);
+      }
+      const secs = num(topo.age_s);
+      if (secs !== null && secs >= 0) {
+        const t = secs < 60 ? `${Math.round(secs)} s` : secs < 3600 ? `${Math.round(secs / 60)} min` : `${Math.round(secs / 3600)} h`;
+        line(`Last heard ${t} before it was read.`, true);
+      }
+    }
+    const zs = lat.zs;
+    if (zs && num(zs.sent) > 0) {
+      const retried = num(zs.retried) || 0;
+      line(retried
+        ? `Commands to it needed a retry on the first hop ${retried} of ${zs.sent} times (${Math.round(num(zs.retried_pct) || 0)}%).`
+        : `All ${zs.sent} commands reached the first hop without a retry.`);
+      const rs = zs.rssi;
+      if (rs && num(rs.mean) !== null) {
+        line(`The coordinator hears its replies at ${Math.round(rs.mean)} dBm on average${
+          num(rs.min) !== null ? ` (weakest ${Math.round(rs.min)})` : ''}.`, true);
+      }
+      if (num(zs.noack) > 0) line(`${zs.noack} got no acknowledgement from the first hop.`, true);
+      if (num(zs.aps) > 0) line(`${zs.aps} had to be sent again by the network layer.`, true);
+    }
+    const dup = lat.dup;
+    const dups = dup ? (num(dup.aps) || 0) + (num(dup.nwk) || 0) : 0;
+    if (dups > 0) line(`The coordinator turned away ${dups} repeated copies of its messages.`, true);
+    return out;
+  }
+
   _latHonesty() {
     return this._latFold('honest', 'How these numbers are measured', `<div class="note">
         For mains-powered devices the card measures the real there-and-back time: from
@@ -9363,6 +9451,7 @@ class Z2MPanel extends HTMLElement {
     parts.push(`<div class="lat-body${stale ? ' stale' : ''}">${this._latStrip(model)}${
       this._latAttention(model)}${this._latWorth(model)}${this._latAllDevices(model)}</div>`);
     parts.push(this._latBackground(model));
+    parts.push(this._latTelemetry(model));
     if (sup.ok) parts.push(this._latHonesty());
     const env = model.env;
     if (model.h) {
@@ -9428,6 +9517,13 @@ class Z2MPanel extends HTMLElement {
       el._z2mLat = true;
       el.addEventListener('change', () => this._latSetBackground(!!el.checked));
     });
+    Array.from(r.querySelectorAll('[data-latzs]')).forEach((el) => {
+      const cfg = this._lat.data && this._lat.data.config;
+      if (cfg) el.checked = !!cfg.zs_telemetry;
+      if (el._z2mLat) return;
+      el._z2mLat = true;
+      el.addEventListener('change', () => this._latSetTelemetry(!!el.checked));
+    });
     Array.from(r.querySelectorAll('[data-latfold]')).forEach((el) => {
       if (el._z2mLat) return;
       el._z2mLat = true;
@@ -9468,6 +9564,25 @@ class Z2MPanel extends HTMLElement {
       L.bgError = this._feedMessage(err, 'Could not change background checks.');
     }
     L.bgBusy = false;
+    this._syncMesh();
+  }
+
+  async _latSetTelemetry(on) {
+    const L = this._lat;
+    if (L.zsBusy || !L.data || !L.data.config) return;
+    const prev = !!L.data.config.zs_telemetry;
+    L.zsBusy = true;
+    L.zsError = null;
+    L.data.config = { ...L.data.config, zs_telemetry: on };
+    this._syncMesh();
+    try {
+      const res = await this._call('z2m/latency/config', { zs_telemetry: on });
+      if (res && res.config && L.data) L.data.config = res.config;
+    } catch (err) {
+      if (L.data) L.data.config = { ...L.data.config, zs_telemetry: prev };
+      L.zsError = this._feedMessage(err, 'Could not change coordinator telemetry.');
+    }
+    L.zsBusy = false;
     this._syncMesh();
   }
 
@@ -9902,6 +10017,7 @@ class Z2MPanel extends HTMLElement {
       }
       const lqi = rx ? num(rx.lqi) : null;
       if (lqi !== null) parts.push(`<div class="lat-line quiet">Signal ${Math.round(lqi)} of 255.</div>`);
+      parts.push(...this._latCoordLines(m));
       parts.push(...this._latReportLines(m, reasons));
       const path = this._latPath(m);
       if (path) {

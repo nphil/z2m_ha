@@ -36,7 +36,7 @@ from custom_components.z2m.latency import (
 )
 
 # Observations that are normal on their own: listed in `notes`, never in `flags`.
-NOTES = ("route_unstable", "path_varies", "far")
+NOTES = ("route_unstable", "path_varies", "far", "link_retries", "weak_signal", "dup_repeats")
 
 INTEGRATION = Path(__file__).parent.parent / "custom_components" / "z2m"
 BASE = "zigbee2mqtt"
@@ -935,6 +935,9 @@ def test_a_device_with_nothing_in_the_window_still_answers(
         "rt": None,
         "rx": None,
         "wake": None,
+        "zs": None,
+        "topo": None,
+        "dup": None,
         "route": None,
         "series": [],
         "rx_series": [],
@@ -962,7 +965,7 @@ async def test_hourly_and_daily_history_survive_a_restart_but_the_minute_ring_do
     assert again["supported"], "history restored, so there is something to show"
     assert again["devices"][PLUG]["rt"]["n"] == 3
     assert again["devices"][PLUG]["route"]["relays"] == [RELAY]
-    assert again["config"] == {"background": False, "interval": 300}
+    assert again["config"] == {"background": False, "interval": 300, "zs_telemetry": False, "topo_interval": 300}
     assert again["received_at"] == engine.received_at
     assert reloaded.report("1h", now=clock.now)["devices"] == {}
     assert reloaded.report("7d", now=clock.now)["devices"][PLUG]["rt"]["n"] == 3
@@ -1116,7 +1119,7 @@ async def test_a_broker_that_is_gone_is_reported_in_words_not_as_a_crash(
     assert engine._waiters == {}
 
     # A preference that cannot be sent yet is still stored, and the call succeeds.
-    assert await engine.async_set_config(False) == {"config": {"background": False, "interval": 300}}
+    assert await engine.async_set_config(False) == {"config": {"background": False, "interval": 300, "zs_telemetry": False, "topo_interval": 300}}
 
 
 # ----------------------------------------------------- the integration, end to end
@@ -1388,10 +1391,10 @@ async def test_switching_background_probing_is_remembered_and_sent_to_the_extens
     answer = await client.receive_json()
 
     assert answer["success"], answer
-    assert answer["result"] == {"config": {"background": False, "interval": 300}}
+    assert answer["result"] == {"config": {"background": False, "interval": 300, "zs_telemetry": False, "topo_interval": 300}}
     assert engine.config["background"] is False
     shown = (await ask(client, 2, {"type": "z2m/latency"}))["result"]
-    assert shown["config"] == {"background": False, "interval": 300}
+    assert shown["config"] == {"background": False, "interval": 300, "zs_telemetry": False, "topo_interval": 300}
 
     bad = await ask(client, 3, {"type": "z2m/latency/config", "background": "off"})
     assert bad["error"]["code"] == "invalid_format"
@@ -1406,7 +1409,7 @@ async def test_the_preference_is_kept_even_when_the_extension_cannot_be_reached_
 
     answer = await ask(client, 1, {"type": "z2m/latency/config", "background": False})
 
-    assert answer["result"] == {"config": {"background": False, "interval": 300}}
+    assert answer["result"] == {"config": {"background": False, "interval": 300, "zs_telemetry": False, "topo_interval": 300}}
     assert not [c for c in mqtt.async_publish.call_args_list if c.args[0].endswith("z2m_timing")]
 
 
@@ -2139,3 +2142,218 @@ async def test_shutting_down_ends_a_running_wake_up_test(
 
     assert event["event"] == {"type": "error", "message": "The Zigbee integration is shutting down."}
     assert engine._streams == {}
+
+
+# ------------------------------------------------- coordinator telemetry (SMLIGHT ZeroStack)
+
+
+def zs_block(
+    sent: int = 20, retried: int = 0, *, rssi: tuple[int, float] | None = (10, -60.0), noack: int = 0, fail: int = 0, aps: int = 0
+) -> dict:
+    """A `zs` block as the extension publishes it: `retried` of `sent` frames needed MAC retries."""
+    mac = {"0": sent - retried}
+    if retried:
+        mac["1"] = retried
+    block = {
+        "n": sent + fail,
+        "sent": sent,
+        "mac": {k: v for k, v in mac.items() if v},
+        "aps": aps,
+        "noack": noack,
+        "fail": fail,
+        "rssi": None,
+    }
+    if rssi is not None:
+        block["rssi"] = {"n": rssi[0], "last": round(rssi[1]), "min": round(rssi[1]) - 5, "mean": rssi[1]}
+    return block
+
+
+def topo_block(*, hops: int | None = 2, kind: int | None = 0, last_hop: str | None = RELAY, rssi: int = -70, at: int = NOON * 1000) -> dict:
+    return {"last_hop": last_hop, "rssi": rssi, "lqi": 120, "hops": hops, "hops_kind": kind, "age_s": 12, "at": at}
+
+
+@pytest.mark.parametrize(
+    ("label", "entry", "notes"),
+    [
+        ("three in ten needed a retry", {"zs": zs_block(10, 3)}, ["link_retries"]),
+        ("two in ten is not enough", {"zs": zs_block(10, 2)}, []),
+        ("nine commands are too few to say", {"zs": zs_block(9, 9)}, []),
+        ("weak acknowledgements", {"zs": zs_block(10, 0, rssi=(5, -85.0))}, ["weak_signal"]),
+        ("a little stronger is fine", {"zs": zs_block(10, 0, rssi=(5, -84.9))}, []),
+        ("four readings are too few", {"zs": zs_block(10, 0, rssi=(4, -95.0))}, []),
+        ("thirty rejected repeats", {"dup": {"aps": 20, "nwk": 10}}, ["dup_repeats"]),
+        ("twenty-nine are fine", {"dup": {"aps": 20, "nwk": 9}}, []),
+        ("two at once, in the listed order", {"zs": zs_block(10, 4, rssi=(5, -90.0))}, ["link_retries", "weak_signal"]),
+    ],
+)
+def test_coordinator_telemetry_only_ever_adds_worth_a_look_notes(
+    engine: Z2MLatency, clock: Clock, label: str, entry: dict, notes: list[str]
+) -> None:
+    view = plug_view(engine, clock, entry)
+    assert view["notes"] == notes, label
+    assert view["flags"] == [], "telemetry alone never makes a device need attention"
+
+
+def test_command_delivery_is_summarised_and_adds_up_across_windows(engine: Z2MLatency, clock: Clock) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"zs": zs_block(10, 3, noack=1, aps=2, rssi=(10, -60.0))}}))
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"zs": zs_block(10, 1, fail=2, aps=1, rssi=(10, -80.0))}}))
+    view = engine.report("24h", now=clock.now)["devices"][PLUG]["zs"]
+    assert view == {
+        "n": 22,
+        "sent": 20,
+        "fail": 2,
+        "noack": 1,
+        "aps": 3,
+        "mac": {"0": 16, "1": 4},
+        "retried": 4,
+        "retried_pct": 20.0,
+        "rssi": {"n": 20, "last": -80, "min": -85, "mean": -70.0},
+    }
+
+
+def test_the_coordinators_topology_snapshot_is_replaced_never_summed(engine: Z2MLatency, clock: Clock) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"topo": topo_block(hops=3, rssi=-70, at=NOON * 1000)}}))
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"topo": topo_block(hops=2, rssi=-60, at=(NOON + 60) * 1000)}}))
+    topo = engine.report("24h", now=clock.now)["devices"][PLUG]["topo"]
+    assert topo == {"last_hop": RELAY, "rssi": -60, "lqi": 120, "hops": 2, "hops_kind": 0, "age_s": 12, "at": NOON + 60}
+    # an older snapshot arriving later does not win
+    old = window(NOON + 120, {PLUG: {"topo": topo_block(hops=5, rssi=-90, at=(NOON - 600) * 1000)}})
+    deliver(engine, clock, old)
+    assert engine.report("24h", now=clock.now)["devices"][PLUG]["topo"]["hops"] == 2
+
+
+def test_repeats_the_coordinator_rejected_add_up(engine: Z2MLatency, clock: Clock) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"dup": {"aps": 3, "nwk": 1}}}))
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"dup": {"aps": 2, "nwk": 0}}}))
+    assert engine.report("24h", now=clock.now)["devices"][PLUG]["dup"] == {"aps": 5, "nwk": 1}
+
+
+def test_the_coordinators_hop_count_replaces_the_guess_when_it_is_known_or_direct(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    guessed = rx_hops({2: 12}, {RELAY: 12}, assumed=True)
+    view = plug_view(engine, clock, {"rx": guessed, "topo": topo_block(hops=4, kind=0)})
+    assert view["rx"]["hops"] == {
+        "typical": 4, "min": 4, "max": 4, "dist": {"4": 12}, "assumed": False, "source": "coordinator",
+    }
+    assert view["notes"] == ["far"], "a known 4 hops is far even before enough frames were counted"
+    assert view["topo"]["hops"] == 4
+
+
+@pytest.mark.parametrize(("kind", "hops"), [(2, 4), (None, None)])
+def test_an_estimated_or_unknown_hop_count_from_the_coordinator_is_not_trusted_over_ours(
+    engine: Z2MLatency, clock: Clock, kind: int | None, hops: int | None
+) -> None:
+    view = plug_view(engine, clock, {"rx": rx_hops({2: 12}, {RELAY: 12}), "topo": topo_block(hops=hops, kind=kind)})
+    assert view["rx"]["hops"]["typical"] == 2
+    assert "source" not in view["rx"]["hops"]
+
+
+def test_a_far_device_that_sent_nothing_is_still_far_by_the_coordinators_table(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    view = plug_view(engine, clock, {"topo": topo_block(hops=4, kind=1)})
+    assert view["rx"] is None
+    assert view["notes"] == ["far"]
+
+
+def test_garbage_in_the_telemetry_fields_is_dropped_and_the_rest_of_the_window_is_kept(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    entry = {
+        "rt": rt({2: 3}, 15.0),
+        "zs": {"n": "many", "sent": -4, "mac": {"9": 5, "x": "y"}, "rssi": {"n": 3, "mean": "loud"}},
+        "topo": {"last_hop": 7, "hops": "two", "at": "later"},
+        "dup": {"aps": "lots", "nwk": float("nan")},
+    }
+    view = plug_view(engine, clock, entry)
+    assert view["rt"]["n"] == 3
+    assert view["zs"] is None and view["topo"] is None and view["dup"] is None
+
+
+def test_history_saved_before_coordinator_telemetry_still_merges_with_new_data(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    deliver(engine, clock, window(NOON, {PLUG: {"rt": rt({2: 3}, 15.0)}}))
+    for tier in (engine.hourly, engine.daily):
+        for bucket in tier.values():
+            for key in ("zs", "topo", "dup"):
+                del bucket["dev"][PLUG][key]
+    deliver(engine, clock, window(NOON + 60, {PLUG: {"zs": zs_block(10, 0), "dup": {"aps": 1, "nwk": 1}}}))
+    view = engine.report("24h", now=clock.now)["devices"][PLUG]
+    assert view["rt"]["n"] == 3
+    assert view["zs"]["sent"] == 10
+    assert view["dup"] == {"aps": 1, "nwk": 1}
+
+
+async def test_the_telemetry_choice_defaults_to_off_and_is_remembered(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    assert engine.config["zs_telemetry"] is False
+    engine.set_installed(False, "bridge unreachable")
+    result = await engine.async_set_config(zs_telemetry=True, topo_interval=120)
+    assert result == {"config": {"background": True, "interval": 300, "zs_telemetry": True, "topo_interval": 120}}
+    await engine.async_flush()
+    saved = hass_storage["z2m.latency"]["data"]["config"]
+    assert saved["zs_telemetry"] is True and saved["topo_interval"] == 120
+
+    reloaded = Z2MLatency(hass, BASE, lambda: DEVICES)
+    await reloaded.async_load()
+    assert reloaded.config["zs_telemetry"] is True
+    assert reloaded.config["topo_interval"] == 120
+    assert reloaded.config["background"] is True, "setting one thing leaves the others alone"
+
+    hass_storage["z2m.latency"]["data"]["config"] = {"zs_telemetry": "yes", "topo_interval": "soon"}
+    broken = Z2MLatency(hass, BASE, lambda: DEVICES)
+    await broken.async_load()
+    assert broken.config["zs_telemetry"] is False
+    assert broken.config["topo_interval"] == 300
+
+
+async def test_an_extension_without_telemetry_is_not_asked_again_and_again(
+    hass: HomeAssistant, engine: Z2MLatency, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushes: list[int] = []
+
+    async def push() -> None:
+        pushes.append(1)
+
+    monkeypatch.setattr(engine, "_async_push_config", push)
+    old = {"background": True, "interval": 300}  # what an extension from before ZeroStack echoes
+    engine._sync_config(old, 1000.0)
+    await hass.async_block_till_done()
+    assert pushes == []
+
+    await engine.async_set_config(zs_telemetry=True)
+    engine._sync_config(old, 2000.0)  # it never echoes the new keys, so it is believed
+    await hass.async_block_till_done()
+    assert pushes == []
+    engine._sync_config({**old, "zs_telemetry": False, "topo_interval": 300}, 3000.0)  # a new one that disagrees
+    await hass.async_block_till_done()
+    assert pushes == [1]
+
+
+async def test_the_telemetry_setting_is_sent_to_the_extension_and_validated(
+    hass: HomeAssistant, loaded: MockConfigEntry, mqtt, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    engine = latency_of(hass, loaded)
+    engine.set_installed(True)
+
+    await client.send_json({"id": 1, "type": "z2m/latency/config", "zs_telemetry": True})
+    request = await published(mqtt, "bridge/request/z2m_timing")
+    assert request["action"] == "config"
+    assert request["zs_telemetry"] is True
+    assert request["background"] is True
+    reply(hass, request["transaction"], config={"background": True, "interval": 300, "zs_telemetry": True, "topo_interval": 300})
+    answer = await client.receive_json()
+    assert answer["success"], answer
+    assert answer["result"]["config"]["zs_telemetry"] is True
+    assert engine.config["zs_telemetry"] is True
+
+    bads = ({}, {"zs_telemetry": "on"}, {"topo_interval": 10}, {"topo_interval": 99999}, {"topo_interval": "soon"})
+    for number, bad in enumerate(bads, start=5):
+        refused = await ask(client, number, {"type": "z2m/latency/config", **bad})
+        assert refused["error"]["code"] == "invalid_format", bad
+    assert engine.config["zs_telemetry"] is True
+    assert engine.config["topo_interval"] == 300
