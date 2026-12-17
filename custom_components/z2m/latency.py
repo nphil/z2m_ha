@@ -1383,10 +1383,9 @@ class Z2MLatency:
         rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = hops_out = None
 
         # The coordinator's own record of the device (ZeroStack), when it is switched on.
-        # Its hop count is the route it keeps for sending to the device, read once every
-        # few minutes. It is shown as that and never replaces the hops counted on the
-        # device's own messages: measured against the route records, it reads one lower
-        # on about one device in five.
+        # Its hop count is the route it holds for the device when the table is read, once
+        # every few minutes. It is shown as that and never replaces the hops counted on
+        # the device's own messages, which say how each message actually arrived.
         topo = entry.get("topo")
         topo_hops = None
         if topo is not None:

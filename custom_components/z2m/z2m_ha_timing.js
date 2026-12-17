@@ -94,8 +94,8 @@
  * A witness that says 29 or 31 is what a record one relay off the frame's path looks
  * like, which is why an earlier version that took the start from the records shifted
  * counts by one. The coordinator's own device table (ZeroStack topology) is not used
- * here: its hop count is the route it keeps for sending, and it reads one lower than the
- * device's route record on about one device in five.
+ * here: its hop count is the route it holds when the table is read, every few minutes,
+ * not the path a given frame took.
  *
  * Report numbering (`rx.seq`). A ZCL frame a device originates carries that device's own
  * transaction sequence number (TSN), normally counting up by one (mod 256). From the
