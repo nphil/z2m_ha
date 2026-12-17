@@ -218,10 +218,12 @@ What it asks for, and what it never does:
 
 The coordinator's table never replaces the hops counted on a device's own messages.
 The two are different facts: `rx.hops` is how
-each message arrived, `topo.hops` is the route the coordinator keeps for sending, read
-once per `topo_interval`. Measured on a 65-device network on 2026-12-17, the table's
-count matched the device's own route record on 37 of 49 devices and read one or two
-lower on 12; one device whose every message arrived directly was listed at 2 to 3 hops.
+each message arrived, `topo.hops` is the route the coordinator holds for the device at
+the moment its table is read, once per `topo_interval`. Routes change between reads:
+on a 65-device network, five tables read 5 minutes apart matched the device's newest
+route record on 212 of 242 readings and were one hop off, in either direction, on the
+rest (no device was off on every read), and a device whose every message arrived
+directly was listed at 2 to 3 hops.
 So `topo.hops` is passed through as it is, the panel shows it ("The route the
 coordinator keeps to it has N hops") only for a device none of whose messages has had
 its hops counted, and it is used for one thing: such a device is noted `far` when that
