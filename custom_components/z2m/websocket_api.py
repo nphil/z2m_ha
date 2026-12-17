@@ -564,13 +564,22 @@ async def ws_latency_probe(hass, connection, msg, data) -> None:
 
 @websocket_api.require_admin
 @websocket_api.websocket_command(
-    {vol.Required("type"): "z2m/latency/config", vol.Required("background"): bool}
+    {
+        vol.Required("type"): "z2m/latency/config",
+        vol.Optional("background"): bool,
+        vol.Optional("zs_telemetry"): bool,
+        vol.Optional("topo_interval"): vol.All(int, vol.Range(min=60, max=3600)),
+    }
 )
 @websocket_api.async_response
 @_guard
 async def ws_latency_config(hass, connection, msg, data) -> None:
-    """Turn the extension's idle-time probing of mains devices on or off."""
-    connection.send_result(msg["id"], await data.latency.async_set_config(msg["background"]))
+    """Set the extension's preferences: idle-time probing, SMLIGHT coordinator telemetry (off by default)."""
+    settings = {k: msg[k] for k in ("background", "zs_telemetry", "topo_interval") if k in msg}
+    if not settings:
+        connection.send_error(msg["id"], "invalid_format", "Give at least one setting to change")
+        return
+    connection.send_result(msg["id"], await data.latency.async_set_config(**settings))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "z2m/latency/subscribe"})

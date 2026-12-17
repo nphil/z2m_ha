@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import Timing, { BOUNDS, RadioClock, UnpiReader, bucketIndex, classifyError } from "../custom_components/z2m/z2m_ha_timing.js";
+import Timing, { BOUNDS, RadioClock, UnpiReader, ZS_NEVER, ZS_WANT_ALLOWED, bucketIndex, classifyError, cobsEncode, cobsMuxFrame, crc16x25, isZsSrsp, parseCapsReply, parseDupStats, parseExtConfirm, parseTopologyPage, zsCapsFrame } from "../custom_components/z2m/z2m_ha_timing.js";
 
 const unhandled = [];
 process.on("unhandledRejection", (reason) => unhandled.push(reason));
@@ -664,7 +664,7 @@ await test("another adapter, or missing methods, only switch features off in cap
     await plugRound(w, 55);
     await w.clock.advance(60_000);
     const [window] = w.windows();
-    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, hops: false, seq: false, wake: false, probe: true });
+    assert.deepEqual(window.caps, { adapter: "EmberAdapter", round_trips: true, attempts: false, radio_clock: false, routes: false, hops: false, seq: false, wake: false, probe: true, zs: "off", zs_have: 0, zs_features: null, zs_nodes: null });
     assert.equal(window.devices[IEEE.plug].rt.n, 1);
     assert.equal(window.devices[IEEE.plug].rt.queue_max, null);
     assert.equal(window.bridge.clock.state, "unavailable");
@@ -726,8 +726,8 @@ await eachMode("a full window: round trips, failures, retries, queue wait, rx, p
     assert.ok(win.t1 - win.t0 >= 59_000 && win.t1 - win.t0 <= 61_000);
     assert.ok(win.sent_at >= win.t1);
     assert.equal(win.boot, w.clock.epoch + 1000);
-    assert.deepEqual(win.config, { background: true, interval: 300 });
-    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, hops: raw, seq: raw, wake: false, probe: true });
+    assert.deepEqual(win.config, { background: true, interval: 300, zs_telemetry: false, topo_interval: 300 });
+    assert.deepEqual(win.caps, { adapter: "ZStackAdapter", round_trips: true, attempts: true, radio_clock: true, routes: true, hops: raw, seq: raw, wake: false, probe: true, zs: "off", zs_have: 0, zs_features: null, zs_nodes: null });
     assert.deepEqual(win.bridge.loop_lag_ms, { p50: 0.4, p99: 3.1, max: 12 });
     assert.deepEqual(win.bridge.clock.state, "learning");
     assert.deepEqual(win.bridge.transport, { n: 0, h: {}, max: null }, "no transport before the clock locks");
@@ -1168,7 +1168,7 @@ await test("config: applied, clamped, validated, and always answered", async () 
     const w = world();
     await w.ext.start();
     await w.request({ transaction: "c1", action: "config", background: false, interval: 120 });
-    assert.deepEqual(w.responses().at(-1), { transaction: "c1", config: { background: false, interval: 120 } });
+    assert.deepEqual(w.responses().at(-1), { transaction: "c1", config: { background: false, interval: 120, zs_telemetry: false, topo_interval: 300 } });
     await w.request({ transaction: "c2", action: "config", interval: 5 });
     assert.deepEqual(w.responses().at(-1).config.interval, 60);
     await w.request({ transaction: "c3", action: "config", background: "yes" });
@@ -1177,7 +1177,7 @@ await test("config: applied, clamped, validated, and always answered", async () 
     await w.request({ transaction: "c4", action: "config", interval: "soon" });
     assert.match(w.responses().at(-1).error, /interval/);
     await w.clock.advance(60_000);
-    assert.deepEqual(w.windows()[0].config, { background: false, interval: 60 }, "the window echoes the live config");
+    assert.deepEqual(w.windows()[0].config, { background: false, interval: 60, zs_telemetry: false, topo_interval: 300 }, "the window echoes the live config");
     await w.ext.stop();
 });
 
@@ -2021,6 +2021,674 @@ await test("report numbering: without the raw stream nothing is counted and caps
     assert.equal(win.devices[IEEE.sensor].rx.seq, undefined);
     await w.ext.stop();
 });
+
+
+/* ------------------------------------------------------------------ ZeroStack coordinator telemetry */
+
+const hexOf = (buffer) => Buffer.from(buffer).toString("hex");
+
+/** herdsman's AsyncMutex, as far as the extension relies on it: one job at a time, in order. */
+class FakeQueue {
+    tail = Promise.resolve();
+    running = 0;
+    maxRunning = 0;
+    run(fn) {
+        const job = this.tail.then(async () => {
+            this.running++;
+            this.maxRunning = Math.max(this.maxRunning, this.running);
+            try {
+                return await fn();
+            } finally {
+                this.running--;
+            }
+        });
+        this.tail = job.catch(() => {});
+        return job;
+    }
+}
+
+function topoEntry({ nwk, ieee, lastHop = nwk, rssi = -60, lqi = 200, hops = 1, kind = 1, age = 5 }) {
+    const d = Buffer.alloc(18);
+    d.writeUInt16LE(nwk, 0);
+    Buffer.from(ieee.slice(2), "hex").reverse().copy(d, 2);
+    d.writeUInt16LE(lastHop, 10);
+    d.writeInt8(rssi, 12);
+    d[13] = lqi;
+    d[14] = hops;
+    d[15] = kind;
+    d.writeUInt16LE(age, 16);
+    return d;
+}
+
+function topoPage({ status = 0, generation = 1, next = 0xffff, entries = [] }) {
+    const head = Buffer.alloc(6);
+    head[0] = status;
+    head.writeUInt16LE(generation, 1);
+    head.writeUInt16LE(next, 3);
+    head[5] = entries.length;
+    return Buffer.concat([head, ...entries]);
+}
+
+function extConfirm({ status = 0, dst, macRetries = 0, rssi = -50, lqi = 200, aps = 0 }) {
+    const d = Buffer.alloc(10);
+    d[0] = status;
+    d[1] = 1;
+    d[2] = 7;
+    d.writeUInt16LE(dst, 3);
+    d[6] = macRetries;
+    d.writeInt8(rssi === "none" ? 0x7f : rssi, 7);
+    d[8] = lqi;
+    d[9] = aps;
+    return unpi(0x44, 0x80, d);
+}
+
+/**
+ * A ZStack znp as the extension meets it: a class with a prototype `onFrame` that the
+ * real parser calls through `this`, an AsyncMutex `queue`, a `transport` with `write`,
+ * and a pretend SMLIGHT coordinator behind `transport.write` (scripted by `coord`).
+ */
+class FakeZnp extends EventEmitter {
+    constructor(clock, coord) {
+        super();
+        this.clock = clock;
+        this.coord = coord;
+        this.queue = new FakeQueue();
+        this.herdsman = []; // frames herdsman's parser was given
+        this.requests = [];
+        this.transport = new EventEmitter();
+        this.transport.isOpen = true;
+        this.transport.write = (buffer) => this.#write(Buffer.from(buffer));
+        // herdsman's own "data" listener: cut the stream into frames, call `this.onFrame`.
+        this.transport.on("data", (chunk) => {
+            let pos = 0;
+            while (pos + 5 <= chunk.length && chunk[pos] === 0xfe) {
+                const length = chunk[pos + 1];
+                const end = pos + length + 5;
+                if (end > chunk.length) break;
+                this.onFrame(chunk.subarray(pos, end), length, 4 + length);
+                pos = end;
+            }
+        });
+    }
+    onFrame(buffer, dataLength, fcsPosition) {
+        this.herdsman.push({ buffer: Buffer.from(buffer), dataLength, fcsPosition });
+    }
+    request(subsystem, command, payload) {
+        this.requests.push({ subsystem, command, payload });
+        return this.queue.run(async () => ({ payload: { capabilities: this.coord.caps } }));
+    }
+    #write(buffer) {
+        const coord = this.coord;
+        coord.writes.push({ hex: hexOf(buffer), queued: this.queue.running > 0, at: this.clock.now });
+        const reply = (cmd1, data) => queueMicrotask(() => this.transport.emit("data", unpi(0x61, cmd1, data)));
+        if (buffer[0] === 0x00) {
+            coord.onCobs?.();
+            return;
+        }
+        if (buffer[0] !== 0xfe || buffer[2] !== 0x21) return;
+        const cmd1 = buffer[3];
+        if (coord.silent.has(cmd1)) return;
+        if (cmd1 === 0x73) {
+            const want = buffer[5];
+            if (want & 0x05) coord.violations.push(want);
+            const have = coord.grant !== null ? coord.grant : want & coord.supported;
+            if (coord.capsReply) return reply(cmd1, coord.capsReply(have));
+            const out = Buffer.alloc(11);
+            out[0] = 0;
+            out[1] = 1;
+            out[2] = have;
+            out.writeUInt16LE(766, 3);
+            out.writeUInt16LE(coord.nodes, 5);
+            out.writeUInt32LE(coord.features, 7);
+            reply(cmd1, out);
+        } else if (cmd1 === 0x72) {
+            const cursor = buffer[4] | (buffer[5] << 8);
+            coord.cursors.push(cursor);
+            reply(cmd1, coord.topo(cursor, coord.cursors.length));
+        } else if (cmd1 === 0x74) {
+            reply(cmd1, coord.dup(buffer[4]));
+        }
+    }
+}
+
+/** A world whose adapter has the fake znp, plus the pretend coordinator. */
+function zsWorld({ coord: overrides = {}, withGroup = true } = {}) {
+    const w = world({ raw: true });
+    const coord = {
+        caps: 0x2000 | 0x0001,
+        supported: 0x2a,
+        features: 0x0100 | 0x08 | 0x02,
+        nodes: 250,
+        grant: null,
+        capsReply: null,
+        silent: new Set(),
+        writes: [],
+        violations: [],
+        cursors: [],
+        topo: () => topoPage({}),
+        dup: () => Buffer.from([0, 0, 0, 0]),
+        onCobs: null,
+        ...overrides,
+    };
+    const znp = new FakeZnp(w.clock, coord);
+    w.adapter.znp = znp;
+    if (withGroup) {
+        w.adapter.groupCalls = [];
+        w.adapter.sendZclFrameToGroup = function (id) {
+            this.groupCalls.push(id);
+            return w.clock.sleep(10);
+        };
+    }
+    w.znp = znp;
+    w.coord = coord;
+    w.zsOn = async () => {
+        await w.request({ transaction: "zs-on", action: "config", zs_telemetry: true });
+        await w.clock.advance(5000);
+        await w.clock.advance(0);
+    };
+    w.confirm = (frame) => znp.transport.emit("data", frame);
+    return w;
+}
+
+const capsHex = (want) => hexOf(unpi(0x21, 0x73, [1, want, 1]));
+const entryFor = (w, name, extra = {}) => topoEntry({ nwk: w.by(name).zh.networkAddress, ieee: w.by(name).ieeeAddr, ...extra });
+
+await test("zerostack: the pure pieces (CRC-16/X-25 and COBS match the spec's SYS_PING example, masks, parsers)", () => {
+    assert.equal(crc16x25([0x01, 0x21, 0x01]), 0xb772);
+    assert.equal(hexOf(cobsMuxFrame(1, 0x21, 0x01, [])), "00" + "060121017" + "2b700");
+    assert.equal(hexOf(cobsEncode([0, 0])), "010101");
+    assert.equal(cobsEncode(Array(300).fill(7)).includes(0), false);
+    assert.equal(ZS_WANT_ALLOWED, 0x2a);
+    assert.equal(ZS_WANT_ALLOWED & ZS_NEVER, 0, "COBS-Mux and EXT_INCOMING are never part of what is requested");
+    for (let want = 0; want < 256; want++) assert.equal(zsCapsFrame(want)[5] & 0x05, 0, `want ${want} must be masked`);
+    assert.equal(zsCapsFrame(0xff)[5], 0x2a);
+    assert.equal(hexOf(zsCapsFrame(0x2a)), capsHex(0x2a));
+    assert.equal(parseCapsReply(Buffer.alloc(10)), null);
+    assert.equal(parseCapsReply(Buffer.alloc(12)), null);
+    assert.equal(parseExtConfirm(Buffer.alloc(3)), null);
+    assert.equal(parseExtConfirm(Buffer.alloc(11)), null);
+    assert.equal(parseTopologyPage(Buffer.from([0, 0, 0, 0xff, 0xff, 1])), null, "an entry is announced but missing");
+    assert.equal(parseTopologyPage(Buffer.from([2, 0, 0, 0xff, 0xff, 0])), null, "a refusal is not a page");
+    assert.equal(parseDupStats(Buffer.from([2, 0, 0, 0])), null);
+    const good = unpi(0x61, 0x73, Buffer.alloc(11));
+    assert.equal(isZsSrsp(good), true);
+    assert.equal(isZsSrsp(unpi(0x61, 0x70, [0])), false);
+    assert.equal(isZsSrsp(unpi(0x61, 0x01, [0, 0])), false);
+    assert.equal(isZsSrsp(unpi(0x41, 0x73, [0])), false);
+    const bad = Buffer.from(good);
+    bad[bad.length - 1] ^= 1;
+    assert.equal(isZsSrsp(bad), false);
+});
+
+await test("zerostack: off by default sends nothing, hooks nothing and publishes no ZeroStack fields", async () => {
+    const w = zsWorld();
+    const proto = Object.getPrototypeOf(w.znp).onFrame;
+    await w.ext.start();
+    w.report(0x1111);
+    await w.clock.advance(300_000);
+    assert.deepEqual(w.coord.writes, []);
+    assert.deepEqual(w.znp.requests, [], "not even a ping");
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    assert.equal(w.znp.onFrame, proto);
+    assert.equal(Object.hasOwn(w.adapter, "sendZclFrameToGroup"), true, "the adapter's own group method is untouched");
+    const win = w.windows()[0];
+    assert.equal(win.caps.zs, "off");
+    assert.equal(win.bridge.zs, undefined);
+    assert.equal(win.devices[IEEE.plug].zs, undefined);
+    assert.equal(win.devices[IEEE.plug].topo, undefined);
+    await w.ext.stop();
+    assert.deepEqual(w.coord.writes, [], "stop() has nothing to undo");
+});
+
+await test("zerostack: switched on, it pings first and then sends exactly one SYS_ZS_CAPS request, inside the queue", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.request({ transaction: "t1", action: "config", zs_telemetry: true });
+    assert.deepEqual(w.coord.writes, [], "the start is delayed");
+    await w.clock.advance(5000);
+    await w.clock.advance(0);
+    assert.deepEqual(w.znp.requests, [{ subsystem: 1, command: "ping", payload: { capabilities: 1 } }]);
+    assert.equal(w.coord.writes.length, 1);
+    assert.equal(w.coord.writes[0].hex, capsHex(0x2a));
+    assert.equal(w.coord.writes[0].hex.slice(0, 10), "fe03217301", "want sits at byte 5 of a 3-byte request");
+    assert.equal(w.coord.writes[0].queued, true, "written while holding herdsman's queue");
+    assert.equal(w.znp.queue.maxRunning, 1);
+    assert.equal(w.coord.violations.length, 0);
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), true);
+    const win = await lastWindow(w);
+    assert.equal(win.caps.zs, "on");
+    assert.equal(win.caps.zs_have, 0x2a & w.coord.supported);
+    assert.equal(win.caps.zs_features, w.coord.features);
+    assert.equal(win.caps.zs_nodes, 250);
+    assert.deepEqual(win.config, { background: true, interval: 300, zs_telemetry: true, topo_interval: 300 });
+    assert.equal(win.bridge.zs.state, "on");
+    await w.ext.stop();
+});
+
+await test("zerostack: no ZeroStack ping bit, no request ever: a plain Z-Stack coordinator is left alone", async () => {
+    const w = zsWorld({ coord: { caps: 0x0001 } });
+    const proto = Object.getPrototypeOf(w.znp).onFrame;
+    await w.ext.start();
+    await w.zsOn();
+    assert.equal(w.znp.requests.length, 1);
+    assert.deepEqual(w.coord.writes, []);
+    assert.equal(w.znp.onFrame, proto);
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    assert.equal((await lastWindow(w)).caps.zs, "unsupported");
+    await w.ext.stop();
+});
+
+await test("zerostack: a znp of an unexpected shape is reported as unsupported and nothing is sent", async () => {
+    const w = zsWorld();
+    w.znp.queue = undefined;
+    await w.ext.start();
+    await w.zsOn();
+    assert.deepEqual(w.coord.writes, []);
+    assert.deepEqual(w.znp.requests, []);
+    assert.equal((await lastWindow(w)).caps.zs, "unsupported");
+    await w.ext.stop();
+});
+
+await test("zerostack: our replies are consumed, every other frame reaches herdsman untouched", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    assert.equal(w.znp.herdsman.length, 0, "the SYS_ZS_CAPS reply never reached herdsman");
+    const incoming = incomingFrame({ nwk: 0x1111 });
+    const route = srcRtgFrame(0x1111, [0x3333]);
+    const ping = unpi(0x61, 0x01, [0x93, 0x07]);
+    const stray = unpi(0x61, 0x72, [0x00, 0, 0, 0xff, 0xff, 0]);
+    const reset = unpi(0x41, 0x80, [0, 2, 0, 2, 0, 0]);
+    w.znp.transport.emit("data", Buffer.concat([incoming, stray, route, ping]));
+    w.znp.transport.emit("data", reset);
+    const seen = w.znp.herdsman.map((f) => hexOf(f.buffer));
+    assert.deepEqual(seen, [hexOf(incoming), hexOf(route), hexOf(ping), hexOf(reset)]);
+    for (const f of w.znp.herdsman) assert.equal(f.dataLength, f.buffer.length - 5);
+    await w.ext.stop();
+});
+
+await test("zerostack: extended confirms are attributed per device; 3-byte confirms, broadcasts and unknown addresses are ignored", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    w.confirm(extConfirm({ dst: 0x1111, macRetries: 0, rssi: -50, lqi: 210 }));
+    w.confirm(extConfirm({ dst: 0x1111, macRetries: 1, rssi: -70, aps: 1 }));
+    w.confirm(extConfirm({ dst: 0x1111, macRetries: 5, rssi: -60, aps: 2 }));
+    w.confirm(extConfirm({ dst: 0x1111, status: 0xe9, macRetries: 3, rssi: "none", lqi: 0 }));
+    w.confirm(extConfirm({ dst: 0x1111, status: 0xcd, macRetries: 0, rssi: "none", lqi: 0xff }));
+    w.confirm(unpi(0x44, 0x80, [0, 1, 7])); // the plain 3-byte form
+    w.confirm(extConfirm({ dst: 0xfffd })); // broadcast
+    w.confirm(extConfirm({ dst: 0xfff8 }));
+    w.confirm(extConfirm({ dst: 0x7777 })); // nobody we know
+    w.confirm(extConfirm({ dst: 0x0000 })); // the coordinator
+    w.confirm(extConfirm({ dst: 0x3333, macRetries: 0, rssi: -40 }));
+    const win = await lastWindow(w);
+    assert.deepEqual(win.devices[IEEE.plug].zs, {
+        n: 5,
+        sent: 4,
+        mac: { 0: 1, 1: 1, 3: 2 },
+        aps: 3,
+        noack: 1,
+        fail: 2,
+        rssi: { n: 3, last: -60, min: -70, mean: -60 },
+    });
+    assert.equal(win.devices[IEEE.relay].zs.n, 1);
+    assert.equal(win.devices[IEEE.relay].zs.rssi.mean, -40);
+    assert.equal(win.devices[IEEE.sensor]?.zs, undefined);
+    // the next window starts from zero
+    assert.equal((await lastWindow(w)).devices[IEEE.plug]?.zs, undefined);
+    await w.ext.stop();
+});
+
+await test("zerostack: a confirm whose address equals the group being sent to is not a device's", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    const send = w.adapter.sendZclFrameToGroup(0x1111);
+    assert.equal(typeof send.then, "function", "the original promise comes back");
+    w.confirm(extConfirm({ dst: 0x1111 })); // the group's confirm
+    await w.clock.advance(20);
+    w.confirm(extConfirm({ dst: 0x1111 })); // the device's own, after the group send ended
+    const win = await lastWindow(w);
+    assert.equal(win.devices[IEEE.plug].zs.n, 1);
+    assert.deepEqual(w.adapter.groupCalls, [0x1111]);
+    await w.ext.stop();
+});
+
+await test("zerostack: topology pages are walked from cursor 0 and published per device", async () => {
+    const pages = () => ({
+        0: topoPage({
+            generation: 4,
+            next: 2,
+            entries: [
+                entryFor(w0(), "Kitchen plug", { lastHop: 0x3333, rssi: -72, lqi: 90, hops: 2, kind: 0, age: 12 }),
+                entryFor(w0(), "Stairs relay", { rssi: -41, lqi: 250, hops: 1, kind: 1, age: 0xffff }),
+            ],
+        }),
+        2: topoPage({
+            generation: 4,
+            next: 0xffff,
+            entries: [
+                entryFor(w0(), "Hall sensor", { lastHop: 0x9999, hops: 0, kind: 0xff, age: 30 }),
+                entryFor(w0(), "Lounge bulb", { lastHop: 0x4444, rssi: -80, lqi: 40, hops: 3, kind: 2, age: 7 }),
+            ],
+        }),
+    });
+    const w0 = () => w;
+    const w = zsWorld({ coord: { topo: (cursor) => pages()[cursor] } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    assert.deepEqual(w.coord.cursors, [0, 2]);
+    assert.equal(w.coord.writes.at(-2).hex, hexOf(unpi(0x21, 0x72, [0, 0])));
+    assert.equal(w.coord.writes.at(-1).hex, hexOf(unpi(0x21, 0x72, [2, 0])));
+    assert.equal(w.coord.writes.at(-1).queued, true);
+    const win = await lastWindow(w);
+    assert.deepEqual(win.devices[IEEE.plug].topo, { last_hop: IEEE.relay, rssi: -72, lqi: 90, hops: 2, hops_kind: 0, age_s: 12, at: win.devices[IEEE.plug].topo.at });
+    assert.equal(win.devices[IEEE.relay].topo.last_hop, "self");
+    assert.equal(win.devices[IEEE.relay].topo.age_s, null, "0xFFFF is 'not heard since boot'");
+    assert.equal(win.devices[IEEE.sensor].topo.last_hop, null, "an address nobody knows");
+    assert.equal(win.devices[IEEE.sensor].topo.hops, null);
+    assert.equal(win.devices[IEEE.sensor].topo.hops_kind, null);
+    assert.equal(win.devices[IEEE.bulb].topo.last_hop, "self");
+    assert.equal(win.devices[IEEE.bulb].topo.hops_kind, 2);
+    assert.deepEqual({ ...win.bridge.zs.topo, at: 0 }, { at: 0, generation: 4, n: 4, pages: 2 });
+    // and again after topo_interval (300 s by default)
+    const before = w.coord.cursors.length;
+    await w.clock.advance(200_000);
+    assert.equal(w.coord.cursors.length, before);
+    await w.clock.advance(60_000);
+    assert.equal(w.coord.cursors.length, before + 2);
+    await w.ext.stop();
+});
+
+await test("zerostack: a table that changes between pages is read again once, then accepted", async () => {
+    const calls = [];
+    let w;
+    const gens = [5, 6, 7, 8]; // the generation each page answer carries
+    const topo = (cursor) => {
+        calls.push(cursor);
+        const generation = gens[calls.length - 1] ?? 8;
+        return cursor === 0
+            ? topoPage({ generation, next: 1, entries: [entryFor(w, "Kitchen plug")] })
+            : topoPage({ generation, next: 0xffff, entries: [entryFor(w, "Stairs relay")] });
+    };
+    w = zsWorld({ coord: { topo } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    // first pass: 0 (gen 5), 1 (gen 6, changed) -> restart: 0 (gen 7), 1 (gen 8, changed again, accepted)
+    assert.deepEqual(calls, [0, 1, 0, 1]);
+    const win = await lastWindow(w);
+    assert.ok(win.devices[IEEE.plug].topo && win.devices[IEEE.relay].topo, "the second pass is kept");
+    assert.equal(win.bridge.zs.topo.generation, 8);
+    await w.ext.stop();
+});
+
+await test("zerostack: topology paging is capped, never advances backwards and times out without holding the queue", async () => {
+    let w;
+    w = zsWorld({ coord: { topo: (cursor) => topoPage({ generation: 1, next: cursor + 1, entries: [] }) } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    assert.equal(w.coord.cursors.length, 64, "at most 64 pages");
+    assert.equal((await lastWindow(w)).devices[IEEE.plug]?.topo, undefined, "an unfinished dump is not published");
+    await w.ext.stop();
+
+    w = zsWorld({ coord: { topo: (cursor) => topoPage({ generation: 1, next: cursor, entries: [] }) } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    assert.equal(w.coord.cursors.length, 1, "a cursor that does not advance ends the walk");
+    await w.ext.stop();
+
+    w = zsWorld();
+    w.coord.silent.add(0x72);
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    assert.equal(w.coord.cursors.length, 0, "silent coordinator: it is not even in the page counter");
+    assert.equal(w.coord.writes.filter((x) => x.hex.includes("2172")).length, 1);
+    // herdsman's own request, queued behind ours, waits for the 2 s timeout and then runs
+    let done = false;
+    const mine = w.znp.request(1, "ping", {}).then(() => (done = true));
+    await w.clock.advance(1500);
+    assert.equal(done, false, "ours still holds the queue");
+    await w.clock.advance(1000);
+    await mine;
+    assert.equal(done, true, "released after the timeout");
+    assert.equal(w.znp.queue.maxRunning, 1);
+    await w.ext.stop();
+});
+
+await test("zerostack: the topology dump switches itself off after three bad answers; the rest keeps working", async () => {
+    const w = zsWorld({ coord: { topo: () => Buffer.from([0x0a, 0, 0, 0xff, 0xff, 0]) } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(3000);
+    await w.clock.advance(300_000);
+    await w.clock.advance(300_000);
+    await w.clock.advance(300_000);
+    assert.equal(w.coord.cursors.length, 3);
+    assert.ok(w.logs.some((l) => /topology dump failed three times/.test(l)));
+    w.confirm(extConfirm({ dst: 0x1111 }));
+    const win = await lastWindow(w);
+    assert.equal(win.caps.zs, "on");
+    assert.equal(win.devices[IEEE.plug].zs.n, 1);
+    await w.ext.stop();
+});
+
+await test("zerostack: duplicate counters are read and cleared once per window and only when the firmware has them", async () => {
+    const reads = [];
+    let reply = Buffer.from([0, 2, 3, 0, 0x11, 0x11, 4, 1, 0x33, 0x33, 0, 2]);
+    const dup = (flag) => {
+        reads.push(flag);
+        const out = reply;
+        reply = Buffer.from([0, 0, 0, 0]);
+        return out;
+    };
+    let w = zsWorld({ coord: { features: 0x0100 | 0x08 | 0x20, dup } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(60_000); // window 1 closes, the read follows it
+    await w.clock.advance(60_000); // window 2 carries the counts
+    assert.deepEqual(reads, [0, 0], "[0x00] means read and clear, and it is asked once per window");
+    assert.ok(w.coord.writes.some((x) => x.hex === hexOf(unpi(0x21, 0x74, [0]))));
+    const wins = w.windows();
+    assert.deepEqual(wins[1].devices[IEEE.plug].dup, { aps: 4, nwk: 1 });
+    assert.deepEqual(wins[1].devices[IEEE.relay].dup, { aps: 0, nwk: 2 });
+    assert.equal(wins[1].bridge.zs.dup_overflow, 3);
+    assert.equal(wins[2]?.devices[IEEE.plug]?.dup, undefined, "cleared");
+    await w.ext.stop();
+
+    // firmware 1.0.3: no dup feature, so no request
+    w = zsWorld({ coord: { features: 0x0100 | 0x08 | 0x02, dup } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(180_000);
+    assert.equal(w.coord.writes.some((x) => x.hex.includes("2174")), false);
+    assert.equal(w.coord.violations.length, 0);
+    await w.ext.stop();
+});
+
+await test("zerostack: granted COBS-Mux is undone with a COBS-framed want=0, then a plain one; the feature stays off", async () => {
+    let w;
+    w = zsWorld({ coord: { grant: 0x03 } });
+    w.coord.onCobs = () => (w.coord.grant = null);
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(1000);
+    const writes = w.coord.writes.map((x) => x.hex);
+    assert.equal(writes[0], capsHex(0x2a));
+    assert.equal(writes[1], hexOf(cobsMuxFrame(1, 0x21, 0x73, [1, 0, 1])), "the undo is COBS framed");
+    assert.equal(writes[2], capsHex(0));
+    assert.equal(writes.length, 3);
+    assert.ok(w.coord.writes.every((x) => x.queued), "all of it inside the queue");
+    // the COBS frame is well-formed: delimiter, no zero inside, a valid CRC
+    const cobs = Buffer.from(writes[1], "hex");
+    assert.equal(cobs[0], 0);
+    assert.equal(cobs.at(-1), 0);
+    assert.equal(cobs.subarray(1, -1).includes(0), false);
+    const body = [1, 0x21, 0x73, 1, 0, 1];
+    const crc = crc16x25(body);
+    assert.deepEqual([...cobs.subarray(1, -1)], [...cobsEncode([...body, crc & 0xff, crc >>> 8])]);
+    assert.ok(w.logs.some((l) => l.startsWith("error:") && /never requested/.test(l)));
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false, "the frame hook is given back");
+    assert.equal((await lastWindow(w)).caps.zs, "refused");
+    // sticky for the run, even after a coordinator reset or a new switch
+    w.znp.transport.emit("data", unpi(0x41, 0x80, [0, 2, 0, 2, 0, 0]));
+    await w.request({ transaction: "again", action: "config", zs_telemetry: false });
+    await w.request({ transaction: "again2", action: "config", zs_telemetry: true });
+    await w.clock.advance(60_000);
+    assert.equal(w.coord.writes.length, 3);
+    await w.ext.stop();
+});
+
+await test("zerostack: granted EXT_INCOMING alone, or any bit never asked for, is reset without a COBS frame", async () => {
+    for (const grant of [0x04, 0x10, 0x22 | 0x04]) {
+        const w = zsWorld({ coord: { grant } });
+        await w.ext.start();
+        await w.zsOn();
+        await w.clock.advance(1000);
+        const writes = w.coord.writes.map((x) => x.hex);
+        assert.deepEqual(writes, [capsHex(0x2a), capsHex(0)], `grant ${grant}`);
+        assert.equal((await lastWindow(w)).caps.zs, "refused");
+        assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+        await w.ext.stop();
+    }
+});
+
+await test("zerostack: a malformed or refusing SYS_ZS_CAPS reply switches the feature off and sends want=0", async () => {
+    const shapes = {
+        "ten bytes": (have) => Buffer.from([0, 1, have, 0, 0, 0, 0, 0, 0, 0]),
+        "bad status": (have) => Buffer.from([2, 1, have, 0, 0, 0, 0, 0, 0, 0, 0]),
+        "other version": (have) => Buffer.from([0, 2, have, 0, 0, 0, 0, 0, 0, 0, 0]),
+    };
+    for (const [name, capsReply] of Object.entries(shapes)) {
+        const w = zsWorld({ coord: { capsReply } });
+        await w.ext.start();
+        await w.zsOn();
+        await w.clock.advance(1000);
+        assert.deepEqual(
+            w.coord.writes.map((x) => x.hex),
+            [capsHex(0x2a), capsHex(0)],
+            name,
+        );
+        w.confirm(extConfirm({ dst: 0x1111 }));
+        const win = await lastWindow(w);
+        assert.equal(win.caps.zs, "error", name);
+        assert.equal(win.devices[IEEE.plug]?.zs, undefined, "nothing is collected without a valid grant");
+        await w.ext.stop();
+    }
+    const w = zsWorld({ coord: { silent: new Set([0x73]) } });
+    await w.ext.start();
+    await w.zsOn();
+    await w.clock.advance(2500);
+    assert.equal((await lastWindow(w)).caps.zs, "error", "no reply at all");
+    await w.ext.stop();
+});
+
+await test("zerostack: stop() sends want=0 through the queue and puts every hook back exactly", async () => {
+    const w = zsWorld();
+    const proto = Object.getPrototypeOf(w.znp).onFrame;
+    const group = w.adapter.sendZclFrameToGroup;
+    await w.ext.start();
+    await w.zsOn();
+    assert.notEqual(w.znp.onFrame, proto);
+    assert.notEqual(w.adapter.sendZclFrameToGroup, group);
+    await w.ext.stop();
+    assert.equal(w.coord.writes.at(-1).hex, capsHex(0));
+    assert.equal(w.coord.writes.at(-1).queued, true);
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    assert.equal(w.znp.onFrame, proto);
+    assert.equal(w.adapter.sendZclFrameToGroup, group);
+    assert.equal(w.znp.transport.listenerCount("data"), 1, "only herdsman's own listener is left");
+    assert.equal(w.clock.timers.length, 0);
+    // the want=0 reply was consumed too
+    assert.equal(w.znp.herdsman.length, 0);
+    await w.ext.stop(); // twice is harmless
+});
+
+await test("zerostack: stop() cannot hang on a coordinator that never answers", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    w.coord.silent.add(0x73);
+    const stopping = w.ext.stop();
+    await w.clock.until(stopping, 500, 10_000);
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    assert.equal(w.coord.writes.at(-1).hex, capsHex(0));
+});
+
+await test("zerostack: switching the setting off sends want=0 and stops everything; switching it on again starts over", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    await w.request({ transaction: "off", action: "config", zs_telemetry: false });
+    await w.clock.advance(100);
+    assert.equal(w.coord.writes.at(-1).hex, capsHex(0));
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    const count = w.coord.writes.length;
+    w.confirm(extConfirm({ dst: 0x1111 }));
+    const win = await lastWindow(w);
+    assert.equal(win.caps.zs, "off");
+    assert.equal(win.devices[IEEE.plug]?.zs, undefined);
+    assert.equal(win.devices[IEEE.plug]?.topo, undefined);
+    await w.clock.advance(600_000);
+    assert.equal(w.coord.writes.length, count, "nothing more is sent while it is off");
+    await w.zsOn();
+    assert.equal(w.coord.writes.at(-1).hex.startsWith("fe0321730 1".replace(" ", "")), true);
+    assert.equal((await lastWindow(w)).caps.zs, "on");
+    await w.ext.stop();
+});
+
+await test("zerostack: a coordinator reset (SYS_RESET_IND) negotiates again after a pause", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    const first = w.coord.writes.filter((x) => x.hex === capsHex(0x2a)).length;
+    assert.equal(first, 1);
+    w.znp.transport.emit("data", unpi(0x41, 0x80, [0, 2, 0, 2, 0, 0]));
+    await w.clock.advance(5000);
+    assert.equal(w.coord.writes.filter((x) => x.hex === capsHex(0x2a)).length, 1, "it waits for the coordinator to come back");
+    await w.clock.advance(6000);
+    assert.equal(w.coord.writes.filter((x) => x.hex === capsHex(0x2a)).length, 2);
+    assert.equal((await lastWindow(w)).caps.zs, "on");
+    await w.ext.stop();
+});
+
+await test("zerostack: a newer copy of the extension retires the old one, which sends want=0 first", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.zsOn();
+    const next = w.create();
+    await next.start();
+    await w.clock.advance(100);
+    assert.equal(w.coord.writes.at(-1).hex, capsHex(0));
+    assert.equal(w.coord.writes.at(-1).queued, true);
+    assert.equal(Object.hasOwn(w.znp, "onFrame"), false);
+    assert.equal(w.znp.herdsman.length, 0);
+    await next.stop();
+    await w.ext.stop();
+});
+
+await test("zerostack: config requests validate zs_telemetry and clamp topo_interval", async () => {
+    const w = zsWorld();
+    await w.ext.start();
+    await w.request({ transaction: "a", action: "config", zs_telemetry: "yes" });
+    assert.match(w.responses().at(-1).error, /zs_telemetry/);
+    await w.request({ transaction: "b", action: "config", topo_interval: 5 });
+    assert.equal(w.responses().at(-1).config.topo_interval, 60);
+    await w.request({ transaction: "c", action: "config", topo_interval: 99999 });
+    assert.equal(w.responses().at(-1).config.topo_interval, 3600);
+    await w.request({ transaction: "d", action: "config", topo_interval: "often" });
+    assert.match(w.responses().at(-1).error, /topo_interval/);
+    assert.equal(w.responses().at(-1).config, undefined);
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.coord.writes, [], "a rejected or unrelated request never turns it on");
+    await w.ext.stop();
+});
+
 
 console.log(failures ? `\n${failures} TEST(S) FAILED` : "\nALL TESTS PASSED");
 process.exit(failures ? 1 : 0);

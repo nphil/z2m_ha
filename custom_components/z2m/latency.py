@@ -71,6 +71,7 @@ from .const import (
     LATENCY_CONFIG_TIMEOUT,
     LATENCY_DAILY_BUCKETS,
     LATENCY_DEFAULT_WINDOW,
+    LATENCY_DUP_MIN,
     LATENCY_FAILING_MIN_ATTEMPTS,
     LATENCY_FAILING_RATIO,
     LATENCY_FAR_HOPS,
@@ -109,6 +110,10 @@ from .const import (
     LATENCY_WATCH_P50_MS,
     LATENCY_WATCH_P95_MS,
     LATENCY_WINDOWS,
+    LATENCY_ZS_MIN_SENT,
+    LATENCY_ZS_RETRY_RATIO,
+    LATENCY_ZS_RSSI_MIN_SAMPLES,
+    LATENCY_ZS_WEAK_RSSI,
     REQ,
     SIGNAL_LATENCY,
     TOPIC_TIMING,
@@ -146,6 +151,9 @@ DEVICE_NOTES = (
     "route_unstable",
     "path_varies",
     "far",
+    "link_retries",
+    "weak_signal",
+    "dup_repeats",
 )
 # A relay carrying these flags is what makes the devices behind it `slow_route`.
 RELAY_FLAGS = ("slow", "failing", "unreliable")
@@ -530,6 +538,100 @@ def _merge_wake(into: dict[str, Any], add: dict[str, Any]) -> None:
         into["last_at"] = add["last_at"]
 
 
+def _empty_zs() -> dict[str, Any]:
+    """First-hop delivery of the commands sent to a device (SMLIGHT ZeroStack confirms)."""
+    return {
+        "n": 0,  # confirms seen
+        "sent": 0,  # of those, frames that actually went on the air
+        "fail": 0,  # confirms with an error status
+        "noack": 0,  # sent, but the first hop never acknowledged
+        "aps": 0,  # APS retries, summed
+        "mac": {},  # MAC retries per sent frame: "0", "1", "2", "3" (3 or more) -> frames
+        "rssi_n": 0,  # acknowledged frames with a signal reading
+        "rssi_sum": 0.0,
+        "rssi_min": None,
+        "rssi_last": None,
+    }
+
+
+def _zs_from_window(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    zs = _empty_zs()
+    for key in ("n", "sent", "fail", "noack", "aps"):
+        zs[key] = _int(raw.get(key))
+    mac = raw.get("mac")
+    if isinstance(mac, dict):
+        for key in ("0", "1", "2", "3"):
+            count = _int(mac.get(key))
+            if count:
+                zs["mac"][key] = count
+    rssi = raw.get("rssi")
+    if isinstance(rssi, dict):
+        count, mean = _int(rssi.get("n")), _num(rssi.get("mean"))
+        if count and mean is not None:
+            zs["rssi_n"] = count
+            zs["rssi_sum"] = mean * count
+            zs["rssi_min"] = _num(rssi.get("min"))
+            zs["rssi_last"] = _num(rssi.get("last"))
+    return zs if zs["n"] else None
+
+
+def _merge_zs(into: dict[str, Any], add: dict[str, Any]) -> None:
+    for field in ("n", "sent", "fail", "noack", "aps", "rssi_n"):
+        into[field] += add[field]
+    into["rssi_sum"] += add["rssi_sum"]
+    for key, count in add["mac"].items():
+        into["mac"][key] = into["mac"].get(key, 0) + count
+    if add["rssi_min"] is not None and (into["rssi_min"] is None or add["rssi_min"] < into["rssi_min"]):
+        into["rssi_min"] = add["rssi_min"]
+    if add["rssi_last"] is not None:
+        into["rssi_last"] = add["rssi_last"]
+
+
+def _empty_topo() -> dict[str, Any]:
+    return {"last_hop": None, "rssi": None, "lqi": None, "hops": None, "hops_kind": None, "age_s": None, "at": None}
+
+
+def _topo_from_window(raw: Any) -> dict[str, Any] | None:
+    """The coordinator's own record of a device (a snapshot: the newest one is kept, never summed)."""
+    if not isinstance(raw, dict):
+        return None
+    at = _ms_to_s(raw.get("at"))
+    if at is None:
+        return None
+    topo = _empty_topo()
+    last_hop = raw.get("last_hop")
+    topo["last_hop"] = last_hop if isinstance(last_hop, str) and len(last_hop) <= 40 else None
+    for key in ("rssi", "lqi", "hops", "hops_kind", "age_s"):
+        number = _num(raw.get(key))
+        topo[key] = None if number is None else int(number)
+    topo["at"] = at
+    return topo
+
+
+def _merge_topo(into: dict[str, Any], add: dict[str, Any]) -> None:
+    if into["at"] is None or (add["at"] or 0) >= into["at"]:
+        into.update(add)
+
+
+def _empty_dup() -> dict[str, int]:
+    return {"aps": 0, "nwk": 0}
+
+
+def _dup_from_window(raw: Any) -> dict[str, int] | None:
+    """Repeats the coordinator rejected (a repeated copy of a message is dropped)."""
+    if not isinstance(raw, dict):
+        return None
+    dup = {"aps": _int(raw.get("aps")), "nwk": _int(raw.get("nwk"))}
+    return dup if dup["aps"] or dup["nwk"] else None
+
+
+def _merge_dup(into: dict[str, int], add: dict[str, int]) -> None:
+    into["aps"] += add["aps"]
+    into["nwk"] += add["nwk"]
+
+
 def _empty_bucket(start: float, end: float) -> dict[str, Any]:
     return {
         "t": start,  # when the bucket starts (epoch seconds)
@@ -568,8 +670,15 @@ def bucket_from_window(window: dict[str, Any], mqtt_ms: float | None) -> dict[st
             rt, rx = _rt_from_window(entry.get("rt")), _rx_from_window(entry.get("rx"))
             route = _route_from_window(entry.get("route"))
             wake = _wake_from_window(entry.get("wake"))
-            if rt or rx or route or wake:
-                bucket["dev"][ieee] = {"rt": rt, "rx": rx, "route": route, "wake": wake}
+            zs, topo, dup = (
+                _zs_from_window(entry.get("zs")),
+                _topo_from_window(entry.get("topo")),
+                _dup_from_window(entry.get("dup")),
+            )
+            if rt or rx or route or wake or zs or topo or dup:
+                bucket["dev"][ieee] = {
+                    "rt": rt, "rx": rx, "route": route, "wake": wake, "zs": zs, "topo": topo, "dup": dup
+                }
     return bucket
 
 
@@ -583,13 +692,19 @@ def merge_bucket(into: dict[str, Any], add: dict[str, Any]) -> None:
         loop[key] += other[key]
     loop["max"] = max(loop["max"], other["max"])
     for ieee, entry in add["dev"].items():
-        mine = into["dev"].setdefault(ieee, {"rt": None, "rx": None, "route": None, "wake": None})
-        mine.setdefault("wake", None)  # entries saved before the wake-up test have none
+        mine = into["dev"].setdefault(
+            ieee, {"rt": None, "rx": None, "route": None, "wake": None, "zs": None, "topo": None, "dup": None}
+        )
+        for old in ("wake", "zs", "topo", "dup"):
+            mine.setdefault(old, None)  # entries saved before these existed have none
         for field, empty, merge in (
             ("rt", _empty_rt, _merge_rt),
             ("rx", _empty_rx, _merge_rx),
             ("route", _empty_route, _merge_route),
             ("wake", _empty_wake, _merge_wake),
+            ("zs", _empty_zs, _merge_zs),
+            ("topo", _empty_topo, _merge_topo),
+            ("dup", _empty_dup, _merge_dup),
         ):
             if entry.get(field) is not None:
                 if mine[field] is None:
@@ -731,6 +846,10 @@ class Z2MLatency:
                 self.config["background"] = config["background"]
             if isinstance(config, dict) and isinstance(config.get("interval"), (int, float)):
                 self.config["interval"] = int(config["interval"])
+            if isinstance(config, dict) and isinstance(config.get("zs_telemetry"), bool):
+                self.config["zs_telemetry"] = config["zs_telemetry"]
+            if isinstance(config, dict) and isinstance(config.get("topo_interval"), (int, float)):
+                self.config["topo_interval"] = int(config["topo_interval"])
             if isinstance(data.get("caps"), dict):
                 self.caps = data["caps"]
             self.received_at = _num(data.get("received_at"))
@@ -1055,9 +1174,15 @@ class Z2MLatency:
         except LatencyError as err:
             _LOGGER.debug("Could not cancel the wake-up test: %s", err)
 
-    async def async_set_config(self, background: bool) -> dict[str, Any]:
-        """Store the background-probing preference and push it to the extension."""
-        self.config = {**self.config, "background": background}
+    async def async_set_config(
+        self,
+        background: bool | None = None,
+        zs_telemetry: bool | None = None,
+        topo_interval: int | None = None,
+    ) -> dict[str, Any]:
+        """Store the preferences (probing, coordinator telemetry) and push them to the extension."""
+        changes = {"background": background, "zs_telemetry": zs_telemetry, "topo_interval": topo_interval}
+        self.config = {**self.config, **{k: v for k, v in changes.items() if v is not None}}
         self._schedule_save()
         if self.status()[0]:
             try:
@@ -1072,9 +1197,13 @@ class Z2MLatency:
         """Keep the extension's config equal to the stored preference."""
         if not isinstance(echo, dict):
             return
+        # A copy of the extension from before coordinator telemetry does not echo the last two:
+        # nothing to compare then, or it would be asked every 30 seconds for ever.
         if (
             echo.get("background") == self.config["background"]
             and echo.get("interval") == self.config["interval"]
+            and echo.get("zs_telemetry", self.config["zs_telemetry"]) == self.config["zs_telemetry"]
+            and echo.get("topo_interval", self.config["topo_interval"]) == self.config["topo_interval"]
         ):
             return
         if now - self._config_sent_at < LATENCY_CONFIG_RESEND:
@@ -1144,7 +1273,10 @@ class Z2MLatency:
         if ieee is None:
             raise LatencyError(f"Unknown device '{ident}'")
         now = self._time() if now is None else now
-        view: dict[str, Any] = {"flags": [], "notes": [], "via": None, "rt": None, "rx": None, "route": None, "wake": None}
+        view: dict[str, Any] = {
+            "flags": [], "notes": [], "via": None, "rt": None, "rx": None, "route": None, "wake": None,
+            "zs": None, "topo": None, "dup": None,
+        }
         series: list[dict[str, Any]] = []
         rx_series: list[dict[str, Any]] = []
         if self.status(now)[0]:
@@ -1248,7 +1380,15 @@ class Z2MLatency:
     def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
         flags: list[str] = []
         notes: list[str] = []
-        rt_out = rx_out = route_out = wake_out = None
+        rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = None
+
+        # The coordinator's own record of the device (ZeroStack), when it is switched on.
+        topo = entry.get("topo")
+        topo_hops = None
+        if topo is not None:
+            topo_out = {k: topo[k] for k in ("last_hop", "rssi", "lqi", "hops", "hops_kind", "age_s", "at")}
+            if topo["hops"] and topo["hops_kind"] in (0, 1):
+                topo_hops = topo["hops"]  # known or direct: better than the per-frame guess
 
         rt = entry["rt"]
         if rt is not None and (rt["n"] or rt["fail"] or rt["probes"]):
@@ -1296,6 +1436,16 @@ class Z2MLatency:
             transport, proc = rx["tr"], rx["proc"]
             tr_n, proc_n = sum(transport["h"].values()), sum(proc["h"].values())
             hops_out, last_hop_out = _hops_view(rx)
+            if topo_hops is not None:
+                seen_n = sum(hops_out["dist"].values()) if hops_out else 0
+                hops_out = {
+                    "typical": topo_hops,
+                    "min": topo_hops,
+                    "max": topo_hops,
+                    "dist": {str(topo_hops): max(seen_n, 1)},
+                    "assumed": False,
+                    "source": "coordinator",
+                }
             reports, losing = _reports_view(rx)
             rx_out = {
                 "n": rx["n"],
@@ -1316,7 +1466,7 @@ class Z2MLatency:
             if (
                 hops_out is not None
                 and hops_out["typical"] >= LATENCY_FAR_HOPS
-                and sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES
+                and (hops_out.get("source") == "coordinator" or sum(hops_out["dist"].values()) >= LATENCY_FAR_MIN_SAMPLES)
             ):
                 notes.append("far")
             if last_hop_out is not None:
@@ -1343,6 +1493,41 @@ class Z2MLatency:
             if events >= LATENCY_ROUTE_EVENTS_MIN and events / hours >= LATENCY_ROUTE_EVENTS_PER_HOUR:
                 notes.append("route_unstable")
 
+        if rx is None and topo_hops is not None and topo_hops >= LATENCY_FAR_HOPS:
+            notes.append("far")
+
+        # First-hop delivery of the commands sent to it, and repeats the coordinator rejected.
+        zs = entry.get("zs")
+        if zs is not None and zs["n"]:
+            sent = zs["sent"]
+            retried = sum(zs["mac"].get(k, 0) for k in ("1", "2", "3"))
+            rssi_n = zs["rssi_n"]
+            mean = zs["rssi_sum"] / rssi_n if rssi_n else None
+            zs_out = {
+                "n": zs["n"],
+                "sent": sent,
+                "fail": zs["fail"],
+                "noack": zs["noack"],
+                "aps": zs["aps"],
+                "mac": dict(zs["mac"]),
+                "retried": retried,
+                "retried_pct": round(100 * retried / sent, 1) if sent else None,
+                "rssi": (
+                    {"n": rssi_n, "last": zs["rssi_last"], "min": zs["rssi_min"], "mean": round(mean, 1)}
+                    if mean is not None
+                    else None
+                ),
+            }
+            if sent >= LATENCY_ZS_MIN_SENT and retried / sent >= LATENCY_ZS_RETRY_RATIO:
+                notes.append("link_retries")
+            if mean is not None and rssi_n >= LATENCY_ZS_RSSI_MIN_SAMPLES and mean <= LATENCY_ZS_WEAK_RSSI:
+                notes.append("weak_signal")
+        dup = entry.get("dup")
+        if dup is not None and (dup["aps"] or dup["nwk"]):
+            dup_out = {"aps": dup["aps"], "nwk": dup["nwk"]}
+            if dup["aps"] + dup["nwk"] >= LATENCY_DUP_MIN:
+                notes.append("dup_repeats")
+
         # The wake-up test is shown, never judged: no flag can come from it.
         wake = entry.get("wake")
         if wake is not None and (wake["n"] or wake["fail"]):
@@ -1357,4 +1542,7 @@ class Z2MLatency:
 
         flags.sort(key=DEVICE_FLAGS.index)
         notes.sort(key=DEVICE_NOTES.index)
-        return {"flags": flags, "notes": notes, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out, "wake": wake_out}
+        return {
+            "flags": flags, "notes": notes, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out,
+            "wake": wake_out, "zs": zs_out, "topo": topo_out, "dup": dup_out,
+        }

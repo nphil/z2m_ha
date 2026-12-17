@@ -317,7 +317,19 @@ LATENCY_DEFAULT_WINDOW = "24h"
 LATENCY_MQTT_MS_MIN = -50.0
 LATENCY_MQTT_MS_MAX = 60_000.0
 # What a fresh install asks the extension to do until the operator says otherwise.
-LATENCY_CONFIG_DEFAULT = {"background": True, "interval": 300}
+# `zs_telemetry` (SMLIGHT ZeroStack coordinator telemetry) is OFF until switched on;
+# `topo_interval` is how often (seconds) the coordinator's topology table is read.
+LATENCY_CONFIG_DEFAULT = {"background": True, "interval": 300, "zs_telemetry": False, "topo_interval": 300}
+# Coordinator telemetry judgments (device notes, "Worth a look", never "Needs attention"):
+# `link_retries` = at least ZS_MIN_SENT commands sent in the period and at least
+# ZS_RETRY_RATIO of them needed a first-hop MAC retry; `weak_signal` = at least
+# ZS_RSSI_MIN_SAMPLES acknowledgements averaging ZS_WEAK_RSSI dBm or lower;
+# `dup_repeats` = at least DUP_MIN repeated copies of its messages rejected.
+LATENCY_ZS_MIN_SENT = 10
+LATENCY_ZS_RETRY_RATIO = 0.30
+LATENCY_ZS_RSSI_MIN_SAMPLES = 5
+LATENCY_ZS_WEAK_RSSI = -85
+LATENCY_DUP_MIN = 30
 # Do not repeat a `config` request more often than this while the extension's echo
 # disagrees with the stored preference.
 LATENCY_CONFIG_RESEND = 30.0

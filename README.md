@@ -145,11 +145,12 @@ reason), instead of showing stale or empty numbers as if they were real.
 attention* lists only devices with a real problem (a flag, or one of Zigbee2MQTT's own
 health reasons: left and rejoined, changed address, a silent router), each with the
 numbers, what the failure means and what to try first. *Worth a look*, collapsed by
-default, lists devices without a fault whose messages take four or more hops or whose
-route changes very often. Messages arriving by two relays are stated as a fact, not a
+default, lists devices without a fault whose messages take four or more hops, whose
+route changes very often, or (with coordinator telemetry on) whose link is weak or needs
+retries. Messages arriving by two relays are stated as a fact, not a
 concern. *All devices* is the comparable list (filter and sort), *Test now* checks
-every mains-powered device one at a time, and a switch turns the background check
-off. A device's own page has a *Responsiveness* section with the trend, the route,
+every mains-powered device one at a time, and switches turn the background check
+off and the opt-in coordinator telemetry on. A device's own page has a *Responsiveness* section with the trend, the route,
 missed reports, *Test response time* for mains devices and *Test when it next
 reports* (the wake-up test) for battery devices.
 
@@ -181,6 +182,42 @@ Zigbee2MQTT does. Turn it off with `z2m/latency/config` (`background: false`); t
 choice is kept by the integration and re-sent if Zigbee2MQTT restarts with a different
 one. `z2m/latency/probe` pings one device 1 to 5 times on demand and returns each
 result.
+
+**Coordinator telemetry (SMLIGHT ZeroStack, opt-in, off by default).** SMLIGHT's
+ZeroStack firmware (SLZB-MRW10 and other CC26x2/CC2674 coordinators) can report what its
+radio sees, which no frame Zigbee2MQTT receives carries: the signal each device is heard
+at, its real hop count and last relay, how many MAC retries each command needed and how
+strongly the first hop acknowledged it, and how many repeated copies were turned away.
+Switch it on in *Mesh health → Coordinator telemetry (ZeroStack)* or with
+`z2m/latency/config` (`zs_telemetry: true`; `topo_interval`, 60–3600 s, default 300, sets
+how often the coordinator's device table is read). The setting is kept by the
+integration and re-sent if Zigbee2MQTT restarts. With it off the extension sends
+nothing new to the coordinator, not even a probe. It only works with Z-Stack over a
+network or serial link to a coordinator that answers the ZeroStack capability request;
+anything else ends in `caps.zs: "unsupported"`, and nothing is changed.
+
+What it asks for, and what it never does:
+
+- It asks for the features *extended confirm* (`0x02`, the retry and acknowledgement
+  figures), *topology* (`0x08`) and *duplicate counters* (`0x20`), and nothing else.
+  Every send goes through one function that masks the request to those three bits.
+- It **never** asks for COBS-Mux (`0x01`) or incoming extension frames (`0x04`). Both
+  change how the coordinator frames every message, so a mistake would cut Zigbee2MQTT
+  off from the radio; the data wanted here needs neither.
+- If the coordinator reports any feature that was not asked for, it is undone at once
+  (an emergency "none" request, COBS-framed first if COBS was switched on, then plain),
+  the feature stays off until Zigbee2MQTT restarts, and `caps.zs` becomes `"refused"`.
+- The features are switched off again when the setting goes off, when the extension
+  stops and when it is retired, and negotiated again after a coordinator reset.
+- Every request goes through Zigbee2MQTT's own request queue with a 2-second answer
+  limit, so it never interleaves with a command. The hook that reads the answers only
+  consumes this feature's own replies and is restored exactly when it is done. Topology
+  and duplicate polling switch themselves off after 3 failures in a row; nothing here
+  throws into Zigbee2MQTT.
+
+A hop count from the coordinator's table (known or direct, not estimated) replaces the
+one worked out from the messages; a device the coordinator hears far away is flagged
+`far` even before it has sent anything.
 
 **How it stays out of the way.** It sits in the send path of a live network, so it only
 observes. Each hook calls the original with the same arguments and returns the original
@@ -292,6 +329,9 @@ thresholds; each needs a minimum number of samples so one slow answer does not c
 | `route_unstable` | At least 20 route changes or rediscoveries per hour of data, and at least 12 in total |
 | `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
 | `far` | The most common hop count is 4 or more, over at least 10 frames |
+| `link_retries` | Telemetry on: at least 10 commands sent and at least 30 % needed a MAC retry |
+| `weak_signal` | Telemetry on: at least 5 acknowledgements, mean acknowledgement signal at or below −85 dBm |
+| `dup_repeats` | Telemetry on: at least 30 repeated copies turned away |
 
 Notes are listed in that order.
 
@@ -302,7 +342,7 @@ Notes are listed in that order.
 { "window": "24h", "supported": true, "reason": null, "received_at": 1797400000.1,
   "caps": {"adapter": "ZStackAdapter", "round_trips": true, "attempts": true,
            "radio_clock": true, "routes": true, "hops": true, "probe": true, "seq": true, "wake": true},
-  "config": {"background": true, "interval": 300},
+  "config": {"background": true, "interval": 300, "zs_telemetry": false, "topo_interval": 300},
   "bridge": {"flags": [], "radio_to_z2m_ms": {"n": 0, "p50": null, "p95": null, "max": null},
              "z2m_to_ha_ms": {"n": 0, "p50": null, "p95": null, "max": null},
              "loop_lag_ms": {"p50": 0.4, "p99": 3.1, "max": 12.0}, "clock": "locked"},
@@ -324,6 +364,17 @@ Notes are listed in that order.
     "wake": {"n": 2, "fail": 1, "p50": 466.0, "max": 801.0, "last": 466.0,
              "last_at": 1797399900.0}}}}
 ```
+
+Per device, with telemetry on, three more blocks (each `null` when there is nothing):
+`zs` `{"n", "sent", "fail", "noack", "aps", "mac": {"0".."3"}, "rssi": {"n", "last",
+"min", "mean"}}` (commands this window: all confirms, those sent on the air, failed,
+without acknowledgement, resent by the network layer, MAC retries 0/1/2/3-or-more, the
+signal the acknowledgement came back at), `topo` `{"last_hop": "self"|ieee|null, "rssi",
+"lqi", "hops", "hops_kind": 0 known|1 direct|2 estimated, "age_s", "at"}` (newest read
+wins) and `dup` `{"aps", "nwk"}`. `z2m/latency` adds `retried`, `retried_pct` and the
+mean signal to `zs`; `bridge.zs` `{state, have, features, nodes, topo, dup_overflow}`
+appears only while the setting is on, and `caps` gains `zs`
+(`off|starting|on|unsupported|refused|error`), `zs_have`, `zs_features`, `zs_nodes`.
 
 `rx.hops` and `rx.last_hop` are `null` when the extension could not read them
 (`caps.hops` is false) or when nothing carrying them has been heard yet. `typical` is
@@ -425,7 +476,7 @@ the built-in `zwave_js` panel talks to its integration:
 | `z2m/health_check`, `z2m/backup`, `z2m/restart` | Bridge actions |
 | `z2m/latency`, `z2m/latency/device` | Response-time and delivery report for all devices, or one device with its history |
 | `z2m/latency/subscribe` | Pushed whenever a new response-time summary arrives |
-| `z2m/latency/probe`, `z2m/latency/config` | Ping one device now; turn background probing on or off |
+| `z2m/latency/probe`, `z2m/latency/config` | Ping one device now; turn background probing and coordinator telemetry on or off (`background`, `zs_telemetry`, `topo_interval`, any of them) |
 | `z2m/latency/wake_test`, `z2m/latency/wake_cancel` | Test how a battery device answers when it wakes up (a subscription: armed, one event per question, done); cancel it |
 
 All writes require an admin user. That includes `z2m/latency/probe`, `z2m/latency/config` and the wake-up test (`z2m/latency/wake_test`, `z2m/latency/wake_cancel`); reading response times does not.

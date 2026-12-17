@@ -105,6 +105,22 @@
  * when the device leaves; background probing is paused while armed; the result goes to
  * its own `wake` bucket and never touches `rt`, so it cannot raise a delivery flag.
  *
+ * Coordinator telemetry (opt-in, SMLIGHT ZeroStack firmware only). Off by default; with
+ * `config.zs_telemetry` false nothing new is ever sent to the coordinator. Switched on,
+ * the extension pings the coordinator and only when the ping says `MT_CAP_ZS` sends ONE
+ * `SYS_ZS_CAPS` request asking for exactly ZS_WANT_ALLOWED (extended confirms, topology,
+ * duplicate counters). It NEVER asks for COBS-Mux (changes the framing: Zigbee2MQTT's
+ * parser would be cut off) or EXT_INCOMING (replaces the incoming-message frame with one
+ * herdsman cannot parse); if the coordinator reports either as granted anyway, they are
+ * undone at once and the feature stays off until restart (`caps.zs` "refused"). Every raw
+ * request runs inside herdsman's own request queue (never overlapping one of its SREQs),
+ * and its reply is consumed by an own-property hook on `znp.onFrame` (restored exactly on
+ * stop) so herdsman never logs it as an unknown frame. It collects per device, per window:
+ * `zs` (the 10-byte confirm: first-hop MAC retries, ACK signal, APS retries, no-ACKs),
+ * `topo` (the coordinator's own view: last hop, RSSI, LQI, hops, age; polled every
+ * `topo_interval` s) and `dup` (duplicates the coordinator rejected, firmware 1.1+).
+ * Turning it off, `stop()` and a newer copy of this extension send `want = 0`.
+ *
  * Messages (relative to the Zigbee2MQTT base topic)
  *
  *   bridge/z2m_timing              window push, every 60 s, not retained
@@ -115,7 +131,7 @@
  */
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
-const VERSION = "3";
+const VERSION = "4";
 const WINDOW_TOPIC = "bridge/z2m_timing";
 const REQUEST_TOPIC = "bridge/request/z2m_timing";
 const RESPONSE_TOPIC = "bridge/response/z2m_timing";
@@ -130,7 +146,7 @@ const ROUTE_RESEND_WINDOWS = 10;
 const MAX_DEVICES = 1024;
 const MAX_RELAYS = 32;
 const PROC_STALE_MS = 10_000;
-const DEFAULT_CONFIG = Object.freeze({ background: true, interval: 300 });
+const DEFAULT_CONFIG = Object.freeze({ background: true, interval: 300, zs_telemetry: false, topo_interval: 300 });
 const MIN_INTERVAL_S = 60;
 const MAX_INTERVAL_S = 3600;
 const START_DELAY_MS = 45_000;
@@ -184,6 +200,214 @@ const CLOCK = Object.freeze({
 const WRAP_MS = 4294967.296; // 2^32 microseconds, in ms
 
 const round1 = (x) => Math.round(x * 10) / 10;
+
+/* ------------------------------------------------------------------ ZeroStack (SMLIGHT) coordinator telemetry */
+
+const SYS_SREQ = 0x21;
+const SYS_SRSP = 0x61;
+const ZS_TOPOLOGY = 0x72; // SYS_ZS_TOPOLOGY_DUMP
+const ZS_CAPS = 0x73; // SYS_ZS_CAPS
+const ZS_DUP_STATS = 0x74; // SYS_ZS_DUP_STATS
+const MT_CAP_ZS = 0x2000; // SYS_PING capability bit: SYS_ZS_CAPS exists
+const ZS_PROTOCOL = 1;
+const ZS_WINDOW_HINT = 1; // COBS-Mux window hint; irrelevant while framing stays UNPI
+const ZS_CAPS_EXT_CONFIRM = 0x02;
+const ZS_CAPS_TOPOLOGY = 0x08;
+const ZS_CAPS_DUP_STATS = 0x20;
+/**
+ * The ONLY capability bits this extension may ever request. NEVER 0x01 (COBS-Mux: it
+ * changes the wire framing, so Zigbee2MQTT's parser would be cut off) and NEVER 0x04
+ * (EXT_INCOMING: replaces AF_INCOMING_MSG 0x44 0x81 with 0x44 0x84, which herdsman
+ * cannot parse, so every device message would be lost). Every request goes through
+ * `zsCapsFrame`, which masks `want` with this.
+ */
+export const ZS_WANT_ALLOWED = ZS_CAPS_EXT_CONFIRM | ZS_CAPS_TOPOLOGY | ZS_CAPS_DUP_STATS;
+/** Bits that must never be granted; seeing one in a reply triggers the emergency reset. */
+export const ZS_NEVER = 0x01 | 0x04;
+const ZS_SRSP_TIMEOUT_MS = 2000;
+const ZS_SHUTDOWN_MS = 3000;
+const ZS_START_DELAY_MS = 5000;
+const ZS_RESET_DELAY_MS = 10_000;
+const ZS_FIRST_TOPO_MS = 3000;
+const ZS_COBS_SETTLE_MS = 300;
+const ZS_TOPO_MAX_PAGES = 64;
+const ZS_TOPO_PAGE_MAX = 13;
+const ZS_TOPO_ENTRY = 18;
+const ZS_DUP_MAX = 32;
+const ZS_CONFIRM_LEN = 10;
+const ZS_NO_ACK = 0x7f;
+const ZS_STATUS_NO_ROUTE = 0xcd;
+const ZS_TOPO_UNKNOWN = 0xff;
+const ZS_GROUP_GUARD_MAX = 64;
+
+/** One UNPI frame: SOF, length, cmd0, cmd1, data, XOR checksum. */
+export function unpiFrame(cmd0, cmd1, data) {
+    const frame = Buffer.alloc(data.length + 5);
+    frame[0] = UNPI_SOF;
+    frame[1] = data.length;
+    frame[2] = cmd0;
+    frame[3] = cmd1;
+    Buffer.from(data).copy(frame, 4);
+    let fcs = 0;
+    for (let i = 1; i < frame.length - 1; i++) fcs ^= frame[i];
+    frame[frame.length - 1] = fcs;
+    return frame;
+}
+
+/** `SYS_ZS_CAPS` as an UNPI SREQ. `want` is masked to ZS_WANT_ALLOWED: nothing else can be sent. */
+export function zsCapsFrame(want) {
+    return unpiFrame(SYS_SREQ, ZS_CAPS, [ZS_PROTOCOL, want & ZS_WANT_ALLOWED, ZS_WINDOW_HINT]);
+}
+
+/** CRC-16/X-25 (reflected 0x1021, init and xor-out 0xFFFF). */
+export function crc16x25(bytes) {
+    let crc = 0xffff;
+    for (const byte of bytes) {
+        crc ^= byte;
+        for (let i = 0; i < 8; i++) crc = crc & 1 ? (crc >>> 1) ^ 0x8408 : crc >>> 1;
+    }
+    return (crc ^ 0xffff) & 0xffff;
+}
+
+/** Consistent-overhead byte stuffing: no zero byte in the output. */
+export function cobsEncode(bytes) {
+    const out = [0];
+    let codeAt = 0;
+    let code = 1;
+    for (const byte of bytes) {
+        if (byte === 0) {
+            out[codeAt] = code;
+            codeAt = out.length;
+            out.push(0);
+            code = 1;
+        } else {
+            out.push(byte);
+            code++;
+            if (code === 0xff) {
+                out[codeAt] = code;
+                codeAt = out.length;
+                out.push(0);
+                code = 1;
+            }
+        }
+    }
+    out[codeAt] = code;
+    return Buffer.from(out);
+}
+
+/**
+ * A COBS-Mux SREQ (optional 0x00 prefix, COBS of `seq, cmd0, cmd1, data, crc16 LE`,
+ * 0x00 delimiter). Only used to take the coordinator OUT of COBS-Mux again, as a last
+ * resort, when it granted a bit that was never requested.
+ */
+export function cobsMuxFrame(seq, cmd0, cmd1, data) {
+    const body = [seq, cmd0, cmd1, ...data];
+    const crc = crc16x25(body);
+    body.push(crc & 0xff, crc >>> 8);
+    return Buffer.concat([Buffer.from([0]), cobsEncode(body), Buffer.from([0])]);
+}
+
+/** A `SYS_ZS_CAPS` reply, or null when it is not the 11 bytes the protocol defines. */
+export function parseCapsReply(d) {
+    if (!(d instanceof Uint8Array) || d.length !== 11) return null;
+    return {
+        status: d[0],
+        version: d[1],
+        have: d[2],
+        rxBudget: d[3] | (d[4] << 8),
+        nodes: d[5] | (d[6] << 8),
+        features: (d[7] | (d[8] << 8) | (d[9] << 16) | (d[10] << 24)) >>> 0,
+    };
+}
+
+/** The 10-byte extended `AF_DATA_CONFIRM`, or null (the 3-byte form, or anything else). */
+export function parseExtConfirm(d) {
+    if (!(d instanceof Uint8Array) || d.length !== ZS_CONFIRM_LEN) return null;
+    const rssi = (d[7] << 24) >> 24;
+    const noAck = d[7] === ZS_NO_ACK;
+    return {
+        status: d[0],
+        dst: d[3] | (d[4] << 8),
+        macRetries: d[6],
+        noAck,
+        rssi: noAck ? null : rssi,
+        lqi: noAck ? null : d[8],
+        apsRetries: d[9],
+        // 0xCD (no route), or no ACK with lqi 0xFF: nothing went over the air.
+        sent: !(d[0] === ZS_STATUS_NO_ROUTE || (noAck && d[8] === 0xff)),
+    };
+}
+
+function ieeeFromLE(d, at) {
+    let out = "0x";
+    for (let i = 7; i >= 0; i--) out += d[at + i].toString(16).padStart(2, "0");
+    return out;
+}
+
+/** One `SYS_ZS_TOPOLOGY_DUMP` page, or null when it is malformed. */
+export function parseTopologyPage(d) {
+    if (!(d instanceof Uint8Array) || d.length < 6 || d[0] !== 0) return null;
+    const count = d[5];
+    if (count > ZS_TOPO_PAGE_MAX || d.length < 6 + count * ZS_TOPO_ENTRY) return null;
+    const entries = [];
+    for (let i = 0; i < count; i++) {
+        const o = 6 + i * ZS_TOPO_ENTRY;
+        entries.push({
+            nwk: d[o] | (d[o + 1] << 8),
+            ieee: ieeeFromLE(d, o + 2),
+            lastHop: d[o + 10] | (d[o + 11] << 8),
+            rssi: (d[o + 12] << 24) >> 24,
+            lqi: d[o + 13],
+            hops: d[o + 14],
+            kind: d[o + 15],
+            age: d[o + 16] | (d[o + 17] << 8),
+        });
+    }
+    return { generation: d[1] | (d[2] << 8), next: d[3] | (d[4] << 8), entries };
+}
+
+/** A `SYS_ZS_DUP_STATS` reply, or null when it is malformed. */
+export function parseDupStats(d) {
+    if (!(d instanceof Uint8Array) || d.length < 4 || d[0] !== 0) return null;
+    const count = d[1];
+    if (count > ZS_DUP_MAX || d.length < 4 + 4 * count) return null;
+    const entries = [];
+    for (let i = 0; i < count; i++) {
+        const o = 4 + 4 * i;
+        entries.push({ nwk: d[o] | (d[o + 1] << 8), aps: d[o + 2], nwkDups: d[o + 3] });
+    }
+    return { overflow: d[2] | (d[3] << 8), entries };
+}
+
+function newZs() {
+    return { n: 0, sent: 0, mac: [0, 0, 0, 0], aps: 0, noack: 0, fail: 0, rssiN: 0, rssiSum: 0, rssiMin: null, rssiLast: null };
+}
+
+function zsJson(z) {
+    const mac = {};
+    for (let i = 0; i < 4; i++) {
+        if (z.mac[i] > 0) mac[String(i)] = z.mac[i];
+    }
+    return {
+        n: z.n,
+        sent: z.sent,
+        mac,
+        aps: z.aps,
+        noack: z.noack,
+        fail: z.fail,
+        rssi: z.rssiN === 0 ? null : { n: z.rssiN, last: z.rssiLast, min: z.rssiMin, mean: round1(z.rssiSum / z.rssiN) },
+    };
+}
+
+/** Is this a complete, checksummed SYS SRSP of one of our three ZeroStack commands? */
+export function isZsSrsp(buf) {
+    if (!(buf instanceof Uint8Array) || buf.length < 5 || buf[0] !== UNPI_SOF) return false;
+    if (buf[2] !== SYS_SRSP || buf[3] < ZS_TOPOLOGY || buf[3] > ZS_DUP_STATS) return false;
+    if (buf.length !== buf[1] + 5) return false;
+    let fcs = 0;
+    for (let i = 1; i < buf.length - 1; i++) fcs ^= buf[i];
+    return fcs === buf[buf.length - 1];
+}
 
 /** Index of the histogram bucket for a duration in ms. */
 export function bucketIndex(ms) {
@@ -632,7 +856,21 @@ export default class Z2MHomeAssistantTiming {
     #stopped = false;
     #boot = 0;
     #config = { ...DEFAULT_CONFIG };
-    #caps = { adapter: null, round_trips: false, attempts: false, radio_clock: false, routes: false, hops: false, seq: false, wake: false, probe: true };
+    #caps = {
+        adapter: null,
+        round_trips: false,
+        attempts: false,
+        radio_clock: false,
+        routes: false,
+        hops: false,
+        seq: false,
+        wake: false,
+        probe: true,
+        zs: "off",
+        zs_have: 0,
+        zs_features: null,
+        zs_nodes: null,
+    };
     #adapter = null;
     #hooks = [];
     #token = null;
@@ -676,6 +914,34 @@ export default class Z2MHomeAssistantTiming {
     #seq = new Map();
     #sent = new Map();
 
+    // ZeroStack telemetry (see the file header): negotiated state, serialised steps, data.
+    #zsState = "off"; // off | starting | on | unsupported | refused | error
+    #zs = { have: 0, features: null, nodes: null };
+    #zsRefused = false;
+    #zsSent = false; // a non-zero `want` may be active on the coordinator
+    #zsFrameHook = null;
+    #zsGroupHook = null;
+    #zsPending = null;
+    #zsChain = Promise.resolve();
+    #zsTimer = null;
+    #topoTimer = null;
+    #zsRelearns = 0;
+    #topo = new Map();
+    #topoMeta = null;
+    #topoFails = 0;
+    #topoOff = false;
+    #dup = new Map();
+    #dupOverflow = 0;
+    #dupBusy = false;
+    #dupFails = 0;
+    #dupOff = false;
+    #groupSends = new Map();
+    #zsStartDelayMs;
+    #zsResetDelayMs;
+    #zsFirstTopoMs;
+    #zsTimeoutMs;
+    #zsSettleMs;
+
     constructor(zigbee, mqtt, state, publishEntityState, eventBus, enableDisableExtension, restartCallback, addExtension, settings, logger, options = {}) {
         this.#zigbee = zigbee;
         this.#mqtt = mqtt;
@@ -695,6 +961,11 @@ export default class Z2MHomeAssistantTiming {
         this.#windowMs = o.windowMs ?? WINDOW_MS;
         this.#startDelayMs = o.startDelayMs ?? START_DELAY_MS;
         this.#probeGapMs = o.probeGapMs ?? PROBE_GAP_MS;
+        this.#zsStartDelayMs = o.zsStartDelayMs ?? ZS_START_DELAY_MS;
+        this.#zsResetDelayMs = o.zsResetDelayMs ?? ZS_RESET_DELAY_MS;
+        this.#zsFirstTopoMs = o.zsFirstTopoMs ?? ZS_FIRST_TOPO_MS;
+        this.#zsTimeoutMs = o.zsTimeoutMs ?? ZS_SRSP_TIMEOUT_MS;
+        this.#zsSettleMs = o.zsSettleMs ?? ZS_COBS_SETTLE_MS;
     }
 
     async start() {
@@ -725,6 +996,20 @@ export default class Z2MHomeAssistantTiming {
     }
 
     async stop() {
+        // Give the coordinator back its plain protocol first (bounded: never hold up shutdown).
+        try {
+            let timer = null;
+            const limit = new Promise((resolve) => {
+                timer = this.#setTimeout(resolve, ZS_SHUTDOWN_MS);
+                timer?.unref?.();
+            });
+            await Promise.race([this.#zsDisable(), limit]);
+            if (timer !== null) this.#clearTimeout(timer);
+            this.#zsRemoveFrameHook();
+            this.#zsRemoveGroupGuard();
+        } catch (error) {
+            this.#fault(error);
+        }
         this.#wakeFinish("cancelled");
         this.#stopped = true;
         this.#started = false;
@@ -748,6 +1033,7 @@ export default class Z2MHomeAssistantTiming {
 
     /** Called by a newer copy of this extension on the same adapter: drop hooks and timers only. */
     #retire() {
+        void this.#zsDisable();
         this.#wakeFinish("cancelled");
         this.#stopped = true;
         this.#clearTimers();
@@ -760,6 +1046,10 @@ export default class Z2MHomeAssistantTiming {
         if (this.#probeTimer !== null) this.#clearTimeout(this.#probeTimer);
         this.#windowTimer = null;
         this.#probeTimer = null;
+        if (this.#zsTimer !== null) this.#clearTimeout(this.#zsTimer);
+        if (this.#topoTimer !== null) this.#clearTimeout(this.#topoTimer);
+        this.#zsTimer = null;
+        this.#topoTimer = null;
     }
 
     #fault(error) {
@@ -933,39 +1223,49 @@ export default class Z2MHomeAssistantTiming {
 
     /** Install one wrapper as an own property; returns whether it was installed. */
     #hook(adapter, name, build) {
+        const entry = this.#install(adapter, name, build);
+        if (entry === null) return false;
+        this.#hooks.push(entry);
+        return true;
+    }
+
+    /** Install one wrapper as an own property of `target`; returns its entry, or null. */
+    #install(target, name, build) {
         try {
-            const original = adapter[name];
-            if (typeof original !== "function") return false;
-            const entry = { name, wrapper: null, desc: Object.getOwnPropertyDescriptor(adapter, name), active: true };
+            const original = target[name];
+            if (typeof original !== "function") return null;
+            const entry = { target, name, wrapper: null, desc: Object.getOwnPropertyDescriptor(target, name), active: true };
             entry.wrapper = build(original, entry);
-            Object.defineProperty(adapter, name, {
+            Object.defineProperty(target, name, {
                 value: entry.wrapper,
                 writable: true,
                 configurable: true,
                 enumerable: entry.desc ? entry.desc.enumerable === true : false,
             });
-            this.#hooks.push(entry);
-            return true;
+            return entry;
         } catch (error) {
             this.#fault(error);
-            return false;
+            return null;
+        }
+    }
+
+    /** Put back what was there, but only when the property is still our wrapper. */
+    #restore(entry) {
+        entry.active = false;
+        try {
+            const target = entry.target;
+            if (target && target[entry.name] === entry.wrapper) {
+                if (entry.desc) Object.defineProperty(target, entry.name, entry.desc);
+                else delete target[entry.name];
+            }
+        } catch (error) {
+            this.#fault(error);
         }
     }
 
     #uninstallHooks() {
         const adapter = this.#adapter;
-        for (let i = this.#hooks.length - 1; i >= 0; i--) {
-            const entry = this.#hooks[i];
-            entry.active = false;
-            try {
-                if (adapter && adapter[entry.name] === entry.wrapper) {
-                    if (entry.desc) Object.defineProperty(adapter, entry.name, entry.desc);
-                    else delete adapter[entry.name];
-                }
-            } catch (error) {
-                this.#fault(error);
-            }
-        }
+        for (let i = this.#hooks.length - 1; i >= 0; i--) this.#restore(this.#hooks[i]);
         this.#hooks = [];
         try {
             if (this.#znp) {
@@ -1007,7 +1307,7 @@ export default class Z2MHomeAssistantTiming {
         let d = devices.get(ieee);
         if (d === undefined) {
             if (devices.size >= MAX_DEVICES) return null;
-            d = { rt: null, rx: null, routeN: null, wake: null };
+            d = { rt: null, rx: null, routeN: null, wake: null, zs: null };
             devices.set(ieee, d);
         }
         return d;
@@ -1161,6 +1461,10 @@ export default class Z2MHomeAssistantTiming {
                 if (p === null) return;
                 this.#rawSeen = true;
                 this.#onRoute(p);
+            } else if (cmd0 === 0x44 && cmd1 === 0x80) {
+                this.#onConfirm(data);
+            } else if (cmd0 === 0x41 && cmd1 === 0x80) {
+                this.#zsReset(); // SYS_RESET_IND: the coordinator restarted and forgot what we negotiated
             }
         } catch (error) {
             this.#fault(error);
@@ -1194,6 +1498,10 @@ export default class Z2MHomeAssistantTiming {
             this.#clockMissing = true;
         }
         if (transport !== null) this.#win.transport.add(transport);
+        if (this.#clock.relearns !== this.#zsRelearns) {
+            this.#zsRelearns = this.#clock.relearns;
+            if (this.#zsState === "on") this.#zsReset(); // the radio clock saw a restart
+        }
         const device = this.#lookup(p.srcaddr);
         if (!device || device.zh?.type === "Coordinator" || typeof device.ieeeAddr !== "string") return;
         const ieee = device.ieeeAddr;
@@ -1317,6 +1625,8 @@ export default class Z2MHomeAssistantTiming {
             this.#radii.delete(id);
             this.#seq.delete(id);
             this.#sent.delete(id);
+            this.#topo.delete(id);
+            this.#dup.delete(id);
             if (this.#wake !== null && this.#wake.ieee === id) this.#wakeFinish("left");
             this.#win?.devices.delete(id);
         } catch (error) {
@@ -1388,6 +1698,7 @@ export default class Z2MHomeAssistantTiming {
             const payload = this.#buildWindow(win, t1, live);
             this.#housekeeping(live, t1);
             void this.#publishWindow(payload);
+            this.#zsDupRead();
         } catch (error) {
             this.#fault(error);
         }
@@ -1416,9 +1727,10 @@ export default class Z2MHomeAssistantTiming {
         for (const [ieee, d] of win.devices) {
             if (!known(ieee)) continue;
             const out = {};
-            const active = d.rt !== null || d.rx !== null || d.routeN !== null || d.wake !== null;
+            const active = d.rt !== null || d.rx !== null || d.routeN !== null || d.wake !== null || d.zs !== null;
             if (d.rt !== null) out.rt = rtJson(d.rt);
             if (d.wake !== null) out.wake = wakeJson(d.wake);
+            if (d.zs !== null) out.zs = zsJson(d.zs);
             if (d.rx !== null) {
                 const rx = d.rx;
                 out.rx = { n: rx.n, lqi: rx.lqi, transport: rx.transport.json(), proc: rx.proc.json() };
@@ -1452,12 +1764,28 @@ export default class Z2MHomeAssistantTiming {
             route.dirty = false;
             route.sentIndex = index;
         }
+        for (const [ieee, t] of this.#topo) {
+            if (known(ieee)) (devices[ieee] ??= {}).topo = { ...t };
+        }
+        for (const [ieee, c] of this.#dup) {
+            if (known(ieee) && (c.aps > 0 || c.nwk > 0)) (devices[ieee] ??= {}).dup = { aps: c.aps, nwk: c.nwk };
+        }
+        const dupOverflow = this.#dupOverflow;
+        this.#dup.clear();
+        this.#dupOverflow = 0;
         const drift = this.#clock.driftPpm;
         const bridge = {
             loop_lag_ms: this.#loopLag(),
             transport: { n: win.transport.n, h: sparse(win.transport.counts), max: win.transport.n ? round1(win.transport.max) : null },
             clock: { state: this.#clockState(), drift_ppm: drift === null ? null : round1(drift) },
         };
+        this.#caps.zs = this.#zsCapsState();
+        this.#caps.zs_have = this.#zs.have;
+        this.#caps.zs_features = this.#zs.features;
+        this.#caps.zs_nodes = this.#zs.nodes;
+        if (this.#config.zs_telemetry) {
+            bridge.zs = { state: this.#caps.zs, have: this.#zs.have, features: this.#zs.features, nodes: this.#zs.nodes, topo: this.#topoMeta ? { ...this.#topoMeta } : null, dup_overflow: dupOverflow };
+        }
         if (this.#faultsThisWindow > 0) {
             bridge.faults = this.#faultsThisWindow;
             this.#faultsThisWindow = 0;
@@ -1483,7 +1811,7 @@ export default class Z2MHomeAssistantTiming {
         }
         if (live.size === 0) return;
         if (this.#wake !== null && !live.has(this.#wake.ieee)) this.#wakeFinish("left");
-        for (const map of [this.#routes, this.#last, this.#radii, this.#seq, this.#sent]) {
+        for (const map of [this.#routes, this.#last, this.#radii, this.#seq, this.#sent, this.#topo]) {
             for (const ieee of map.keys()) {
                 if (!live.has(ieee)) map.delete(ieee);
             }
@@ -1556,7 +1884,19 @@ export default class Z2MHomeAssistantTiming {
             if (typeof request.interval !== "number" || !Number.isFinite(request.interval)) return { error: "interval must be a number of seconds" };
             next.interval = Math.min(MAX_INTERVAL_S, Math.max(MIN_INTERVAL_S, Math.round(request.interval)));
         }
+        if (request.zs_telemetry !== undefined) {
+            if (typeof request.zs_telemetry !== "boolean") return { error: "zs_telemetry must be true or false" };
+            next.zs_telemetry = request.zs_telemetry;
+        }
+        if (request.topo_interval !== undefined) {
+            if (typeof request.topo_interval !== "number" || !Number.isFinite(request.topo_interval)) return { error: "topo_interval must be a number of seconds" };
+            next.topo_interval = Math.min(MAX_INTERVAL_S, Math.max(MIN_INTERVAL_S, Math.round(request.topo_interval)));
+        }
+        const before = this.#config;
         this.#config = next;
+        if (next.zs_telemetry && !before.zs_telemetry) this.#zsSchedule(this.#zsStartDelayMs);
+        else if (!next.zs_telemetry && before.zs_telemetry) void this.#zsDisable();
+        else if (next.zs_telemetry && next.topo_interval !== before.topo_interval && this.#zsState === "on") this.#zsArmTopology(next.topo_interval * 1000);
         if (next.background) this.#armProbe(this.#probeSpacing());
         else this.#disarmProbe();
         return { config: { ...next } };
@@ -1960,5 +2300,500 @@ export default class Z2MHomeAssistantTiming {
         if (wake.max === null || sample.ms > wake.max) wake.max = sample.ms;
         wake.last = sample.ms;
         wake.lastAt = this.#wall();
+    }
+
+    // ------------------------------------------------------------------ ZeroStack telemetry
+
+    #zsEnabled() {
+        return this.#config.zs_telemetry === true && !this.#stopped;
+    }
+
+    /** `caps.zs`: off, starting, on, unsupported, refused or error. */
+    #zsCapsState() {
+        return this.#config.zs_telemetry ? this.#zsState : "off";
+    }
+
+    /** The znp object when it has everything the raw exchange needs, else null. */
+    #zsUsable() {
+        const znp = this.#adapter?.znp;
+        if (this.#caps.adapter !== "ZStackAdapter" || !znp) return null;
+        if (typeof znp.queue?.run !== "function" || typeof znp.transport?.write !== "function") return null;
+        if (typeof znp.onFrame !== "function" || typeof znp.request !== "function") return null;
+        if (znp.transport.isOpen === false) return null;
+        return znp;
+    }
+
+    /** One step at a time: negotiation, topology pages, dup reads and shutdown never overlap. */
+    #zsRun(fn) {
+        const next = this.#zsChain.then(() => fn()).catch((error) => this.#fault(error));
+        this.#zsChain = next;
+        return next;
+    }
+
+    #zsSchedule(ms) {
+        if (this.#zsTimer !== null) this.#clearTimeout(this.#zsTimer);
+        this.#zsTimer = this.#setTimeout(() => {
+            this.#zsTimer = null;
+            void this.#zsNegotiate();
+        }, ms);
+        this.#zsTimer?.unref?.();
+    }
+
+    /** The coordinator forgot what was negotiated (it restarted): ask again, later. */
+    #zsReset() {
+        if (!this.#zsEnabled() || this.#zsRefused || this.#zsFrameHook === null) return;
+        this.#zs = { have: 0, features: null, nodes: null };
+        this.#zsSent = false;
+        this.#zsState = "starting";
+        this.#zsStopPolling();
+        this.#zsSchedule(this.#zsResetDelayMs);
+    }
+
+    #zsStopPolling() {
+        if (this.#topoTimer !== null) this.#clearTimeout(this.#topoTimer);
+        this.#topoTimer = null;
+        this.#topo.clear();
+        this.#topoMeta = null;
+        this.#dup.clear();
+        this.#dupOverflow = 0;
+    }
+
+    /** Expect the next SRSP of `cmd1`; resolves to its data or null after the timeout. */
+    #zsExpect(cmd1) {
+        let resolve;
+        const promise = new Promise((r) => {
+            resolve = r;
+        });
+        const pending = {
+            cmd1,
+            done: false,
+            timer: null,
+            resolve: (value) => {
+                if (pending.done) return;
+                pending.done = true;
+                if (pending.timer !== null) this.#clearTimeout(pending.timer);
+                if (this.#zsPending === pending) this.#zsPending = null;
+                resolve(value);
+            },
+        };
+        pending.timer = this.#setTimeout(() => pending.resolve(null), this.#zsTimeoutMs);
+        pending.timer?.unref?.();
+        this.#zsPending = pending;
+        return { promise, cancel: () => pending.resolve(null) };
+    }
+
+    /** Our hook on `znp.onFrame` hands us each ZeroStack reply; herdsman never sees it. */
+    #zsDeliver(frame) {
+        const pending = this.#zsPending;
+        if (pending === null || pending.cmd1 !== frame[3]) return;
+        pending.resolve(Buffer.from(frame.subarray(4, 4 + frame[1])));
+    }
+
+    /**
+     * One raw SREQ, alone: inside herdsman's own request queue (so it can never overlap
+     * one of herdsman's SREQs), held only until our SRSP arrives or `zsTimeoutMs` passes.
+     * Resolves to the reply data, or null. Never throws.
+     */
+    async #zsExchange(znp, cmd1, frame, onReply) {
+        try {
+            return await znp.queue.run(async () => {
+                this.#zsInstallFrameHook(znp); // idempotent; a reply must never reach herdsman's parser
+                const wait = this.#zsExpect(cmd1);
+                try {
+                    znp.transport.write(frame);
+                } catch (error) {
+                    wait.cancel();
+                    throw error;
+                }
+                const reply = await wait.promise;
+                if (reply !== null && onReply) await onReply(reply);
+                return reply;
+            });
+        } catch (error) {
+            this.#fault(error);
+            return null;
+        }
+    }
+
+    #zsInstallFrameHook(znp) {
+        if (this.#zsFrameHook !== null) return;
+        const self = this;
+        this.#zsFrameHook = this.#install(znp, "onFrame", (original) => {
+            return function onFrame(...args) {
+                if (isZsSrsp(args[0])) {
+                    try {
+                        self.#zsDeliver(args[0]);
+                    } catch (error) {
+                        self.#fault(error);
+                    }
+                    return undefined;
+                }
+                return original.apply(this, args);
+            };
+        });
+    }
+
+    #zsRemoveFrameHook() {
+        const entry = this.#zsFrameHook;
+        this.#zsFrameHook = null;
+        if (entry !== null) this.#restore(entry);
+    }
+
+    /** Group sends in flight: their confirms carry a group id, which is not a device address. */
+    #zsInstallGroupGuard(adapter) {
+        if (this.#zsGroupHook !== null || typeof adapter?.sendZclFrameToGroup !== "function") return;
+        const self = this;
+        const entry = this.#install(adapter, "sendZclFrameToGroup", (original, e) => {
+            return function sendZclFrameToGroup(...args) {
+                let id = null;
+                if (e.active) {
+                    try {
+                        id = self.#groupBegin(args[0]);
+                    } catch (error) {
+                        self.#fault(error);
+                    }
+                }
+                let result;
+                try {
+                    result = original.apply(this, args);
+                } catch (error) {
+                    self.#groupEnd(id);
+                    throw error;
+                }
+                if (id !== null) {
+                    try {
+                        if (result !== null && typeof result === "object" && typeof result.then === "function") {
+                            result.then(
+                                () => self.#groupEnd(id),
+                                () => self.#groupEnd(id),
+                            );
+                        } else {
+                            self.#groupEnd(id);
+                        }
+                    } catch (error) {
+                        self.#fault(error);
+                    }
+                }
+                return result;
+            };
+        });
+        if (entry !== null) {
+            this.#hooks.push(entry);
+            this.#zsGroupHook = entry;
+        }
+    }
+
+    #zsRemoveGroupGuard() {
+        const entry = this.#zsGroupHook;
+        this.#zsGroupHook = null;
+        if (entry === null) return;
+        this.#restore(entry);
+        const i = this.#hooks.indexOf(entry);
+        if (i >= 0) this.#hooks.splice(i, 1);
+        this.#groupSends.clear();
+    }
+
+    #groupBegin(id) {
+        if (!Number.isInteger(id)) return null;
+        if (!this.#groupSends.has(id) && this.#groupSends.size >= ZS_GROUP_GUARD_MAX) return null;
+        this.#groupSends.set(id, (this.#groupSends.get(id) ?? 0) + 1);
+        return id;
+    }
+
+    #groupEnd(id) {
+        if (id === null) return;
+        const n = (this.#groupSends.get(id) ?? 0) - 1;
+        if (n > 0) this.#groupSends.set(id, n);
+        else this.#groupSends.delete(id);
+    }
+
+    /** Switch the setting on: ping, then (only if the coordinator says so) negotiate. */
+    #zsNegotiate() {
+        return this.#zsRun(async () => {
+            if (!this.#zsEnabled() || this.#zsRefused) return;
+            const znp = this.#zsUsable();
+            if (znp === null) {
+                this.#zsState = "unsupported";
+                this.#logger.info("z2m_ha_timing: ZeroStack telemetry needs the ZStack adapter with a writable stream; nothing was sent");
+                return;
+            }
+            this.#zsState = "starting";
+            this.#zs = { have: 0, features: null, nodes: null };
+            this.#zsStopPolling();
+            let capabilities;
+            try {
+                const reply = await znp.request(1, "ping", { capabilities: 1 });
+                capabilities = reply?.payload?.capabilities;
+            } catch (error) {
+                this.#zsState = "error";
+                this.#logger.warning(`z2m_ha_timing: ZeroStack: the coordinator did not answer a ping (${error?.message ?? error}); telemetry stays off`);
+                return;
+            }
+            if (!this.#zsEnabled()) return;
+            if (!Number.isInteger(capabilities) || (capabilities & MT_CAP_ZS) === 0) {
+                this.#zsState = "unsupported";
+                this.#logger.info("z2m_ha_timing: ZeroStack: this coordinator has no ZeroStack extensions; nothing was sent");
+                return;
+            }
+            // Our own replies must be consumed before the first one can arrive.
+            this.#zsInstallFrameHook(znp);
+            if (this.#zsFrameHook === null) {
+                this.#zsState = "error";
+                return;
+            }
+            this.#zsInstallGroupGuard(this.#adapter);
+            const want = ZS_WANT_ALLOWED & ~(this.#reader === null ? ZS_CAPS_EXT_CONFIRM : 0);
+            this.#zsSent = true;
+            let refused = false;
+            const raw = await this.#zsExchange(znp, ZS_CAPS, zsCapsFrame(want), async (data) => {
+                const have = data.length > 2 ? data[2] : 0;
+                if ((have & ~want) !== 0) {
+                    refused = true;
+                    await this.#zsEmergency(znp, have);
+                }
+            });
+            if (refused) {
+                this.#zsRemoveFrameHook();
+                this.#zsRemoveGroupGuard();
+                return;
+            }
+            const caps = raw === null ? null : parseCapsReply(raw);
+            if (caps === null || caps.status !== 0 || caps.version !== ZS_PROTOCOL) {
+                this.#zsState = "error";
+                this.#logger.warning(
+                    `z2m_ha_timing: ZeroStack: unexpected answer to SYS_ZS_CAPS (${raw === null ? "none" : raw.toString("hex")}); switching coordinator telemetry off`,
+                );
+                await this.#zsExchange(znp, ZS_CAPS, zsCapsFrame(0));
+                this.#zsSent = false;
+                return;
+            }
+            this.#zs = { have: caps.have, features: caps.features, nodes: caps.nodes };
+            this.#zsState = "on";
+            this.#zsRelearns = this.#clock.relearns;
+            this.#logger.info(`z2m_ha_timing: ZeroStack telemetry on (granted 0x${caps.have.toString(16)}, features 0x${caps.features.toString(16)}, ${caps.nodes} nodes)`);
+            this.#zsArmTopology(this.#zsFirstTopoMs);
+        });
+    }
+
+    /**
+     * The coordinator granted something that was never requested (inside the queue, so
+     * herdsman cannot talk meanwhile). COBS-Mux is undone with a COBS-framed request;
+     * then, in every case, an UNPI `want = 0`, whose reply also proves we speak UNPI.
+     */
+    async #zsEmergency(znp, have) {
+        this.#zsRefused = true;
+        this.#zsState = "refused";
+        this.#logger.error(
+            `z2m_ha_timing: ZeroStack: the coordinator granted 0x${have.toString(16)}, which was never requested ` +
+                "(0x01 = COBS-Mux, 0x04 = incoming-message format); undoing it and keeping coordinator telemetry off until Zigbee2MQTT restarts",
+        );
+        if (have & 0x01) {
+            try {
+                znp.transport.write(cobsMuxFrame(1, SYS_SREQ, ZS_CAPS, [ZS_PROTOCOL, 0, ZS_WINDOW_HINT]));
+            } catch (error) {
+                this.#fault(error);
+            }
+            await this.#sleep(this.#zsSettleMs);
+        }
+        const wait = this.#zsExpect(ZS_CAPS);
+        try {
+            znp.transport.write(zsCapsFrame(0));
+        } catch (error) {
+            wait.cancel();
+            this.#fault(error);
+            return;
+        }
+        const reply = await wait.promise;
+        const caps = reply === null ? null : parseCapsReply(reply);
+        if (caps === null || caps.have !== 0) {
+            this.#logger.error("z2m_ha_timing: ZeroStack: could not confirm that the coordinator is back to plain UNPI; restart Zigbee2MQTT and the coordinator if devices stop answering");
+        } else {
+            this.#zsSent = false;
+            this.#logger.info("z2m_ha_timing: ZeroStack: the coordinator is back to the standard protocol");
+        }
+    }
+
+    /** Setting off, `stop()` or a newer copy: `want = 0` (best effort), then give the stream back. */
+    #zsDisable() {
+        return this.#zsRun(async () => {
+            this.#zsStopPolling();
+            if (this.#zsTimer !== null) this.#clearTimeout(this.#zsTimer);
+            this.#zsTimer = null;
+            try {
+                const znp = this.#zsUsable();
+                if (this.#zsSent && znp !== null) {
+                    await this.#zsExchange(znp, ZS_CAPS, zsCapsFrame(0));
+                    this.#zsSent = false;
+                }
+            } catch (error) {
+                this.#fault(error);
+            } finally {
+                this.#zsSent = false;
+                this.#zs = { have: 0, features: null, nodes: null };
+                if (!this.#zsRefused) this.#zsState = "off";
+                this.#zsRemoveFrameHook();
+                this.#zsRemoveGroupGuard();
+            }
+        });
+    }
+
+    #zsArmTopology(ms) {
+        if (this.#topoTimer !== null) this.#clearTimeout(this.#topoTimer);
+        this.#topoTimer = null;
+        if (!this.#zsEnabled() || this.#zsState !== "on" || this.#topoOff) return;
+        if (!(this.#zs.have & ZS_CAPS_TOPOLOGY) || !((this.#zs.features ?? 0) & ZS_CAPS_TOPOLOGY)) return;
+        this.#topoTimer = this.#setTimeout(() => {
+            this.#topoTimer = null;
+            void this.#topoTick();
+        }, ms);
+        this.#topoTimer?.unref?.();
+    }
+
+    async #topoTick() {
+        await this.#zsRun(() => this.#zsTopology());
+        this.#zsArmTopology(this.#config.topo_interval * 1000);
+    }
+
+    /** Page the coordinator's device table into `#topo`. */
+    async #zsTopology() {
+        const znp = this.#zsUsable();
+        if (znp === null || !this.#zsEnabled() || this.#zsState !== "on") return;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const lastTry = attempt === 1;
+            const entries = [];
+            let cursor = 0;
+            let generation = null;
+            let pages = 0;
+            let restart = false;
+            let failed = false;
+            for (;;) {
+                if (!this.#zsEnabled() || this.#zsState !== "on") return;
+                if (pages >= ZS_TOPO_MAX_PAGES) {
+                    failed = true;
+                    break;
+                }
+                pages++;
+                const raw = await this.#zsExchange(znp, ZS_TOPOLOGY, unpiFrame(SYS_SREQ, ZS_TOPOLOGY, [cursor & 0xff, cursor >>> 8]));
+                const page = raw === null ? null : parseTopologyPage(raw);
+                if (page === null) {
+                    failed = true;
+                    break;
+                }
+                if (generation !== null && page.generation !== generation) {
+                    generation = page.generation;
+                    if (!lastTry) {
+                        restart = true; // the table changed between pages: start over, once
+                        break;
+                    }
+                }
+                generation ??= page.generation;
+                entries.push(...page.entries);
+                if (page.next === 0xffff) break;
+                if (page.next <= cursor) {
+                    failed = true;
+                    break;
+                }
+                cursor = page.next;
+            }
+            if (restart) continue;
+            if (failed) {
+                this.#topoFails++;
+                if (this.#topoFails === 3) {
+                    this.#topoOff = true;
+                    this.#logger.warning("z2m_ha_timing: ZeroStack: the topology dump failed three times in a row; it is switched off for this run");
+                }
+                return;
+            }
+            this.#topoFails = 0;
+            this.#zsAcceptTopology(entries, generation, pages);
+            return;
+        }
+    }
+
+    #zsAcceptTopology(entries, generation, pages) {
+        const byNwk = new Map();
+        for (const e of entries) byNwk.set(e.nwk, e.ieee);
+        const at = this.#wall();
+        const next = new Map();
+        for (const e of entries) {
+            if (e.nwk === 0 || next.size >= MAX_DEVICES) continue; // the coordinator itself
+            const lastHop = e.lastHop === e.nwk ? "self" : (byNwk.get(e.lastHop) ?? this.#ieeeOf(e.lastHop));
+            next.set(e.ieee, {
+                last_hop: lastHop,
+                rssi: e.rssi,
+                lqi: e.lqi,
+                hops: e.hops > 0 ? e.hops : null,
+                hops_kind: e.kind <= 2 ? e.kind : null,
+                age_s: e.age === 0xffff ? null : e.age,
+                at,
+            });
+        }
+        this.#topo = next;
+        this.#topoMeta = { at, generation, n: next.size, pages };
+    }
+
+    /** Read and clear the duplicate counters; the next window carries them. Never awaited by a window. */
+    #zsDupRead() {
+        if (this.#zsState !== "on" || this.#dupOff || !(this.#zs.have & ZS_CAPS_DUP_STATS) || !((this.#zs.features ?? 0) & ZS_CAPS_DUP_STATS)) return;
+        if (this.#dupBusy) return;
+        this.#dupBusy = true;
+        void this.#zsRun(async () => {
+            try {
+                const znp = this.#zsUsable();
+                if (znp === null || !this.#zsEnabled() || this.#zsState !== "on") return;
+                const raw = await this.#zsExchange(znp, ZS_DUP_STATS, unpiFrame(SYS_SREQ, ZS_DUP_STATS, [0x00]));
+                const stats = raw === null ? null : parseDupStats(raw);
+                if (stats === null) {
+                    this.#dupFails++;
+                    if (this.#dupFails === 3) {
+                        this.#dupOff = true;
+                        this.#logger.warning("z2m_ha_timing: ZeroStack: the duplicate counters failed three times in a row; they are switched off for this run");
+                    }
+                    return;
+                }
+                this.#dupFails = 0;
+                this.#dupOverflow = Math.min(0xffffffff, this.#dupOverflow + stats.overflow);
+                for (const e of stats.entries) {
+                    const ieee = this.#ieeeOf(e.nwk);
+                    if (ieee === null) continue;
+                    let c = this.#dup.get(ieee);
+                    if (c === undefined) {
+                        if (this.#dup.size >= MAX_DEVICES) continue;
+                        c = { aps: 0, nwk: 0 };
+                        this.#dup.set(ieee, c);
+                    }
+                    c.aps += e.aps;
+                    c.nwk += e.nwkDups;
+                }
+            } finally {
+                this.#dupBusy = false;
+            }
+        });
+    }
+
+    /** An extended `AF_DATA_CONFIRM`: how the first hop treated one command of ours. */
+    #onConfirm(d) {
+        if (this.#zsState !== "on" || !(this.#zs.have & ZS_CAPS_EXT_CONFIRM)) return;
+        const c = parseExtConfirm(d);
+        if (c === null || c.dst === 0 || c.dst >= 0xfff8 || this.#groupSends.has(c.dst)) return;
+        const ieee = this.#ieeeOf(c.dst);
+        if (ieee === null) return;
+        const dev = this.#dev(ieee);
+        if (dev === null) return;
+        const z = (dev.zs ??= newZs());
+        z.n++;
+        if (c.status !== 0) z.fail++;
+        if (!c.sent) return;
+        z.sent++;
+        z.mac[Math.min(3, c.macRetries)]++;
+        z.aps += c.apsRetries;
+        if (c.noAck) {
+            z.noack++;
+            return;
+        }
+        z.rssiN++;
+        z.rssiSum += c.rssi;
+        z.rssiLast = c.rssi;
+        if (z.rssiMin === null || c.rssi < z.rssiMin) z.rssiMin = c.rssi;
     }
 }
