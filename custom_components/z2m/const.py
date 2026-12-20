@@ -325,6 +325,9 @@ LATENCY_CONFIG_DEFAULT = {"background": True, "interval": 300, "zs_telemetry": F
 # ZS_RETRY_RATIO of them needed a first-hop MAC retry; `weak_signal` = at least
 # ZS_RSSI_MIN_SAMPLES acknowledgements averaging ZS_WEAK_RSSI dBm or lower;
 # `dup_repeats` = at least DUP_MIN repeated copies of its messages rejected.
+# These readings describe the link to the LAST relay, so `link_retries` and
+# `weak_signal` are only given to a device heard directly; a device whose main relay
+# (LAST_RELAY_SHARE of its frames) has a weak link gets `behind_weak_relay` instead.
 LATENCY_ZS_MIN_SENT = 10
 LATENCY_ZS_RETRY_RATIO = 0.30
 LATENCY_ZS_RSSI_MIN_SAMPLES = 5
@@ -397,3 +400,19 @@ LATENCY_FAR_MIN_SAMPLES = 10
 LATENCY_PATH_VARIES_SHARE = 0.7
 LATENCY_PATH_VARIES_MIN_SAMPLES = 20
 LATENCY_LAST_RELAY_SHARE = 0.5
+# `timeline`: window -> (seconds per cell, number of cells). One character per cell
+# per device. `base`: the next longer window a device is compared with (None: none).
+LATENCY_TIMELINE = {"1h": (300, 12), "24h": (3600, 24), "7d": (86400, 7), "14d": (86400, 14)}
+LATENCY_BASE_WINDOW = {"1h": "24h", "24h": "7d", "7d": "14d", "14d": None}
+# A cell is trouble for a device when, on that cell alone, it has at least
+# TIMELINE_MIN_SAMPLES answers (or attempts) and the same slow / unreliable /
+# losing-reports rules as the flags hold.
+LATENCY_TIMELINE_MIN_SAMPLES = 3
+# `link`: signal bars from RSSI (dBm, at least) or, when only LQI is known, from LQI
+# (at least); entries are (4 bars, 3 bars, 2 bars), anything lower is 1 bar. LQI is
+# about 4 x (RSSI + 98.5) on the SMLIGHT coordinator. `weak`: RSSI at or under
+# ZS_WEAK_RSSI, LQI under LINK_WEAK_LQI, or at least ZS_RETRY_RATIO of at least
+# ZS_MIN_SENT commands retried.
+LATENCY_BARS_RSSI = (-66, -74, -84)
+LATENCY_BARS_LQI = (130, 100, 60)
+LATENCY_LINK_WEAK_LQI = 55

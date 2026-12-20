@@ -41,6 +41,11 @@
  *   - The routing tree is structure and is drawn plainly. Every other neighbour row
  *     is context: hidden by default, faint when shown, so it can never bury the
  *     tree under a hairball.
+ *   - MEASURED PATHS (`el.mesh`, handed over by the panel from the latency data)
+ *     are what a device's own messages actually did, so they outrank a scan, which
+ *     is an old snapshot. With two hops the last relay IS the device's relay: a
+ *     solid edge. From three hops on only the LAST relay is known; the ones between
+ *     are not, so nothing but a lighter "arrives through" edge is drawn.
  */
 
 const STORE_KEY = 'z2m-map-layout-v3';
@@ -62,6 +67,15 @@ const REL_PARENT = 0;
 const REL_CHILD = 1;
 const REL_SIBLING = 2;
 
+// A second way in is drawn only when it carried at least this share of the messages.
+const SECOND_PATH_SHARE = 0.2;
+// Measured edge width in px: 1 to 4 by share of the device's messages.
+const MEASURED_MIN_PX = 1;
+const MEASURED_MAX_PX = 4;
+const THROUGH_PX = 1.4;
+// Stands in for the coordinator's address when the panel does not supply one.
+const SYNTHETIC_COORDINATOR = 'coordinator';
+
 // Below this, a link is treated as marginal. Measured on this network rather than
 // chosen: links under ~45 were the ones that timed out under load.
 const WEAK_LQI = 45;
@@ -74,6 +88,7 @@ const ICON = {
   pause: 'M14 19h4V5h-4M6 19h4V5H6z',
   play: 'M8 5.14v14l11-7z',
   search: 'M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.5 6.5 0 1 1 9.5 3m0 2A4.5 4.5 0 1 0 14 9.5 4.5 4.5 0 0 0 9.5 5',
+  key: 'M11 7h2v2h-2zm0 4h2v6h-2zm1-9a10 10 0 1 0 0 20 10 10 0 0 0 0-20m0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16',
   rescan: 'M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6a5.9 5.9 0 0 1 4.22 1.78L13 11h7V4z',
 };
 
@@ -91,6 +106,9 @@ const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
  * label off the next device's.
  */
 const NODE_CLEARANCE = 26;
+
+/** Largest a router grows with use; the coordinator (14) stays the biggest node. */
+const ROUTER_MAX_R = 13.5;
 
 /** Below this width the overlays reflow: HUD stacks, detail becomes a sheet. */
 const NARROW_PX = 600;
@@ -151,6 +169,9 @@ const linkTone = (lqi) => {
   return lqi >= 120 ? 'strong' : 'mid';
 };
 
+/** Live signal bars (1-4) in the three tones the edges use. */
+const barsTone = (bars) => (bars >= 3 ? 'strong' : bars === 2 ? 'mid' : 'weak');
+
 const ago = (epochSeconds) => {
   if (!epochSeconds) return null;
   const secs = Math.max(0, Date.now() / 1000 - epochSeconds);
@@ -176,8 +197,90 @@ function escapeHtml(value) {
 
 /* ------------------------------------------------------------------ topology */
 
+/**
+ * A topology made from the mesh data alone, for the time before any scan exists.
+ * It holds the devices and nothing else: every edge on it is a measured path, and
+ * no link quality is invented. A device the paths name as a relay is a router
+ * unless the panel said otherwise.
+ */
+function syntheticTopology(mesh) {
+  const coordinator = mesh.coordinator || SYNTHETIC_COORDINATOR;
+  const entries = Object.entries(mesh.devices).filter(([ieee]) => ieee !== coordinator);
+  const relays = new Set();
+  for (const [, d] of entries) {
+    for (const p of d.path || []) if (p.ieee) relays.add(p.ieee);
+    if (d.linkTo && d.linkTo !== 'coordinator') relays.add(d.linkTo);
+  }
+  return {
+    coordinator,
+    nodes: [
+      { ieee: coordinator, name: 'Coordinator', type: 'Coordinator' },
+      ...entries.map(([ieee, d]) => ({
+        ieee,
+        name: d.name || ieee,
+        type: d.type || (relays.has(ieee) ? 'Router' : 'EndDevice'),
+      })),
+    ],
+    links: [],
+  };
+}
+
+/**
+ * What the measured data says about this graph's devices: the edges to draw, each
+ * device's main edge, and the live tone of the link it reported. Pure, so it is
+ * rebuilt on every sync from whatever topology is current.
+ *
+ * Only a coordinator or a router can be a relay, so an edge to anything else is
+ * not drawn rather than drawn wrongly.
+ */
+function buildOverlay(mesh, source) {
+  if (!mesh?.devices) return null;
+  const coordinator = source.coordinator;
+  const types = new Map(source.nodes.map((n) => [n.ieee, n.type]));
+  const relay = (ieee) =>
+    types.has(ieee) && (ieee === coordinator || types.get(ieee) === 'Router');
+  const edges = [];
+  const primary = new Map();
+  const tones = new Map();
+
+  for (const [ieee, d] of Object.entries(mesh.devices)) {
+    if (!types.has(ieee) || ieee === coordinator) continue;
+    if (d.hops >= 1) {
+      const direct = d.hops === 1;
+      const kind = d.hops >= 3 ? 'through' : 'measured';
+      // One hop: heard directly. Two or more: handed over by a relay.
+      const ways = (d.path || []).filter((p) =>
+        p.ieee === null ? direct : !direct && p.ieee !== ieee
+      );
+      for (const [i, p] of ways.entries()) {
+        if (i > 0 && (kind === 'through' || p.share < SECOND_PATH_SHARE)) break;
+        const parent = p.ieee ?? coordinator;
+        if (!relay(parent)) break;
+        const edge = {
+          child: ieee,
+          parent,
+          kind,
+          share: p.share,
+          width:
+            kind === 'through'
+              ? THROUGH_PX
+              : clamp(MEASURED_MIN_PX + 3 * p.share, MEASURED_MIN_PX, MEASURED_MAX_PX),
+        };
+        edges.push(edge);
+        if (i === 0) primary.set(ieee, edge);
+      }
+    }
+    if (d.linkTo) {
+      const to = d.linkTo === 'coordinator' ? coordinator : d.linkTo;
+      const tone = d.weak ? 'weak' : d.bars != null ? barsTone(d.bars) : null;
+      if (tone && types.has(to)) tones.set(pairKey(ieee, to), tone);
+    }
+  }
+  return { edges, primary, tones };
+}
+
 class Graph {
-  constructor(topology) {
+  constructor(topology, overlay = null) {
     this.coordinator = topology?.coordinator || null;
     this.nodes = (topology?.nodes || []).map((n) => ({ ...n }));
     this.byIeee = new Map(this.nodes.map((n) => [n.ieee, n]));
@@ -205,6 +308,22 @@ class Graph {
     for (const l of this.links) {
       if (l.relationship === REL_CHILD) this.parent.set(l.source, l.target);
       else if (l.relationship === REL_PARENT) this.parent.set(l.target, l.source);
+    }
+
+    // A measured parent outranks the scan's: the scan is an old snapshot. Where
+    // they disagree the scan's is remembered, so the detail card can say so. A
+    // last relay three or more hops out is not a parent; it only seats a device
+    // the scan placed nowhere.
+    this.overridden = new Map();
+    this.through = new Map();
+    for (const [child, edge] of overlay?.primary || []) {
+      if (edge.kind === 'through') {
+        this.through.set(child, edge.parent);
+        continue;
+      }
+      const scan = this.parent.get(child);
+      if (scan && scan !== edge.parent) this.overridden.set(child, scan);
+      this.parent.set(child, edge.parent);
     }
 
     this.depth = this._depths();
@@ -435,6 +554,11 @@ function assignHomes(graph) {
   for (const node of nodes) {
     if (node.ieee === coordIeee) continue;
     if (parentOf.get(node.ieee)) continue;
+    const seat = graph.through.get(node.ieee);
+    if (seat) {
+      parentOf.set(node.ieee, seat);
+      continue;
+    }
     const route = graph.routeToCoordinator(node.ieee);
     let upNode = null;
     if (route.kind === 'inferred' && route.hops.length) {
@@ -693,7 +817,7 @@ function assignHomes(graph) {
  * two devices carry no extra geometry, only extra ink, so they are collapsed here
  * -- the asymmetry diagnostic still reads the raw rows off the Graph.
  */
-function classifyPairs(graph, parentOf, inferred) {
+function classifyPairs(graph, parentOf, inferred, overlay = null) {
   const pairs = new Map();
   const treeKeys = new Set();
   for (const [ieee, p] of parentOf) if (p) treeKeys.add(pairKey(ieee, p));
@@ -709,7 +833,35 @@ function classifyPairs(graph, parentOf, inferred) {
         link,
         tree,
         inferred: tree && !!inferred && inferred.has(key),
+        measured: null,
+        tone: linkTone(link.lqi),
       });
+    }
+  }
+  if (overlay) {
+    // A measured edge needs no scan row: the data names the pair itself.
+    for (const edge of overlay.edges) {
+      const key = pairKey(edge.child, edge.parent);
+      let pair = pairs.get(key);
+      if (!pair) {
+        pair = {
+          key,
+          a: edge.child,
+          b: edge.parent,
+          link: { source: edge.child, target: edge.parent, lqi: null, relationship: REL_CHILD },
+          tree: treeKeys.has(key),
+          inferred: false,
+          tone: 'unknown',
+        };
+        pairs.set(key, pair);
+      }
+      pair.measured = edge;
+      pair.inferred = false;
+    }
+    // The live reading beats the scan's number for the same pair.
+    for (const [key, tone] of overlay.tones) {
+      const pair = pairs.get(key);
+      if (pair) pair.tone = tone;
     }
   }
   return pairs;
@@ -920,6 +1072,9 @@ class Z2MNetworkMap extends HTMLElement {
     this._query = '';
     this._matches = null;
     this._selected = null;
+    this._wantSelected = null;
+    this._mesh = null;
+    this._overlay = null;
     this._hovered = null;
     this._scan = { generated: null, scanning: false, phase: null, done: 0, total: 0 };
     this._view = { x: 0, y: 0, k: 1 };
@@ -961,6 +1116,48 @@ class Z2MNetworkMap extends HTMLElement {
     return this._topology;
   }
 
+  /**
+   * Measured data from the panel (see the file header). May arrive before or after
+   * the topology, change every minute, or be null: an older backend sends nothing
+   * and the map is then exactly the scan's picture. With no scan at all it draws
+   * from this alone.
+   */
+  set mesh(value) {
+    this._mesh = value?.devices ? value : null;
+    if (!this.isConnected || !this._source()) return;
+    const first = !this._graph;
+    this._sync({ animate: first, heat: first ? 0.85 : 0.1 });
+    if (first && !this._userMoved) this._fit();
+  }
+
+  get mesh() {
+    return this._mesh;
+  }
+
+  /** Select a device as a tap would; remembered until the graph has it. */
+  set selected(ieee) {
+    this._wantSelected = ieee || null;
+    if (ieee) this._applyWanted();
+    else if (this._selected) this._select(null);
+  }
+
+  get selected() {
+    return this._selected;
+  }
+
+  _applyWanted() {
+    const want = this._wantSelected;
+    if (!want || !this._graph?.byIeee.has(want)) return;
+    if (want !== this._selected) this._select(want);
+    this._wantSelected = null;
+  }
+
+  /** The scan's nodes, or a stand-in made of the measured devices until one exists. */
+  _source() {
+    if (this._live) return this._live;
+    return this._mesh ? syntheticTopology(this._mesh) : null;
+  }
+
   set diagnostics(value) {
     this._diagnostics = !!value;
     if (this.isConnected && this._graph) this._sync({ animate: false, heat: 0.2 });
@@ -987,7 +1184,7 @@ class Z2MNetworkMap extends HTMLElement {
       this._observer.observe(this);
     }
     this._loadLayout();
-    if (this._live) {
+    if (this._source()) {
       // Everything streamed while detached is already in _live; draw it now.
       this._sync({ animate: false });
       if (!this._userMoved) this._fit();
@@ -1113,7 +1310,19 @@ class Z2MNetworkMap extends HTMLElement {
                             stroke-dasharray:1.5 4; stroke-width:1.6; opacity:.6; }
       .link.peer { stroke:var(--secondary-text-color, #727272); stroke-width:1;
                    stroke-dasharray:3 4; opacity:.16; }
+      /* Measured: read from the device's own messages, so solid and plain ink.
+         Width is set per edge (--w) by share. "Arrives through" is the same ink,
+         lighter and in long dashes: only its last relay is known. */
+      .link.measured { stroke:var(--primary-text-color, #212121);
+                       stroke-width:var(--w, 2px); opacity:.75; }
+      .link.measured.mid { opacity:.5; }
+      /* Same red, same strength as the legend's "weak" swatch. */
+      .link.measured.weak { stroke:var(--error-color, #f44336); opacity:1; }
+      .link.measured.through { opacity:.32; stroke-dasharray:7 4; }
       .link.dim { opacity:.06; }
+      .link.measured.dim { opacity:.06; }
+      .link.measured.route { stroke:var(--primary-color, #03a9f4); opacity:1;
+                             stroke-dasharray:none; }
       .link.route { stroke:var(--primary-color, #03a9f4); stroke-width:3.4;
                     opacity:1; stroke-linecap:round; stroke-dasharray:none; }
       /* A traced route may ride a context row; the trace always wins the toggle. */
@@ -1147,6 +1356,23 @@ class Z2MNetworkMap extends HTMLElement {
          meant was that this SNAPSHOT recorded no second route past it. That fact is
          still reported, in the node's own detail panel, in words. */
       .pin-dot { fill:var(--primary-text-color, #212121); opacity:.5; }
+
+      /* Health marks, in two shapes as well as two colours: a ring with a "!" badge
+         (amber: a person must act) or a ring with a plain dot (neutral: worth a
+         look). Nothing is drawn for a device that is fine. */
+      .mark-ring, .mark-badge, .mark-bang, .mark-dot { display:none; pointer-events:none; }
+      .mark-ring { fill:none; stroke-width:1.8; }
+      .mark-bang { font-size:8px; font-weight:700; text-anchor:middle;
+                   fill:var(--card-background-color, #fff); }
+      .mark-dot { fill:var(--card-background-color, #fff); }
+      .node.mark-attn .mark-ring, .node.mark-attn .mark-badge,
+      .node.mark-attn .mark-bang, .node.mark-look .mark-ring,
+      .node.mark-look .mark-badge, .node.mark-look .mark-dot { display:inline; }
+      .node.mark-attn .mark-ring { stroke:var(--warning-color, #ff9800); }
+      .node.mark-attn .mark-badge { fill:var(--warning-color, #ff9800); }
+      .node.mark-look .mark-ring { stroke:var(--secondary-text-color, #727272);
+                                   stroke-width:1.4; }
+      .node.mark-look .mark-badge { fill:var(--secondary-text-color, #727272); }
 
       text.label { font-size:var(--ha-font-size-s, 11px); text-anchor:middle;
                    fill:var(--primary-text-color, #212121);
@@ -1195,6 +1421,8 @@ class Z2MNetworkMap extends HTMLElement {
       button.tool:hover { background:var(--divider-color,#e0e0e0); }
       button.tool[aria-pressed="false"] { opacity:.45; }
       button.tool svg { width:19px; height:19px; fill:currentColor; }
+      /* The key button exists only where the legend is hidden. */
+      button.tool.key { display:none; }
       button.rescan { all:unset; display:flex; align-items:center; gap:4px;
                       font-size:12px; cursor:pointer; border-radius:8px;
                       padding:2px 8px; color:var(--primary-color,#03a9f4); }
@@ -1218,6 +1446,17 @@ class Z2MNetworkMap extends HTMLElement {
                   var(--disabled-text-color,#bdbdbd) 0 3px, transparent 3px 6px); }
       .legend i.ln-inferred { background:repeating-linear-gradient(90deg,
                   var(--warning-color,#ff9800) 0 2px, transparent 2px 6px); }
+      .legend i.ln-measured { height:3px; background:var(--primary-text-color,#212121);
+                  opacity:.75; }
+      .legend i.ln-through { background:repeating-linear-gradient(90deg,
+                  var(--primary-text-color,#212121) 0 5px, transparent 5px 8px); opacity:.4; }
+      .legend i.mk { width:12px; height:12px; border-radius:50%; margin-right:4px;
+                  font-style:normal; font-size:9px; font-weight:700; line-height:12px;
+                  text-align:center; color:var(--card-background-color,#fff); }
+      .legend i.mk-attn { background:var(--warning-color,#ff9800); }
+      .legend i.mk-look { background:var(--secondary-text-color,#727272); position:relative; }
+      .legend i.mk-look::after { content:''; position:absolute; inset:4px;
+                  border-radius:50%; background:var(--card-background-color,#fff); }
       .legend b { font-weight:500; color:var(--primary-text-color,#212121); }
 
       /* Desktop and tablet: parked bottom-right, opposite the legend, so it never
@@ -1270,6 +1509,31 @@ class Z2MNetworkMap extends HTMLElement {
       .detail button.close:focus-visible { outline:2px solid var(--primary-color, #03a9f4); }
       .warnline { color:var(--error-color,#f44336); font-size:11px; margin:5px 0 0; }
 
+      /* The measured read-out above the rows: why it is marked, then one line of
+         small visuals. Amber only when the backend's own flag fired. */
+      .detail .why { margin:0 0 6px; font-size:12px; }
+      .detail .why.attn { color:var(--warning-color,#ff9800); }
+      .detail .vis { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px;
+                     margin:0 0 7px; font-size:11px;
+                     color:var(--secondary-text-color,#727272); }
+      .detail .vis > span { display:inline-flex; align-items:center; gap:5px; }
+      .sig { width:16px; height:12px; }
+      .sig rect { fill:var(--disabled-text-color,#bdbdbd); opacity:.55; }
+      .sig rect.on { fill:var(--primary-text-color,#212121); opacity:.8; }
+      .sig.weak rect.on { fill:var(--warning-color,#ff9800); opacity:1; }
+      .lostbar { display:inline-block; width:34px; height:5px; border-radius:3px;
+                 overflow:hidden; background:var(--divider-color,#e0e0e0); }
+      .lostbar i { display:block; height:100%; border-radius:3px;
+                   background:var(--secondary-text-color,#727272); }
+      .lost.flag { color:var(--warning-color,#ff9800); }
+      .lost.flag .lostbar i { background:var(--warning-color,#ff9800); }
+      .detail button.diag { all:unset; box-sizing:border-box; display:flex;
+                     align-items:center; min-height:44px; min-width:44px;
+                     cursor:pointer; font-size:12px;
+                     color:var(--primary-color,#03a9f4); }
+      .detail button.diag:hover { text-decoration:underline; }
+      .detail button.diag:focus-visible { outline:2px solid var(--primary-color,#03a9f4); }
+
       .empty { position:absolute; inset:0; display:grid; place-items:center;
                text-align:center; padding:24px;
                color:var(--secondary-text-color,#727272); }
@@ -1284,8 +1548,12 @@ class Z2MNetworkMap extends HTMLElement {
         input.search { width:100%; min-width:96px; }
         button.tool { width:44px; height:44px; }
         .legend { display:none; }
+        button.tool.key { display:grid; }
+        /* The key on a phone: opened on request, above the toolbar, so the map is
+           clear by default. */
+        .legend.open { display:flex; bottom:60px; }
         .detail { left:8px; right:8px; top:auto; bottom:0;
-                  width:auto; max-height:52%;
+                  width:auto; max-height:46%;
                   border-bottom-left-radius:0; border-bottom-right-radius:0;
                   padding-bottom:10px;
                   touch-action:pan-y; }
@@ -1321,6 +1589,7 @@ class Z2MNetworkMap extends HTMLElement {
       `<button class="tool" data-act="zoom-in" title="Zoom in">${this._icon(ICON.zoomIn)}</button>` +
       `<button class="tool" data-act="zoom-out" title="Zoom out">${this._icon(ICON.zoomOut)}</button>` +
       `<button class="tool" data-act="fit" title="Fit">${this._icon(ICON.fit)}</button>` +
+      `<button class="tool key" data-act="key" aria-pressed="false" title="Key">${this._icon(ICON.key)}</button>` +
       `<button class="tool" data-act="peers" aria-pressed="false" title="Show neighbour links">${this._icon(ICON.peers)}</button>` +
       `<button class="tool" data-act="freeze" aria-pressed="true" title="Pause layout">${this._icon(ICON.pause)}</button>`;
 
@@ -1365,6 +1634,16 @@ class Z2MNetworkMap extends HTMLElement {
       }
       const open = ev.target.closest('[data-device]');
       if (open) this._openDevice(open.dataset.device);
+      const diag = ev.target.closest('[data-diag]');
+      if (diag) {
+        this.dispatchEvent(
+          new CustomEvent('z2m-open-diagnostics', {
+            detail: { ieee: diag.dataset.diag },
+            bubbles: true,
+            composed: true,
+          })
+        );
+      }
     });
     this._bindGestures();
     this._svg.classList.toggle('hide-peers', !this._showPeers);
@@ -1379,10 +1658,23 @@ class Z2MNetworkMap extends HTMLElement {
   _radius(node) {
     if (node.ieee === this._graph.coordinator) return 14;
     if (node.type === 'Router') {
-      // A busy router is a bigger landmark. Capped: size is a hint, not a chart.
-      return 8.5 + Math.min(3, (node._kids || 0) * 0.35);
+      // A busy router is a bigger landmark: by its children in the scan and by how
+      // many devices measurably go through it. Capped below the coordinator's size:
+      // size is a hint, not a chart, and labels must stay clear.
+      const uses = this._mesh?.devices?.[node.ieee]?.uses || 0;
+      return Math.min(
+        ROUTER_MAX_R,
+        8.5 + Math.min(3, (node._kids || 0) * 0.35) + Math.min(4, Math.sqrt(uses) * 1.2)
+      );
     }
     return 5.5;
+  }
+
+  /** 'attn' or 'look' when the diagnostics view should mark this device. */
+  _markOf(ieee) {
+    if (!this._diagnostics) return null;
+    const status = this._mesh?.devices?.[ieee]?.status;
+    return status === 'attn' || status === 'look' ? status : null;
   }
 
   _rank(node) {
@@ -1399,12 +1691,14 @@ class Z2MNetworkMap extends HTMLElement {
    * layout targets are recomputed and the simulation glides everyone there.
    */
   _sync({ animate, heat } = {}) {
-    if (!this._live) return;
+    const source = this._source();
+    if (!source) return;
     for (const node of this._graph?.nodes || []) {
       this._pos.set(node.ieee, { x: node.x, y: node.y, pinned: node.pinned });
     }
 
-    this._graph = new Graph(this._live);
+    this._overlay = buildOverlay(this._mesh, source);
+    this._graph = new Graph(source, this._overlay);
     const empty = !this._graph.nodes.length;
     this._empty.hidden = !empty;
     this._empty.textContent = empty ? 'No devices reported.' : '';
@@ -1419,7 +1713,7 @@ class Z2MNetworkMap extends HTMLElement {
     // Deterministic radial-tree targets; the live forces do the rest.
     const layout = assignHomes(this._graph);
     this._parentOf = layout.parentOf;
-    const pairs = classifyPairs(this._graph, layout.parentOf, layout.inferred);
+    const pairs = classifyPairs(this._graph, layout.parentOf, layout.inferred, this._overlay);
     this._inferredCount = layout.inferred.size;
 
     // Keep known positions, seat new nodes straight on their layout slot.
@@ -1475,11 +1769,18 @@ class Z2MNetworkMap extends HTMLElement {
       entry.link = pair.link;
       entry.a = pair.a;
       entry.b = pair.b;
+      // A measured edge is never context: it is drawn whether or not neighbour
+      // links are shown.
+      const m = pair.measured;
       entry.el.setAttribute(
         'class',
-        `link ${pair.tree ? 'tree' : 'peer'}${pair.inferred ? ' inferred' : ''} ${linkTone(pair.link.lqi)}`
+        m
+          ? `link measured${m.kind === 'through' ? ' through' : ''} ${pair.tone}`
+          : `link ${pair.tree ? 'tree' : 'peer'}${pair.inferred ? ' inferred' : ''} ${pair.tone}`
       );
-      const host = pair.tree ? this._gLinks : this._gPeers;
+      if (m) entry.el.style.setProperty('--w', `${m.width}px`);
+      else entry.el.style.removeProperty('--w');
+      const host = pair.tree || m ? this._gLinks : this._gPeers;
       if (entry.el.parentNode !== host) host.append(entry.el);
       // Stamp endpoints immediately: the first paint after a streamed event must
       // already show the attachment, not wait for a later frame.
@@ -1510,11 +1811,18 @@ class Z2MNetworkMap extends HTMLElement {
         const halo = svgEl('circle', { class: 'halo' });
         // No dependency ring: it read as a fault on healthy hardware.
         const warn = svgEl('circle', { class: 'warn-ring' });
+        const markRing = svgEl('circle', { class: 'mark-ring' });
         const body = svgEl('circle', { class: 'body' });
         const core = svgEl('circle', { class: 'core', r: 0 });
         const pin = svgEl('circle', { class: 'pin-dot', r: 1.8 });
+        // Two badge shapes, so the mark never rests on colour alone: "!" for a
+        // device that needs a person, a plain dot for one worth a look.
+        const markBadge = svgEl('circle', { class: 'mark-badge', r: 4.6 });
+        const markBang = svgEl('text', { class: 'mark-bang' });
+        markBang.textContent = '!';
+        const markDot = svgEl('circle', { class: 'mark-dot', r: 1.7 });
         const label = svgEl('text', { class: 'label' });
-        g.append(halo, warn, body, core, pin, label);
+        g.append(halo, warn, markRing, body, core, pin, markBadge, markBang, markDot, label);
         g.dataset.ieee = node.ieee;
         // Reachable and operable from the keyboard, not just the mouse.
         g.setAttribute('role', 'button');
@@ -1526,6 +1834,10 @@ class Z2MNetworkMap extends HTMLElement {
           core,
           halo,
           warn,
+          markRing,
+          markBadge,
+          markBang,
+          markDot,
           pin,
           label,
           // max(1, ...): zero is the "not animating" sentinel, and a clock that
@@ -1542,6 +1854,14 @@ class Z2MNetworkMap extends HTMLElement {
       els.node = node;
       els.halo.setAttribute('r', node._r + 5);
       els.warn.setAttribute('r', node._r + 3);
+      els.markRing.setAttribute('r', node._r + 8);
+      const badgeAt = node._r * 0.75 + 2;
+      for (const el of [els.markBadge, els.markDot]) {
+        el.setAttribute('cx', badgeAt.toFixed(1));
+        el.setAttribute('cy', (-badgeAt).toFixed(1));
+      }
+      els.markBang.setAttribute('x', badgeAt.toFixed(1));
+      els.markBang.setAttribute('y', (-badgeAt + 3).toFixed(1));
       els.body.setAttribute('r', node._r);
       els.core.setAttribute('r', node.ieee === this._graph.coordinator ? 4 : 0);
       els.pin.setAttribute('cy', -node._r - 6);
@@ -1549,7 +1869,12 @@ class Z2MNetworkMap extends HTMLElement {
       // Truncated for the canvas only. The full name stays on the group's
       // accessible name, so search, hover and assistive tech all still see it.
       els.label.textContent = labelText(node.name || node.ieee);
-      els.g.setAttribute('aria-label', node.name || node.ieee);
+      const status = this._markOf(node.ieee);
+      els.g.setAttribute(
+        'aria-label',
+        (node.name || node.ieee) +
+          (status === 'attn' ? ', needs attention' : status === 'look' ? ', worth a look' : '')
+      );
       els.pin.style.display = node.pinned ? '' : 'none';
 
       const kind =
@@ -1567,7 +1892,8 @@ class Z2MNetworkMap extends HTMLElement {
         !(this._graph.adj.get(node.ieee) || []).length;
       els.g.setAttribute(
         'class',
-        `node ${kind}${node.availability === 'offline' ? ' offline' : ''}${pending ? ' pending' : ''}`
+        `node ${kind}${node.availability === 'offline' ? ' offline' : ''}${pending ? ' pending' : ''}` +
+          (status ? ` mark-${status}` : '')
       );
       els.warn.style.display = this._diagnostics && node.failed?.length ? '' : 'none';
     }
@@ -1580,6 +1906,13 @@ class Z2MNetworkMap extends HTMLElement {
 
     this._renderLegend();
     this._applySearch(this._query, { silent: true });
+    // The data under an open card can change (a new scan, a new minute of numbers).
+    if (this._selected && !this._graph.byIeee.has(this._selected)) this._select(null);
+    else if (this._selected) {
+      this._route = this._graph.routeToCoordinator(this._selected);
+      this._renderDetail();
+    }
+    this._applyWanted();
     // _applySearch already reapplied emphasis, which covers the selection.
     this._sim.reheat(heat ?? (wantAnimate ? 0.85 : 0.5));
     this._startLoop();
@@ -1628,6 +1961,16 @@ class Z2MNetworkMap extends HTMLElement {
     const asym = this._graph.asymmetric().length;
     const failed = this._graph.nodes.filter((n) => n.failed?.length).length;
     const inferred = this._inferredCount || 0;
+    const edges = this._overlay?.edges || [];
+    const measured = edges.some((e) => e.kind === 'measured');
+    const through = edges.some((e) => e.kind === 'through');
+    let attn = 0;
+    let look = 0;
+    for (const n of this._graph.nodes) {
+      const mark = this._markOf(n.ieee);
+      if (mark === 'attn') attn++;
+      else if (mark === 'look') look++;
+    }
 
     // Three tones and unknown, matching the drawn edges. The words carry the
     // diagnostics; the lines stay calm.
@@ -1636,6 +1979,16 @@ class Z2MNetworkMap extends HTMLElement {
       `<span><i class="ln-mid"></i>fair</span>`,
       `<span><i class="ln-weak"></i>weak</span>`,
       `<span><i class="ln-unknown"></i>unmeasured</span>`,
+      ...(measured
+        ? [
+            `<span title="Read from the device's own messages: the relay that handed them to the coordinator. Thicker means more of its messages."><i class="ln-measured"></i>measured</span>`,
+          ]
+        : []),
+      ...(through
+        ? [
+            `<span title="Only the last relay is known; the relays before it are not."><i class="ln-through"></i>arrives through</span>`,
+          ]
+        : []),
       // Only when one is actually drawn: most opens have a complete tree, and a
       // legend entry for an edge that is not on screen is noise.
       ...(inferred
@@ -1645,6 +1998,8 @@ class Z2MNetworkMap extends HTMLElement {
         : []),
     ];
     if (this._diagnostics) {
+      if (attn) bits.push(`<span><i class="mk mk-attn">!</i><b>${attn}</b> need attention</span>`);
+      if (look) bits.push(`<span><i class="mk mk-look"></i><b>${look}</b> worth a look</span>`);
       if (weak) bits.push(`<span><b>${weak}</b> weak</span>`);
       // "choke" was jargon attached to a red ring nobody could interpret. The
       // count stays, in the map's own words, without marking any device as faulty.
@@ -1962,6 +2317,8 @@ class Z2MNetworkMap extends HTMLElement {
       this._showPeers = !this._showPeers;
       button.setAttribute('aria-pressed', String(this._showPeers));
       this._svg.classList.toggle('hide-peers', !this._showPeers);
+    } else if (act === 'key') {
+      button.setAttribute('aria-pressed', String(this._legend.classList.toggle('open')));
     } else if (act === 'freeze') {
       this._frozen = !this._frozen;
       button.setAttribute('aria-pressed', String(!this._frozen));
@@ -2062,6 +2419,7 @@ class Z2MNetworkMap extends HTMLElement {
   /* -------------------------------------------------------------- selection */
 
   _select(ieee) {
+    this._wantSelected = null;
     this._selected = ieee && this._graph.byIeee.has(ieee) ? ieee : null;
     this._route = this._selected ? this._graph.routeToCoordinator(this._selected) : null;
     this._pulses = [];
@@ -2104,6 +2462,8 @@ class Z2MNetworkMap extends HTMLElement {
     const weakest = measured.length ? Math.min(...measured) : null;
     const name = (ieee) => this._graph.byIeee.get(ieee)?.name || ieee;
     const neighbours = (this._graph.adj.get(node.ieee) || []).length;
+    const m = this._mesh?.devices?.[node.ieee] || null;
+    const edge = this._overlay?.primary.get(node.ieee) || null;
 
     const rows = [];
     if (node.vendor || node.model)
@@ -2112,7 +2472,9 @@ class Z2MNetworkMap extends HTMLElement {
     if (node.availability) rows.push(['State', node.availability]);
     if (node.lastSeen) rows.push(['Last seen', ago(node.lastSeen / 1000) || '-']);
     rows.push(['Neighbours', String(neighbours)]);
-    if (hops.length) rows.push(['Hops', String(hops.length)]);
+    // Its own messages say how many hops they took; the scan's route is a snapshot.
+    if (m?.hops) rows.push(['Hops', String(m.hops)]);
+    else if (hops.length) rows.push(['Hops', String(hops.length)]);
     if (weakest !== null) rows.push(['Weakest hop', String(weakest)]);
 
     const chip =
@@ -2121,6 +2483,12 @@ class Z2MNetworkMap extends HTMLElement {
         : this._route?.kind === 'inferred'
           ? '<span class="chip inferred" title="This device reported no parent in the neighbour tables, so the map shows the strongest measured path instead. It is drawn dotted and amber on the mesh.">inferred path</span>'
           : '<span class="chip bad">no path</span>';
+    const measuredChip = !edge
+      ? ''
+      : edge.kind === 'measured'
+        ? '<span class="chip parent" title="Read from this device\'s own messages, not from the scan.">measured on its messages</span>'
+        : `<span class="chip" title="Only the last relay is known; the relays before it are not.">arrives through ${escapeHtml(name(edge.parent))}</span>`;
+    const scanParent = this._graph.overridden.get(node.ieee);
 
     const hopList = hops
       .map(
@@ -2137,6 +2505,11 @@ class Z2MNetworkMap extends HTMLElement {
       `<h3>${escapeHtml(node.name || node.ieee)}</h3>` +
       `<div class="sub">${escapeHtml(node.ieee)}</div>` +
       chip +
+      measuredChip +
+      (scanParent
+        ? `<p class="note">The last scan listed ${escapeHtml(name(scanParent))} as its parent; its messages show otherwise.</p>`
+        : '') +
+      (m ? this._measuredBlock(m, node.ieee) : '') +
       `<dl>${rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>` +
       (hopList ? `<ul class="hops">${hopList}</ul>` : '') +
       // Stated as what it is -- a property of THIS snapshot -- rather than drawn as
@@ -2152,6 +2525,40 @@ class Z2MNetworkMap extends HTMLElement {
       (node.device_id && this._hass
         ? `<p><a data-device="${escapeHtml(node.device_id)}">Open in Home Assistant</a></p>`
         : '');
+  }
+
+  /** Why a device is marked, one line of small visuals, and the way into Diagnostics. */
+  _measuredBlock(m, ieee) {
+    const why = m.why?.length
+      ? `<p class="why ${m.status === 'attn' ? 'attn' : ''}">${m.why.map(escapeHtml).join(' &middot; ')}</p>`
+      : '';
+    const bits = [];
+    if (m.bars) {
+      const rects = [0, 1, 2, 3]
+        .map(
+          (i) =>
+            `<rect x="${i * 4}" y="${9 - i * 3}" width="3" height="${3 + i * 3}" rx=".6"${i < m.bars ? ' class="on"' : ''}/>`
+        )
+        .join('');
+      bits.push(
+        `<span><svg class="sig${m.weak ? ' weak' : ''}" viewBox="0 0 16 12" role="img" aria-label="Signal ${m.bars} of 4">${rects}</svg>signal</span>`
+      );
+    }
+    if (m.answers) bits.push(`<span>Answers in ${escapeHtml(m.answers)}</span>`);
+    if (m.lost !== null && m.lost !== undefined) {
+      const pct = Number(clamp(m.lost, 0, 100).toFixed(1));
+      // Same scale as Diagnostics: the track is full at 10 %, and any loss shows
+      // at least a sliver.
+      const fill = pct > 0 ? `max(3px, ${Math.min(100, pct * 10)}%)` : '0';
+      bits.push(
+        `<span class="lost${m.lostFlag ? ' flag' : ''}"><span class="lostbar"><i style="width:${fill}"></i></span>${pct}% lost</span>`
+      );
+    }
+    return (
+      why +
+      (bits.length ? `<div class="vis">${bits.join('')}</div>` : '') +
+      `<button class="diag" type="button" data-diag="${escapeHtml(ieee)}">Open in Diagnostics</button>`
+    );
   }
 
   /* ------------------------------------------------------------------- loop */

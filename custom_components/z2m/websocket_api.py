@@ -524,7 +524,8 @@ async def ws_latency(hass, connection, msg, data) -> None:
     Never raises for "no extension": `supported: false` plus a plain `reason` is
     the answer, so a card can say why instead of showing an error.
     """
-    connection.send_result(msg["id"], data.latency.report(msg["window"]))
+    # `data.map` is the cached topology (or None): reading it never starts a scan.
+    connection.send_result(msg["id"], data.latency.report(msg["window"], topology=data.map))
 
 
 @websocket_api.websocket_command(
@@ -538,7 +539,9 @@ async def ws_latency(hass, connection, msg, data) -> None:
 @_guard
 async def ws_latency_device(hass, connection, msg, data) -> None:
     """One device (IEEE or friendly name): its entry plus a point per bucket."""
-    connection.send_result(msg["id"], data.latency.device_report(msg["device"], msg["window"]))
+    connection.send_result(
+        msg["id"], data.latency.device_report(msg["device"], msg["window"], topology=data.map)
+    )
 
 
 @websocket_api.require_admin
