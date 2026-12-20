@@ -207,11 +207,17 @@ Tapping a device opens its **pane** (a side pane, or a pull-up sheet on a phone;
 closes it). It holds one sentence on the cause in plain words; the **path** its
 messages take as a line of stops (device, relays, coordinator) with each link's
 strength and a few words between them, a weak link drawn dashed, a link not measured
-yet saying so, and any second way as a quiet line; the same cells, larger; its lost
+yet saying so (or, after a map scan, that the scan did not report it), and any second
+way of 5 % or more as a quiet line; the relay drawn is the one that hands over most of
+its messages, so a device heard directly is drawn straight to the coordinator however
+many stray frames came through someone else; the same cells, larger; its lost
 reports over the period and over the next longer one, and when it was last heard; the
 typical and slowest answer for a mains device; and the buttons *Test this device* (a
 mains device) or the wake-up test (a battery device), *Show on map* and *Open
-device*. A device's own page has a *Responsiveness* section built from that same pane
+device*. *Test this device* sends three test messages one at a time: each answer fills
+its own slot with its time as it arrives, a line says which message is out (and how
+long it has waited, after two seconds), and the result ends in one line such as
+"Answered all 3, typically in 56 ms" or how many got no answer. A device's own page has a *Responsiveness* section built from that same pane
 (without *Open device*), above the trend chart.
 
 The cog opens the settings: the switch for background checks, the opt-in
