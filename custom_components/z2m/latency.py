@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 import contextlib
 import json
 import logging
@@ -63,6 +63,9 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     DOMAIN,
+    LATENCY_BARS_LQI,
+    LATENCY_BARS_RSSI,
+    LATENCY_BASE_WINDOW,
     LATENCY_BRIDGE_BUSY_P99_MS,
     LATENCY_BRIDGE_LATE_MIN_SAMPLES,
     LATENCY_BRIDGE_LATE_P95_MS,
@@ -81,6 +84,7 @@ from .const import (
     LATENCY_HELD_BACK_P50_MS,
     LATENCY_HOURLY_BUCKETS,
     LATENCY_LAST_RELAY_SHARE,
+    LATENCY_LINK_WEAK_LQI,
     LATENCY_LOSING_MIN_MISSED,
     LATENCY_LOSING_MIN_PCT,
     LATENCY_MIN_SAMPLES,
@@ -102,6 +106,8 @@ from .const import (
     LATENCY_SLOW_P95_MS,
     LATENCY_STORE_KEY,
     LATENCY_STORE_VERSION,
+    LATENCY_TIMELINE,
+    LATENCY_TIMELINE_MIN_SAMPLES,
     LATENCY_UNRELIABLE_FAIL_RATIO,
     LATENCY_UNRELIABLE_MIN_ATTEMPTS,
     LATENCY_UNRELIABLE_RETRY_RATIO,
@@ -151,6 +157,7 @@ DEVICE_NOTES = (
     "route_unstable",
     "path_varies",
     "far",
+    "behind_weak_relay",
     "link_retries",
     "weak_signal",
     "dup_repeats",
@@ -506,6 +513,75 @@ def _reports_view(rx: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
     }
     losing = reliable and missed >= LATENCY_LOSING_MIN_MISSED and pct >= LATENCY_LOSING_MIN_PCT
     return reports, losing
+
+
+def _bars(rssi: float | None, lqi: float | None) -> int | None:
+    """Signal bars 1-4 from RSSI when known, else from LQI, else None."""
+    for value, steps in ((rssi, LATENCY_BARS_RSSI), (lqi, LATENCY_BARS_LQI)):
+        if value is not None:
+            return 4 - sum(1 for step in steps if value < step)
+    return None
+
+
+def _path_kind(hops: dict[str, Any] | None, last_hop: list[dict[str, Any]] | None) -> tuple[str, str | None]:
+    """How a device's messages reach the coordinator: ("direct", None), ("behind", relay) or ("unknown", None).
+
+    Direct: the typical hop count is 1, or the busiest last relay is "self". Behind: the
+    busiest last relay carries at least LAST_RELAY_SHARE of the frames. Without any path
+    evidence a device is taken as direct (the coordinator's own readings are all there is).
+    """
+    if last_hop:
+        main = last_hop[0]
+        if (hops is not None and hops["typical"] == 1) or main["ieee"] is None:
+            return "direct", None
+        if main["n"] / sum(entry["n"] for entry in last_hop) >= LATENCY_LAST_RELAY_SHARE:
+            return "behind", main["ieee"]
+        return "unknown", None
+    if hops is not None and hops["typical"] > 1:
+        return "unknown", None
+    return "direct", None
+
+
+def _headline(entry: dict[str, Any]) -> dict[str, float | None]:
+    """The three numbers a device is compared on across windows (same maths as the views)."""
+    out: dict[str, float | None] = {"lost_pct": None, "p50": None, "ok_pct": None}
+    rt = entry.get("rt")
+    if rt is not None:
+        attempts = rt["n"] + rt["fail"]
+        out["p50"] = _r1(percentile(rt["h"], 0.5, rt["max"]))
+        out["ok_pct"] = round(100 * rt["n"] / attempts, 1) if attempts else None
+    rx = entry.get("rx")
+    if rx is not None:
+        reports, _ = _reports_view(rx)
+        out["lost_pct"] = None if reports is None else reports["missed_pct"]
+    return out
+
+
+def _cell_char(entry: dict[str, Any] | None) -> str:
+    """One timeline character for one device in one cell: `.` nothing heard, `o` ordinary, `x` trouble.
+
+    Trouble is the flags' own rules (same constants) judged on this cell alone.
+    """
+    if entry is None:
+        return "."
+    heard = trouble = False
+    rt, rx = entry.get("rt"), entry.get("rx")
+    if rt is not None:
+        n, fail = rt["n"], rt["fail"]
+        heard = bool(n or fail or rt.get("probes"))
+        attempts = n + fail
+        if attempts >= LATENCY_TIMELINE_MIN_SAMPLES and fail / attempts >= LATENCY_UNRELIABLE_FAIL_RATIO:
+            trouble = True
+        elif n >= LATENCY_TIMELINE_MIN_SAMPLES and (
+            percentile(rt["h"], 0.5, rt["max"]) >= LATENCY_SLOW_P50_MS
+            or percentile(rt["h"], 0.95, rt["max"]) >= LATENCY_SLOW_P95_MS
+        ):
+            trouble = True
+    if rx is not None:
+        reports, losing = _reports_view(rx)
+        heard = heard or bool(rx["n"]) or reports is not None
+        trouble = trouble or losing
+    return "x" if trouble else "o" if heard else "."
 
 
 def _empty_wake() -> dict[str, Any]:
@@ -1243,8 +1319,66 @@ class Z2MLatency:
             "clock": self.clock_state,
         }
 
-    def report(self, window: str = LATENCY_DEFAULT_WINDOW, now: float | None = None) -> dict[str, Any]:
-        """The `z2m/latency` payload."""
+    def _timeline_cells(self, window: str, now: float) -> tuple[int, list[float], list[dict[str, Any] | None]]:
+        """(seconds per cell, each cell's start, each cell's bucket or None), oldest first.
+
+        1h merges the minute windows in fives; the other windows are one stored bucket
+        per cell. Only cells that hold several buckets are merged.
+        """
+        step, count = LATENCY_TIMELINE[window]
+        current = int(now // step)
+        first = current - count + 1
+        starts = [float((first + i) * step) for i in range(count)]
+        if LATENCY_WINDOWS[window][0] == "minute":
+            groups: list[list[dict[str, Any]]] = [[] for _ in range(count)]
+            for bucket in self.minute:
+                i = int(bucket["e"] // step) - first
+                if 0 <= i < count:
+                    groups[i].append(bucket)
+            cells = [None if not g else g[0] if len(g) == 1 else self._merged(g) for g in groups]
+        else:
+            store = self.hourly if LATENCY_WINDOWS[window][0] == "hour" else self.daily
+            cells = [store.get(first + i) for i in range(count)]
+        return step, starts, cells
+
+    def _timeline(self, window: str, now: float, ieees: Iterable[str]) -> dict[str, Any]:
+        """`{"step", "t", "trouble", "dev": {ieee: "o.x"}}` for the given devices."""
+        step, starts, cells = self._timeline_cells(window, now)
+        ieees = list(ieees)
+        trouble = [0] * len(cells)
+        chars: dict[str, list[str]] = {ieee: [] for ieee in ieees}
+        for i, bucket in enumerate(cells):
+            devs = bucket["dev"] if bucket is not None else {}
+            for ieee in ieees:
+                char = _cell_char(devs.get(ieee))
+                chars[ieee].append(char)
+                if char == "x":
+                    trouble[i] += 1
+        return {"step": step, "t": starts, "trouble": trouble, "dev": {i: "".join(c) for i, c in chars.items()}}
+
+    def _add_base(self, window: str, now: float, views: dict[str, Any]) -> None:
+        """Give every device its numbers over the next longer window (None for the longest)."""
+        base_window = LATENCY_BASE_WINDOW[window]
+        if base_window is None or not views:
+            return
+        base = self._merged(self._select(base_window, now))["dev"]
+        for ieee, view in views.items():
+            entry = base.get(ieee)
+            numbers = _headline(entry) if entry is not None else None
+            if numbers is not None and any(v is not None for v in numbers.values()):
+                view["base"] = {"window": base_window, **numbers}
+
+    def report(
+        self,
+        window: str = LATENCY_DEFAULT_WINDOW,
+        now: float | None = None,
+        topology: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """The `z2m/latency` payload.
+
+        `topology` is the integration's cached network map (never scanned for here): a
+        device behind a relay has its own link read from the relay's neighbour row.
+        """
         now = self._time() if now is None else now
         supported, reason = self.status(now)
         out: dict[str, Any] = {
@@ -1256,17 +1390,24 @@ class Z2MLatency:
             "config": dict(self.config),
             "bridge": self._empty_bridge(),
             "devices": {},
+            "timeline": None,
         }
         if not supported:
             return out
         merged = self._merged(self._select(window, now))
         out["bridge"] = self._bridge_view(merged)
-        views = self._device_views(merged)
+        views = self._device_views(merged, topology)
+        self._add_base(window, now, views)
         out["devices"] = views
+        out["timeline"] = self._timeline(window, now, views)
         return out
 
     def device_report(
-        self, ident: str, window: str = LATENCY_DEFAULT_WINDOW, now: float | None = None
+        self,
+        ident: str,
+        window: str = LATENCY_DEFAULT_WINDOW,
+        now: float | None = None,
+        topology: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The `z2m/latency/device` payload: one device plus its series."""
         ieee = self.resolve(ident)
@@ -1275,14 +1416,18 @@ class Z2MLatency:
         now = self._time() if now is None else now
         view: dict[str, Any] = {
             "flags": [], "notes": [], "via": None, "rt": None, "rx": None, "route": None, "wake": None,
-            "zs": None, "topo": None, "dup": None,
+            "zs": None, "topo": None, "dup": None, "base": None, "link": None, "uses": 0, "behind": None,
+            "timeline": None,
         }
         series: list[dict[str, Any]] = []
         rx_series: list[dict[str, Any]] = []
         if self.status(now)[0]:
             buckets = self._select(window, now)
             merged = self._merged(buckets)
-            view = self._device_views(merged, only=ieee).get(ieee, view)
+            view = self._device_views(merged, topology, only=ieee).get(ieee, view)
+            self._add_base(window, now, {ieee: view})
+            line = self._timeline(window, now, (ieee,))
+            view["timeline"] = {"step": line["step"], "t": line["t"], "cells": line["dev"][ieee]}
             for bucket in buckets:
                 entry = bucket["dev"].get(ieee)
                 if entry is None:
@@ -1341,9 +1486,34 @@ class Z2MLatency:
             "clock": self.clock_state,
         }
 
-    def _device_views(self, merged: dict[str, Any], only: str | None = None) -> dict[str, Any]:
+    def _device_views(
+        self, merged: dict[str, Any], topology: dict[str, Any] | None = None, only: str | None = None
+    ) -> dict[str, Any]:
         hours = max(1.0, merged["w"] / HOUR)
-        views = {ieee: self._device_view(ieee, entry, hours) for ieee, entry in merged["dev"].items()}
+        # The cached network map, as {(neighbour, owner of the table): lqi}.
+        rows = {
+            (link["source"], link["target"]): link["lqi"]
+            for link in (topology or {}).get("links") or ()
+            if isinstance(link, dict) and isinstance(link.get("lqi"), (int, float))
+        }
+        views = {ieee: self._device_view(ieee, entry, hours, rows) for ieee, entry in merged["dev"].items()}
+        # Who relies on whom, and who sits behind a relay whose own link is weak: both
+        # need every device's link, so this is a pass over all of them.
+        uses: dict[str, int] = {}
+        for ieee, view in views.items():
+            last_hop = (view["rx"] or {}).get("last_hop") or []
+            total = sum(entry["n"] for entry in last_hop)
+            for entry in last_hop:
+                relay = entry["ieee"]
+                if relay is not None and relay != ieee and entry["n"] / total >= LATENCY_LAST_RELAY_SHARE:
+                    uses[relay] = uses.get(relay, 0) + 1
+        for ieee, view in views.items():
+            view["uses"] = uses.get(ieee, 0)
+            relay = view.pop("_relay")
+            if relay is not None and (views.get(relay, {}).get("link") or {}).get("weak"):
+                view["behind"] = relay
+                view["notes"].append("behind_weak_relay")
+                view["notes"].sort(key=DEVICE_NOTES.index)
         # `slow_route` needs every device's own flags, so it is a second pass over
         # all of them: a relay is judged on this window even when only one device
         # behind it was asked for. The route record is the first place to look for
@@ -1377,10 +1547,12 @@ class Z2MLatency:
                 return entry["ieee"]
         return None
 
-    def _device_view(self, ieee: str, entry: dict[str, Any], hours: float) -> dict[str, Any]:
+    def _device_view(
+        self, ieee: str, entry: dict[str, Any], hours: float, rows: dict[tuple[str, str], float]
+    ) -> dict[str, Any]:
         flags: list[str] = []
         notes: list[str] = []
-        rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = hops_out = None
+        rt_out = rx_out = route_out = wake_out = zs_out = topo_out = dup_out = hops_out = last_hop_out = None
 
         # The coordinator's own record of the device (ZeroStack), when it is switched on.
         # Its hop count is the route it holds for the device when the table is read, once
@@ -1493,11 +1665,14 @@ class Z2MLatency:
 
         # First-hop delivery of the commands sent to it, and repeats the coordinator rejected.
         zs = entry.get("zs")
+        zs_rssi = None
         if zs is not None and zs["n"]:
             sent = zs["sent"]
             retried = sum(zs["mac"].get(k, 0) for k in ("1", "2", "3"))
             rssi_n = zs["rssi_n"]
             mean = zs["rssi_sum"] / rssi_n if rssi_n else None
+            if mean is not None and rssi_n >= LATENCY_ZS_RSSI_MIN_SAMPLES:
+                zs_rssi = mean
             zs_out = {
                 "n": zs["n"],
                 "sent": sent,
@@ -1513,10 +1688,6 @@ class Z2MLatency:
                     else None
                 ),
             }
-            if sent >= LATENCY_ZS_MIN_SENT and retried / sent >= LATENCY_ZS_RETRY_RATIO:
-                notes.append("link_retries")
-            if mean is not None and rssi_n >= LATENCY_ZS_RSSI_MIN_SAMPLES and mean <= LATENCY_ZS_WEAK_RSSI:
-                notes.append("weak_signal")
         dup = entry.get("dup")
         if dup is not None and (dup["aps"] or dup["nwk"]):
             dup_out = {"aps": dup["aps"], "nwk": dup["nwk"]}
@@ -1535,9 +1706,57 @@ class Z2MLatency:
                 "last_at": wake["last_at"],
             }
 
+        # The device's OWN first link. What the coordinator measures (its table, the
+        # acknowledgements of commands) is the link to the LAST relay, so it describes
+        # this device only when it is heard directly. Behind a relay, the only reading
+        # of the device's own link is the relay's neighbour row from the network map.
+        kind, relay = _path_kind(hops_out, last_hop_out)
+        link = None
+        if kind == "direct":
+            rssi = topo["rssi"] if topo is not None else None
+            lqi = topo["lqi"] if topo is not None else None
+            if rssi is None and zs_rssi is not None:
+                rssi = round(zs_rssi, 1)
+            retried_pct = zs_out["retried_pct"] if zs_out else None
+            retries = zs_out is not None and zs_out["sent"] >= LATENCY_ZS_MIN_SENT and (
+                zs_out["retried"] / zs_out["sent"] >= LATENCY_ZS_RETRY_RATIO
+            )
+            weak_signal = (rssi is not None and rssi <= LATENCY_ZS_WEAK_RSSI) or (
+                lqi is not None and lqi < LATENCY_LINK_WEAK_LQI
+            )
+            known = rssi is not None or lqi is not None or retried_pct is not None
+            if known or hops_out is not None or last_hop_out:
+                link = {
+                    "to": "coordinator",
+                    "rssi": rssi,
+                    "lqi": lqi,
+                    "bars": _bars(rssi, lqi),
+                    "weak": weak_signal or retries,
+                    "retried_pct": retried_pct,
+                    "source": "coordinator" if known else None,
+                }
+            if retries:
+                notes.append("link_retries")
+            if weak_signal:
+                notes.append("weak_signal")
+        elif kind == "behind":
+            lqi = rows.get((ieee, relay))
+            if lqi is None:
+                lqi = rows.get((relay, ieee))
+            link = {
+                "to": relay,
+                "rssi": None,
+                "lqi": None if lqi is None else int(lqi),
+                "bars": None if lqi is None else _bars(None, lqi),
+                "weak": lqi is not None and lqi < LATENCY_LINK_WEAK_LQI,
+                "retried_pct": None,
+                "source": None if lqi is None else "scan",
+            }
+
         flags.sort(key=DEVICE_FLAGS.index)
         notes.sort(key=DEVICE_NOTES.index)
         return {
             "flags": flags, "notes": notes, "via": None, "rt": rt_out, "rx": rx_out, "route": route_out,
             "wake": wake_out, "zs": zs_out, "topo": topo_out, "dup": dup_out,
+            "base": None, "link": link, "uses": 0, "behind": None, "_relay": relay,
         }

@@ -56,6 +56,9 @@ const MDI = {
   unlinked: 'M4,1C2.89,1 2,1.89 2,3V7C2,8.11 2.89,9 4,9H1V11H13V9H10C11.11,9 12,8.11 12,7V3C12,1.89 11.11,1 10,1H4M4,3H10V7H4V3M14,13C12.89,13 12,13.89 12,15V19C12,20.11 12.89,21 14,21H11V23H23V21H20C21.11,21 22,20.11 22,19V15C22,13.89 21.11,13 20,13H14M3.88,13.46L2.46,14.88L4.59,17L2.46,19.12L3.88,20.54L6,18.41L8.12,20.54L9.54,19.12L7.41,17L9.54,14.88L8.12,13.46L6,15.59L3.88,13.46M14,15H20V19H14V15Z',
   updating: 'M13,2.03C17.73,2.5 21.5,6.25 21.95,11C22.5,16.5 18.5,21.38 13,21.93V19.93C16.64,19.5 19.5,16.61 19.96,12.97C20.5,8.58 17.39,4.59 13,4.05V2.05L13,2.03M11,2.06V4.06C9.57,4.26 8.22,4.84 7.1,5.74L5.67,4.26C7.19,3 9.05,2.25 11,2.06M4.26,5.67L5.69,7.1C4.8,8.23 4.24,9.58 4.05,11H2.05C2.25,9.04 3,7.19 4.26,5.67M2.06,13H4.06C4.24,14.42 4.81,15.77 5.69,16.9L4.27,18.33C3.03,16.81 2.26,14.96 2.06,13M7.1,18.37C8.23,19.25 9.58,19.82 11,20V22C9.04,21.79 7.18,21 5.67,19.74L7.1,18.37M12,16.5L7.5,12H11V8H13V12H16.5L12,16.5Z',
   close: 'M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.5,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z',
+  cog: 'M12,15.5A3.5,3.5 0 0,1 8.5,12A3.5,3.5 0 0,1 12,8.5A3.5,3.5 0 0,1 15.5,12A3.5,3.5 0 0,1 12,15.5M19.43,12.97C19.47,12.65 19.5,12.33 19.5,12C19.5,11.67 19.47,11.34 19.43,11L21.54,9.37C21.73,9.22 21.78,8.95 21.66,8.73L19.66,5.27C19.54,5.05 19.27,4.96 19.05,5.05L16.56,6.05C16.04,5.66 15.5,5.32 14.87,5.07L14.5,2.42C14.46,2.18 14.25,2 14,2H10C9.75,2 9.54,2.18 9.5,2.42L9.13,5.07C8.5,5.32 7.96,5.66 7.44,6.05L4.95,5.05C4.73,4.96 4.46,5.05 4.34,5.27L2.34,8.73C2.21,8.95 2.27,9.22 2.46,9.37L4.57,11C4.53,11.34 4.5,11.67 4.5,12C4.5,12.33 4.53,12.65 4.57,12.97L2.46,14.63C2.27,14.78 2.21,15.05 2.34,15.27L4.34,18.73C4.46,18.95 4.73,19.03 4.95,18.95L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z',
+  play: 'M8,5.14V19.14L19,12.14L8,5.14Z',
+  chevron: 'M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z',
 };
 
 /* Home Assistant components this page is built from. Every one of them is OPTIONAL:
@@ -302,6 +305,80 @@ const LAT_WINDOWS = [
   { key: '14d', label: '14 days', phrase: 'the last 14 days', ago: '14 days ago', sec: 1209600 },
 ];
 const latWindow = (key) => LAT_WINDOWS.find((w) => w.key === key) || LAT_WINDOWS[1];
+
+/* Diagnostics visuals. Small inline SVGs painted with currentColor and the theme's own
+ * variables, so every theme and both colour schemes carry them. Shape always repeats
+ * what colour says: attention is a ring with "!" (amber), worth a look a ring with "i"
+ * (neutral), fine a ring with a tick (green, only in the headline and the stops). */
+const DG_LABEL = { attn: 'Needs attention', look: 'Worth a look', ok: 'Fine', none: 'Not measured yet' };
+const DG_MARK = {
+  attn: '<path d="M12 7v6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.3" fill="currentColor"/>',
+  look: '<circle cx="12" cy="7.9" r="1.3" fill="currentColor"/><path d="M12 11v6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+  none: '<path d="M8 12h8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+  ok: '<path d="M7.6 12.3l3 3 5.8-6.2" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+/** `label` true gives the glyph its own text alternative; rows name themselves instead. */
+const dgGlyph = (kind, size, label) => `<svg class="dg-g ${kind}${size ? ` ${size}` : ''}" viewBox="0 0 24 24"${
+  label ? ` role="img" aria-label="${DG_LABEL[kind]}"` : ' aria-hidden="true"'
+}><circle cx="12" cy="12" r="10" class="dg-gf"/><circle cx="12" cy="12" r="10" class="dg-gr"/>${DG_MARK[kind]}</svg>`;
+
+/** Four rising bars; `n` filled ones (1 is weak). Nothing when the signal is unknown. */
+const dgBars = (n, weak) => (n === null || n === undefined ? '' : `<svg class="dg-bars${weak ? ' weak' : ''}" viewBox="0 0 20 16" aria-hidden="true">${
+  [0, 1, 2, 3].map((i) => `<rect class="${i < n ? 'f' : ''}" x="${i * 5}" y="${12 - i * 4}" width="3.4" height="${4 + i * 4}" rx="1"/>`).join('')
+}</svg>`);
+
+/** One cell per slot of a timeline string: '.' nothing heard, 'o' ordinary, 'x' trouble. */
+const dgCells = (s, h) => {
+  const n = s.length;
+  if (!n) return '';
+  const W = 238;
+  const gap = n > 48 ? 1 : 2;
+  const cw = (W - gap * (n - 1)) / n;
+  const sq = Math.min(cw, h * 0.5);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const c = s[i];
+    const x = (i * (cw + gap) + (cw - sq) / 2).toFixed(2);
+    if (c === 'x') {
+      out.push(`<rect class="t" x="${(i * (cw + gap) + (cw - Math.min(cw, 7)) / 2).toFixed(2)}" y="0" width="${Math.min(cw, 7).toFixed(2)}" height="${h}" rx="2"/>`);
+    } else if (c === 'o') {
+      out.push(`<rect class="o" x="${x}" y="${((h - sq) / 2).toFixed(2)}" width="${sq.toFixed(2)}" height="${sq.toFixed(2)}" rx="2"/>`);
+    } else {
+      out.push(`<rect class="n" x="${x}" y="${((h - sq) / 2 + 0.5).toFixed(2)}" width="${(sq - 1).toFixed(2)}" height="${(sq - 1).toFixed(2)}" rx="2"/>`);
+    }
+  }
+  return `<svg class="dg-cells" viewBox="0 0 ${W} ${h}" preserveAspectRatio="none" style="height:${h}px" aria-hidden="true">${out.join('')}</svg>`;
+};
+
+/** Devices in trouble per slot: amber bars, a dim dash where there is none. */
+const dgFleet = (trouble) => {
+  const n = trouble.length;
+  if (!n) return '';
+  const W = 238;
+  const H = 22;
+  const gap = n > 48 ? 1 : 2;
+  const cw = (W - gap * (n - 1)) / n;
+  const max = Math.max(1, ...trouble);
+  return `<svg class="dg-cells fleet" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px" aria-hidden="true">${
+    trouble.map((v, i) => {
+      const x = (i * (cw + gap)).toFixed(2);
+      const hh = v > 0 ? 4 + (v / max) * (H - 4) : 2;
+      return `<rect class="${v > 0 ? 't' : 'n'}" x="${x}" y="${(H - hh).toFixed(2)}" width="${cw.toFixed(2)}" height="${hh.toFixed(2)}" rx="1.5"/>`;
+    }).join('')}</svg>`;
+};
+
+/** A 44 px bar that is full at 10 %. */
+const dgLostBar = (pct, hot) => {
+  const w = pct < 0.05 ? 0 : Math.max(3, Math.min(1, pct / 10) * 44);
+  return `<svg class="dg-lb${hot ? ' hot' : ''}" width="44" height="8" viewBox="0 0 44 8" aria-hidden="true"><rect class="tr" width="44" height="8" rx="4"/>${
+    w ? `<rect class="fl" width="${w.toFixed(1)}" height="8" rx="4"/>` : ''}</svg>`;
+};
+
+/** The Diagnostics screen's three stops, in the order they are walked. */
+const DG_STOPS = ['devices', 'relays', 'system'];
+const DG_SIGNAL = [null, 'weak', 'fair', 'good', 'strong'];
+const dgPct = (v) => `${Math.round(v * 10) / 10}%`;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || `${one}s`}`;
 
 /** A finite number, or null. A missing figure must never turn into a zero. */
 const num = (v) => {
@@ -735,7 +812,7 @@ const ROUTE_PATH = {
   groups: () => 'groups',
   group: (v) => `group/${encodeURIComponent(v.group)}`,
   map: () => 'map',
-  diagnostics: () => 'diagnostics',
+  diagnostics: (v) => (v.stop && v.stop !== 'devices' ? `diagnostics/${v.stop}` : 'diagnostics'),
   options: () => 'settings',
   logs: () => 'logs',
   ota: () => 'ota',
@@ -1519,6 +1596,7 @@ class Z2MPanel extends HTMLElement {
       topology: null,
       error: null,
       first: true,
+      focusIeee: null,
       scan: { generated: null, scanning: false, phase: null, done: 0, total: 0 },
     };
   }
@@ -1650,7 +1728,7 @@ class Z2MPanel extends HTMLElement {
       case 'map':
         return { name: 'map' };
       case 'diagnostics':
-        return { name: 'diagnostics' };
+        return { name: 'diagnostics', stop: DG_STOPS.includes(arg) ? arg : 'devices' };
       case 'settings':
         return { name: 'options' };
       case 'logs':
@@ -1680,6 +1758,7 @@ class Z2MPanel extends HTMLElement {
     if (!a || !b || a.name !== b.name) return false;
     if (a.name === 'device' || a.name === 'binds') return a.ieee === b.ieee;
     if (a.name === 'group') return String(a.group) === String(b.group);
+    if (a.name === 'diagnostics') return (a.stop || 'devices') === (b.stop || 'devices');
     return true;
   }
 
@@ -1693,6 +1772,13 @@ class Z2MPanel extends HTMLElement {
   _syncRouteView(subpath) {
     const view = this._parseRoute(subpath);
     if (this._viewsEqual(view, this._view)) return;
+    if (view.name === 'diagnostics' && this._view.name === 'diagnostics' && this._hass && this.shadowRoot) {
+      // Back or Forward between stops: the same page, so no new render.
+      const stop = view.stop || 'devices';
+      if (stop !== 'devices') this._lat.ui.stopPushed = (this._view.stop || 'devices') === 'devices' || this._lat.ui.stopPushed;
+      this._diagShowStop(stop);
+      return;
+    }
     if (!this._hass || !this.shadowRoot) {
       // Boot has not run yet: hand the parsed view to _boot()'s first render
       // instead of leaving/entering a page that was never on screen.
@@ -1717,6 +1803,8 @@ class Z2MPanel extends HTMLElement {
   _onPopState() {
     if (this._pairing.open) {
       this._closePairDialog(true);
+    } else if (this._lat.ui.layer && this._lat.ui.pushed) {
+      this._diagLayerClose({ fromPop: true });
     } else if (this._onStaleDialogEntry()) {
       history.back();
       return;
@@ -2413,22 +2501,6 @@ class Z2MPanel extends HTMLElement {
       @container z2m (min-width:1200px) {
         [data-layout="grid"] .cardgrid { columns:3; }
       }
-      /* Diagnostics: Mesh health is far taller than any other card, and balanced columns
-       * would stack it under the coordinator and leave a column empty. On a wide panel
-       * it gets the right-hand column to itself and the other cards stack on the left. */
-      @container z2m (min-width:780px) {
-        .cardgrid:has(> ha-card > #meshbox) { display:grid; gap:0 var(--ha-space-6, 24px);
-                      grid-template-columns:minmax(0, 1fr) minmax(0, 1fr);
-                      grid-template-rows:auto auto 1fr; grid-auto-flow:row dense;
-                      align-items:start; }
-        .cardgrid:has(> ha-alert):has(> ha-card > #meshbox) { grid-template-rows:auto auto auto 1fr; }
-        .cardgrid:has(> ha-card > #meshbox) > * { display:block; width:auto; }
-        .cardgrid:has(> ha-card > #meshbox) > ha-alert { grid-column:1 / -1; }
-        /* The last of the three stacked rows is the flexible one, so the height Mesh
-         * health adds goes to the end of the column, not between its cards. */
-        .cardgrid > ha-card:has(> #meshbox) { grid-column:2; grid-row:1 / span 3; }
-        .cardgrid:has(> ha-alert) > ha-card:has(> #meshbox) { grid-row:2 / span 3; }
-      }
       .devchips { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px);
                   padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
       /* Home Assistant's own card CSS pulls a .card-content that is not the first
@@ -2593,26 +2665,8 @@ class Z2MPanel extends HTMLElement {
         .dtab { display:block; }
         .dlist { display:none; }
       }
-      /* Mesh health is one card. Every part is a block that wraps, so a phone never
+      /* Each line of the device page and pane is a block that wraps, so a phone never
        * scrolls sideways; the response-time figures use tabular digits. */
-      .lat-seg { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr));
-                 gap:var(--ha-space-2, 8px); min-width:0; max-width:100%; box-sizing:border-box;
-                 padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
-      .lchips { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); min-width:0;
-                max-width:100%; padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
-      .lchip { box-sizing:border-box; min-width:0; max-width:100%; min-height:44px;
-               padding:0 var(--ha-space-3, 12px); background:transparent; cursor:pointer;
-               border:var(--ha-border-width, 1px) solid var(--divider-color);
-               border-radius:var(--ha-border-radius-pill, 999px);
-               color:var(--primary-text-color); font:inherit;
-               font-size:var(--ha-font-size-m, 14px); overflow:hidden;
-               text-overflow:ellipsis; white-space:nowrap; }
-      .lat-seg .lchip { padding:0 var(--ha-space-1, 4px); }
-      .lchip[aria-pressed="true"] { border-color:var(--primary-color);
-               color:var(--primary-color); background:var(--secondary-background-color); }
-      .lchip:focus-visible, .lrow:focus-visible, .lnode:focus-visible {
-               outline:var(--ha-outline-width, 2px) solid var(--primary-color);
-               outline-offset:2px; }
       .lat-when, .lat-line.quiet { color:var(--secondary-text-color);
                font-size:var(--ha-font-size-s, 13px); }
       .lat-when { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0; }
@@ -2623,8 +2677,6 @@ class Z2MPanel extends HTMLElement {
                  min-height:44px; flex:none; }
       .lat-hint { flex:1 1 12rem; min-width:0; color:var(--secondary-text-color);
                   font-size:var(--ha-font-size-s, 13px); }
-      .lat-body { min-width:0; max-width:100%; }
-      .lat-body.stale { opacity:.55; }
       .lat-line { padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0;
                   overflow-wrap:anywhere; }
       .lat-alerts { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0;
@@ -2633,7 +2685,6 @@ class Z2MPanel extends HTMLElement {
       .lsub { padding:var(--ha-space-4, 16px) var(--ha-space-4, 16px) var(--ha-space-1, 4px);
               font-size:var(--ha-font-size-m, 14px);
               font-weight:var(--ha-font-weight-medium, 500); }
-      .lat-more { padding:0 var(--ha-space-4, 16px) var(--ha-space-2, 8px); }
       .lat-prog { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; min-width:0; }
       .lat-prog-head { display:flex; align-items:center; justify-content:space-between;
                        gap:var(--ha-space-2, 8px); min-width:0; }
@@ -2649,42 +2700,12 @@ class Z2MPanel extends HTMLElement {
       .lres-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .lres-val { flex:0 1 auto; min-width:0; text-align:right; overflow-wrap:anywhere;
                   color:var(--secondary-text-color); font-variant-numeric:tabular-nums; }
-      .lres-val.warn, .lrow-fig.warn, .lrow-fig.warn b { color:var(--warning-color); }
-      .lrow { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:baseline;
-              gap:2px var(--ha-space-3, 12px); box-sizing:border-box; min-width:0;
-              max-width:100%; min-height:56px; cursor:pointer;
-              padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px); }
-      .lrow + .lrow { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
-      .lrow:hover { background:var(--secondary-background-color); }
-      .lrow-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-                   font-size:var(--ha-font-size-m, 14px); }
-      .lrow-fig { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums;
-                  color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
-      .lrow-fig b { color:var(--primary-text-color); font-size:var(--ha-font-size-m, 14px);
-                    font-weight:var(--ha-font-weight-medium, 500); }
-      .lrow-sub { grid-column:1 / -1; display:flex; flex-wrap:wrap; min-width:0;
-                  gap:0 var(--ha-space-3, 12px); color:var(--secondary-text-color);
-                  font-size:var(--ha-font-size-s, 13px); line-height:1.5; }
-      .lrow-sub span { min-width:0; overflow-wrap:anywhere; }
-      .lrow.attn { grid-template-columns:auto minmax(0, 1fr) auto; align-items:start; }
-      .lrow.attn ha-svg-icon { color:var(--warning-color); margin-top:2px; }
-      .lrow.attn ha-icon-next { color:var(--secondary-text-color); align-self:center; }
-      .lrow-main { min-width:0; }
-      .lreason { margin-top:2px; color:var(--secondary-text-color); line-height:1.5;
-                 font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .lres-val.warn { color:var(--warning-color); }
       .lhelp { color:var(--secondary-text-color); line-height:1.5; overflow-wrap:anywhere;
                font-size:var(--ha-font-size-s, 13px); }
-      .lrow-main .lhelp { margin-top:var(--ha-space-2, 8px); padding-left:var(--ha-space-3, 12px);
-               border-left:2px solid var(--divider-color); }
-      .lrow.attn.calm ha-svg-icon { color:var(--secondary-text-color); }
       .lat-bg { margin-top:var(--ha-space-3, 12px);
                 border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
       .lat-bg ha-control-switch { height:44px; min-width:44px; }
-      details.lfold > summary { display:flex; align-items:center; min-height:48px;
-                box-sizing:border-box; padding:0 var(--ha-space-4, 16px); cursor:pointer;
-                list-style:none; font-size:var(--ha-font-size-m, 14px);
-                font-weight:var(--ha-font-weight-medium, 500); }
-      details.lfold > summary::-webkit-details-marker { display:none; }
       .lchart { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; min-width:0; }
       .lchart svg { display:block; width:100%; max-width:100%; height:auto; }
       .lchart-key { margin-top:var(--ha-space-1, 4px); color:var(--secondary-text-color);
@@ -2696,23 +2717,284 @@ class Z2MPanel extends HTMLElement {
       .lc-max { fill:none; stroke:var(--secondary-text-color); stroke-width:1.5;
                 stroke-dasharray:4 3; }
       .lc-fail { fill:var(--error-color); }
-      .lchain { display:flex; flex-wrap:wrap; align-items:center; list-style:none; margin:0;
-                gap:var(--ha-space-1, 4px) var(--ha-space-2, 8px); min-width:0;
-                padding:0 var(--ha-space-4, 16px); }
-      .lchain li { display:flex; align-items:center; min-width:0; max-width:100%; }
-      .lchain li + li::before { content:"\u2192"; margin-right:var(--ha-space-2, 8px);
-                color:var(--secondary-text-color); }
-      .lnode { display:flex; flex-direction:column; box-sizing:border-box; min-width:0;
-               max-width:100%; min-height:44px; justify-content:center; font:inherit;
-               padding:0 var(--ha-space-3, 12px); color:var(--primary-text-color);
-               border:var(--ha-border-width, 1px) solid var(--divider-color);
-               border-radius:var(--ha-border-radius-md, 8px); background:transparent;
-               overflow-wrap:anywhere; }
-      button.lnode { cursor:pointer; }
-      .lnode small { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
       .lpings { margin:0; padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px) 0
                 var(--ha-space-8, 40px); font-variant-numeric:tabular-nums; }
       .lpings li.warn { color:var(--warning-color); }
+      /* ---- Diagnostics. Amber means a person must act, the accent is only for the
+       * selected control and the primary button, and every colour comes from the theme.
+       * Under 680px the screen is a phone, 680-899 a tablet (no Answers column), and
+       * 900 and over a desktop; the pane is a bottom sheet on a phone. */
+      .dg { --z2m-colw:1240px; max-width:1240px; margin:var(--ha-space-4, 16px) auto 0; min-width:0;
+            padding:0 var(--ha-space-4, 16px); box-sizing:border-box; }
+      .dg h2, .dg h3, .dg p { margin:0; }
+      .dg button { font:inherit; color:inherit; }
+      .dg-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
+                gap:var(--ha-space-3, 12px) var(--ha-space-4, 16px); min-width:0; }
+      .dg-headbox { flex:1 1 16rem; min-width:0; }
+      .dg-hl { display:flex; align-items:center; gap:var(--ha-space-3, 12px); min-width:0; min-height:56px; }
+      .dg-hl h2 { font-size:var(--ha-font-size-2xl, 22px); font-weight:var(--ha-font-weight-medium, 500); line-height:1.25; }
+      .dg-hl p { color:var(--secondary-text-color); font-size:var(--ha-font-size-m, 14px); margin-top:2px; }
+      .dg-ctl, .dg-btns { display:flex; align-items:center; gap:var(--ha-space-2, 8px); flex-wrap:wrap; min-width:0; }
+      .dg-test { --ha-button-height:44px; --wa-form-control-height:44px; min-height:44px; }
+      .dg-seg { display:inline-flex; padding:3px; gap:2px; border-radius:var(--ha-border-radius-pill, 999px);
+                background:var(--secondary-background-color); }
+      .dg-seg button { min-width:44px; min-height:44px; padding:0 var(--ha-space-3, 12px); border:0; cursor:pointer;
+                background:transparent; border-radius:var(--ha-border-radius-pill, 999px);
+                color:var(--secondary-text-color); white-space:nowrap; }
+      .dg-seg button[aria-pressed="true"] { background:var(--card-background-color); color:var(--primary-text-color);
+                box-shadow:0 0 0 1px var(--divider-color); }
+      .dg-cog, .dg-close, .dg-fx { display:inline-flex; align-items:center; justify-content:center; width:44px; height:44px;
+                border-radius:50%; border:var(--ha-border-width, 1px) solid var(--divider-color); background:transparent;
+                cursor:pointer; padding:0; color:var(--secondary-text-color); }
+      .dg-close { border:0; flex:none; }
+      .dg-fx { border:0; }
+      .dg-fx[disabled], .dg-fb[disabled] { opacity:.5; cursor:default; }
+      .dg-fx ha-svg-icon { transition:transform .2s ease; }
+      .dg-fx[aria-expanded="true"] ha-svg-icon { transform:rotate(90deg); }
+      .dg button:focus-visible, .dg [role="button"]:focus-visible, .dg-layer button:focus-visible, .dg input:focus-visible,
+      .dg-layer .dg-panel:focus-visible { outline:var(--ha-outline-width, 2px) solid var(--primary-color); outline-offset:2px; }
+      .dg-g { width:22px; height:22px; flex:none; }
+      .dg-g.big { width:40px; height:40px; }
+      .dg-gf { fill:currentColor; opacity:.14; }
+      .dg-gr { fill:none; stroke:currentColor; stroke-width:1.6; }
+      .dg-g.attn { color:var(--warning-color); }
+      .dg-g.look { color:var(--secondary-text-color); }
+      .dg-g.ok { color:var(--success-color); }
+      .dg-g.none { color:var(--secondary-text-color); opacity:.7; }
+      .dg-sk { display:block; height:12px; border-radius:6px; background:var(--divider-color); opacity:.6;
+               animation:dgpulse 1.6s ease-in-out infinite alternate; }
+      .dg-sk.dot { width:28px; height:28px; border-radius:50%; flex:none; }
+      .dg-sk.line { width:11rem; max-width:60vw; margin:6px 0; }
+      .dg-sk.line.s { width:7rem; }
+      @keyframes dgpulse { from { opacity:.25; } to { opacity:.6; } }
+      .dg-stops { display:flex; align-items:stretch; margin-top:var(--ha-space-4, 16px); min-width:0; }
+      .dg-stop { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:var(--ha-space-3, 12px);
+                 padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px); min-height:64px; box-sizing:border-box; text-align:left;
+                 background:var(--card-background-color); border:var(--ha-border-width, 1px) solid var(--divider-color);
+                 border-radius:var(--ha-border-radius-lg, 12px); cursor:pointer; }
+      .dg-stop[aria-current="page"] { background:color-mix(in srgb, var(--primary-color) 14%, var(--card-background-color));
+                 border-color:color-mix(in srgb, var(--primary-color) 55%, transparent); }
+      .dg-stop .st { display:flex; flex-direction:column; min-width:0; gap:2px; }
+      .dg-stop b { font-weight:var(--ha-font-weight-medium, 500); overflow-wrap:anywhere; }
+      .dg-stop small { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .dg-conn { flex:0 0 24px; align-self:center; height:2px; background:var(--divider-color); }
+      .dg-ticks { display:inline-flex; flex:none; }
+      .dg-ticks .dg-g + .dg-g { margin-left:-10px; }
+      .dg-stage { position:relative; margin-top:var(--ha-space-4, 16px); min-width:0; }
+      .dg-in { min-width:0; }
+      .dg-in.stale { opacity:.55; transition:opacity .15s ease; }
+      .dg-in.fade { animation:dgfade .2s ease both; }
+      .dg-in .cardgrid, .dg-in ha-card { max-width:none; }
+      .dg-in > ha-alert { display:block; margin-bottom:var(--ha-space-3, 12px); }
+      @keyframes dgfade { from { opacity:0; } to { opacity:1; } }
+      .dg-card { background:var(--card-background-color); border:var(--ha-border-width, 1px) solid var(--divider-color);
+                 border-radius:var(--ha-border-radius-lg, 12px); overflow:hidden; min-width:0; }
+      .dg-note { padding:var(--ha-space-4, 16px); color:var(--secondary-text-color); }
+      .dg-gh { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) var(--ha-space-1, 4px); font-weight:var(--ha-font-weight-medium, 500);
+               font-size:var(--ha-font-size-s, 13px); color:var(--secondary-text-color); text-transform:none; }
+      .dg-gh span { margin-left:var(--ha-space-1, 4px); }
+      .dg-r { display:flex; align-items:center; gap:var(--ha-space-3, 12px); min-height:46px; box-sizing:border-box; min-width:0;
+              padding:0 var(--ha-space-4, 16px); }
+      .dg-r[role="button"] { cursor:pointer; border-top:var(--ha-border-width, 1px) solid transparent; }
+      .dg-r[role="button"]:hover { background:var(--secondary-background-color); }
+      .dg-r[role="button"] + .dg-r[role="button"] { border-top-color:var(--divider-color); }
+      .dg-r.dg-th { min-height:60px; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px);
+                    border-bottom:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-r span { min-width:0; }
+      .c-g { flex:0 0 22px; display:inline-flex; }
+      .c-n { flex:0 1 190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .dg-r.fine .c-n { padding-left:0; }
+      .dg-th .c-w { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+      .dg-r[aria-current="true"] { background:color-mix(in srgb, var(--primary-color) 12%, transparent);
+                                   box-shadow:inset 3px 0 0 var(--primary-color); }
+      .c-w { flex:1 1 140px; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .c-c { flex:0 1 220px; min-width:120px; }
+      .c-c .axis { display:flex; justify-content:space-between; margin-top:2px; font-size:11px; }
+      .c-a { flex:0 0 84px; text-align:right; }
+      .c-s { flex:0 0 56px; display:inline-flex; justify-content:center; }
+      .c-l { flex:0 0 140px; display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); }
+      .c-x { flex:0 0 24px; display:inline-flex; justify-content:flex-end; color:var(--secondary-text-color); }
+      .c-r, .c-u { display:none; }
+      .dg-r.rel .c-u { display:inline-flex; flex:1 1 200px; align-items:center; gap:var(--ha-space-3, 12px); }
+      .dg-r.dg-th .c-u { display:block; flex:1 1 200px; }
+      .dg .num { font-variant-numeric:tabular-nums; }
+      .dg .num.hot, .dg .hot { color:color-mix(in srgb, var(--warning-color) 70%, var(--primary-text-color)); }
+      .dg .q { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-up { font-size:11px; color:var(--secondary-text-color); }
+      .dg-up.hot { color:color-mix(in srgb, var(--warning-color) 70%, var(--primary-text-color)); }
+      .dg-chip { display:inline-block; margin-left:var(--ha-space-2, 8px); font-size:12px; white-space:nowrap;
+                 color:var(--secondary-text-color); opacity:.8; }
+      .dg-chip::before { content:"\\00b7\\00a0"; }
+      .dg-bars rect { fill:var(--divider-color); }
+      .dg-bars rect.f { fill:var(--secondary-text-color); }
+      .dg-bars { width:20px; height:16px; }
+      .dg-bars.weak rect.f { fill:var(--warning-color); }
+      .dg-cells { display:block; width:100%; }
+      .dg-cells rect.o { fill:var(--secondary-text-color); opacity:.45; }
+      .dg-cells rect.t { fill:var(--warning-color); }
+      .dg-cells rect.n { fill:none; stroke:var(--divider-color); stroke-width:1; }
+      .dg-cells.fleet rect.n { fill:var(--divider-color); stroke:none; }
+      .dg-lb .tr { fill:var(--divider-color); }
+      .dg-lb .fl { fill:var(--secondary-text-color); }
+      .dg-lb.hot .fl { fill:var(--warning-color); }
+      .dg-ub { display:block; flex:1 1 auto; height:8px; border-radius:4px; background:var(--divider-color); overflow:hidden; }
+      .dg-ub i { display:block; height:100%; background:var(--secondary-text-color); border-radius:4px; transform-origin:left; }
+      .dg-ub.hot i { background:var(--warning-color); }
+      .dg-fold { display:flex; flex-wrap:wrap; align-items:center; gap:var(--ha-space-2, 8px) var(--ha-space-4, 16px);
+                 min-height:56px; padding:var(--ha-space-1, 4px) var(--ha-space-4, 16px); box-sizing:border-box;
+                 border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-fb { display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); min-height:44px; padding:0; border:0; background:transparent; cursor:pointer; }
+      .dg-fb span { color:var(--secondary-text-color); }
+      .dg-key { display:flex; align-items:center; gap:var(--ha-space-2, 8px); padding:var(--ha-space-2, 8px) var(--ha-space-4, 16px);
+                color:var(--secondary-text-color); font-size:12px; flex-wrap:wrap; border-bottom:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-key i { display:inline-block; width:10px; height:10px; border-radius:3px; margin-left:var(--ha-space-2, 8px); }
+      .dg-key i:first-child { margin-left:0; }
+      .dg-key i.o { background:var(--secondary-text-color); opacity:.45; }
+      .dg-key i.t { background:var(--warning-color); width:6px; height:14px; }
+      .dg-key i.n { border:1px solid var(--divider-color); }
+      .dg-more { cursor:pointer; color:var(--secondary-text-color); }
+      .dg-card.no-tl { max-width:900px; }
+      .dg-q { display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); flex:0 1 220px; min-height:44px; padding:0 var(--ha-space-3, 12px);
+              box-sizing:border-box; border-radius:var(--ha-border-radius-pill, 999px); background:var(--secondary-background-color);
+              color:var(--secondary-text-color); }
+      .dg-q input { flex:1; min-width:0; border:0; background:transparent; color:var(--primary-text-color); font:inherit; outline-offset:6px; }
+      .dg-q ha-svg-icon { width:20px; height:20px; flex:none; }
+      .dg-fact { display:flex; align-items:center; flex-wrap:wrap; gap:var(--ha-space-3, 12px) var(--ha-space-4, 16px);
+                 padding:var(--ha-space-4, 16px); margin-bottom:var(--ha-space-3, 12px);
+                 background:var(--card-background-color); border:var(--ha-border-width, 1px) solid var(--divider-color);
+                 border-radius:var(--ha-border-radius-lg, 12px); }
+      .dg-fact > div { flex:1 1 16rem; min-width:0; }
+      .dg-fact h3 { font-size:var(--ha-font-size-l, 16px); font-weight:var(--ha-font-weight-medium, 500); }
+      .dg-fact p { margin-top:4px; color:var(--secondary-text-color); }
+      .dg-foot { padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px); color:var(--secondary-text-color);
+                 border-top:var(--ha-border-width, 1px) solid var(--divider-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-flow { display:flex; flex-wrap:wrap; align-items:center; gap:var(--ha-space-2, 8px); padding:var(--ha-space-3, 12px) var(--ha-space-4, 16px) 0; }
+      .dg-node { display:flex; align-items:center; gap:var(--ha-space-2, 8px); }
+      .dg-hop { display:flex; align-items:center; gap:var(--ha-space-2, 8px); color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-hop i { width:24px; height:2px; background:var(--divider-color); }
+      .dg-hop small { display:block; }
+      .dg-how { padding:var(--ha-space-2, 8px) 0; }
+      .dg-how summary { min-height:44px; display:flex; align-items:center; cursor:pointer; }
+      /* The pane (wide) and the sheet (narrow). */
+      .dg-layer .dg-panel { background:var(--card-background-color); color:var(--primary-text-color); box-sizing:border-box;
+                            display:flex; flex-direction:column; min-width:0; outline:none; }
+      .dg-layer.pane { position:absolute; top:0; right:0; bottom:0; width:min(400px, 100%); pointer-events:none; z-index:5; }
+      .dg-layer.pane .dg-scrim { display:none; }
+      .dg-layer.pane .dg-panel { position:sticky; top:8px; max-height:calc(100dvh - 176px); pointer-events:auto;
+                 border:var(--ha-border-width, 1px) solid var(--divider-color); border-radius:var(--ha-border-radius-lg, 12px);
+                 box-shadow:0 8px 28px color-mix(in srgb, black 30%, transparent); overflow:hidden; }
+      .dg-layer.sheet { position:absolute; inset:0; z-index:30; }
+      .dg-layer.sheet .dg-scrim { position:absolute; inset:0; background:color-mix(in srgb, var(--primary-background-color) 35%, black); opacity:.7; }
+      .dg-layer.sheet .dg-panel { position:absolute; left:0; right:0; bottom:0; max-height:90%; min-height:50%;
+                 border-radius:16px 16px 0 0; box-shadow:0 -8px 28px color-mix(in srgb, black 30%, transparent);
+                 padding-bottom:var(--safe-area-inset-bottom, 0px); }
+      .dg-ph { display:flex; align-items:center; gap:var(--ha-space-3, 12px); padding:var(--ha-space-3, 12px) var(--ha-space-3, 12px) var(--ha-space-2, 8px) var(--ha-space-4, 16px); flex:none; }
+      .dg-ph h2 { flex:1; min-width:0; font-size:var(--ha-font-size-l, 16px); font-weight:var(--ha-font-weight-medium, 500); overflow-wrap:anywhere; }
+      .dg-pbody { overflow:auto; padding:0 var(--ha-space-4, 16px) var(--ha-space-4, 16px); min-height:0; overscroll-behavior:contain; }
+      .dg-layer.enter.pane .dg-panel { animation:dgslide .22s ease both; }
+      .dg-layer.enter.sheet .dg-panel { animation:dgrise .24s ease both; }
+      .dg-layer.enter.sheet .dg-scrim { animation:dgfade .2s ease both; }
+      .dg-layer.leave.pane .dg-panel { animation:dgslide .18s ease reverse both; }
+      .dg-layer.leave.sheet .dg-panel { animation:dgrise .18s ease reverse both; }
+      .dg-layer.leave.sheet .dg-scrim { animation:dgfade .18s ease reverse both; }
+      @keyframes dgslide { from { transform:translateX(24px); opacity:0; } to { transform:none; opacity:1; } }
+      @keyframes dgrise { from { transform:translateY(40px); opacity:0; } to { transform:none; opacity:1; } }
+      .dg-cause { margin:0 0 var(--ha-space-3, 12px); line-height:1.5; overflow-wrap:anywhere; }
+      .dg-sec { margin-top:var(--ha-space-4, 16px); min-width:0; }
+      .dg-sec h3 { font-size:var(--ha-font-size-m, 14px); font-weight:var(--ha-font-weight-medium, 500); }
+      .dg-sech { display:flex; justify-content:space-between; align-items:baseline; gap:var(--ha-space-2, 8px); margin-bottom:var(--ha-space-2, 8px); }
+      .dg-sech span, .dg-axis { color:var(--secondary-text-color); font-size:12px; }
+      .dg-axis { display:flex; justify-content:space-between; margin-top:2px; }
+      .dg-path { margin-top:var(--ha-space-2, 8px); }
+      .dg-st { display:flex; align-items:flex-start; gap:var(--ha-space-3, 12px); }
+      .dg-st .dot { flex:none; box-sizing:border-box; width:14px; height:14px; margin:3px 5px 0; border-radius:50%;
+                     background:var(--primary-text-color); }
+      .dg-st.relay .dot { background:transparent; border:2px solid var(--secondary-text-color); }
+      .dg-st.coord .dot { background:transparent; border:2px solid var(--primary-color); }
+      .dg-st b { font-weight:var(--ha-font-weight-medium, 500); overflow-wrap:anywhere; }
+      .dg-st small { display:block; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-ln { display:flex; align-items:center; gap:var(--ha-space-3, 12px); min-height:36px; margin-left:11px; }
+      .dg-ln .sg { flex:none; align-self:stretch; width:0; border-left:2px solid var(--divider-color); margin:0 11px 0 0; }
+      .dg-ln.weak .sg { border-left-style:dashed; border-left-color:var(--warning-color); }
+      .dg-ln > span { display:flex; align-items:center; gap:var(--ha-space-2, 8px); min-width:0; font-size:var(--ha-font-size-s, 13px); overflow-wrap:anywhere; }
+      .dg-also { margin-top:var(--ha-space-2, 8px); color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-kvs { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-kv { display:flex; justify-content:space-between; gap:var(--ha-space-3, 12px); min-height:44px; align-items:center;
+               border-bottom:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-kv span { color:var(--secondary-text-color); }
+      .dg-kv b { font-weight:var(--ha-font-weight-medium, 500); text-align:right; font-variant-numeric:tabular-nums; }
+      .dg-acts { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); margin-top:var(--ha-space-4, 16px); }
+      .dg-pbody .dg-acts { position:sticky; bottom:0; background:var(--card-background-color); padding:var(--ha-space-3, 12px) 0 var(--ha-space-4, 16px); margin-bottom:calc(-1 * var(--ha-space-4, 16px)); }
+      .dg-acts ha-button { --ha-button-height:44px; --wa-form-control-height:44px; min-height:44px; }
+      .dg-layer .lat-line, .dg-in .lat-line { padding-left:0; padding-right:0; }
+      /* The first paint: bars and cells grow once, a little apart, never in a loop. */
+      .dg-card.grow .dg-r[role="button"] .dg-cells, .dg-card.grow .dg-lb .fl, .dg-card.grow .dg-ub i {
+                 animation:dggrow .5s ease both; animation-delay:calc(var(--i, 0) * 30ms); }
+      .dg-card.grow .dg-r[role="button"] .dg-cells { transform-origin:left; }
+      .dg-card.grow .dg-lb .fl { transform-box:fill-box; transform-origin:left; }
+      @keyframes dggrow { from { transform:scaleX(.1); opacity:0; } to { transform:none; opacity:1; } }
+      @container z2m (max-width:899px) {
+        .c-a, .dg-r:not(.rel) .c-s, .dg-r:not(.rel) .c-l { display:none; }
+        .dg-r:not(.rel) { display:grid; grid-template-columns:22px minmax(150px, 1fr) 150px auto 24px;
+                grid-template-areas:"g n c r x" "g w c r x"; column-gap:var(--ha-space-3, 12px); align-content:center;
+                min-height:60px; padding-top:var(--ha-space-2, 8px); padding-bottom:var(--ha-space-2, 8px); }
+        .dg-r:not(.rel) .c-g { grid-area:g; align-self:center; }
+        .dg-r:not(.rel) .c-n { grid-area:n; flex:none; }
+        .dg-r:not(.rel) .c-w { grid-area:w; flex:none; }
+        .dg-r:not(.rel) .c-c { grid-area:c; align-self:center; min-width:0; }
+        .dg-r:not(.rel) .c-x { grid-area:x; align-self:center; }
+        .dg-r:not(.rel) .c-r { grid-area:r; display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); align-self:center; justify-content:flex-start; }
+        .dg-r.dg-th:not(.rel) { min-height:60px; }
+        .dg-r.dg-th .c-w { display:none; }
+        .dg-r.dg-th .c-r { display:block; }
+        .dg-r.dg-more { display:flex; min-height:46px; }
+      }
+      @container z2m (max-width:359px) { .dg-ctl, .dg-btns { flex-wrap:wrap; } }
+      @container z2m (max-width:679px) {
+        .dg { padding:0 var(--ha-space-3, 12px); }
+        .dg-top { align-items:flex-start; }
+        .dg-ctl { width:100%; flex-wrap:nowrap; }
+        #dgwin { flex:1 1 auto; min-width:0; }
+        .dg-seg { display:flex; }
+        .dg-seg button { flex:1 1 0; min-width:0; padding:0 4px; }
+        .dg-btns { flex-wrap:nowrap; flex:none; }
+        .dg-stops { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:var(--ha-space-1, 4px);
+                    padding:var(--ha-space-2, 8px); box-sizing:border-box; background:var(--card-background-color);
+                    border:var(--ha-border-width, 1px) solid var(--divider-color); border-radius:var(--ha-border-radius-lg, 12px); }
+        .dg-stop { flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:var(--ha-space-1, 4px);
+                   min-height:0; padding:var(--ha-space-2, 8px) var(--ha-space-1, 4px); background:transparent; border-color:transparent; }
+        .dg-stop[aria-current="page"] { background:color-mix(in srgb, var(--primary-color) 14%, transparent);
+                   border-color:color-mix(in srgb, var(--primary-color) 55%, transparent); }
+        .dg-stop .st { align-items:center; }
+        .dg-stop b { font-size:var(--ha-font-size-s, 13px); line-height:1.25; }
+        .dg-stop small { display:none; }
+        .dg-conn { display:none; }
+        .dg-r:not(.rel) { min-height:60px; display:grid; grid-template-columns:22px minmax(0, 1fr) auto 24px;
+                grid-template-areas:"g n r x" "g w r x"; column-gap:var(--ha-space-3, 12px); align-content:center; padding-top:var(--ha-space-2, 8px); padding-bottom:var(--ha-space-2, 8px); }
+        .dg-r.dg-th { display:none; }
+        .dg-r:not(.rel) .c-g { grid-area:g; align-self:center; }
+        .dg-r:not(.rel) .c-n { grid-area:n; flex:none; }
+        .dg-r:not(.rel) .c-w { grid-area:w; flex:none; }
+        .dg-r:not(.rel) .c-x { grid-area:x; align-self:center; }
+        .dg-r .c-c, .dg-r .c-a, .dg-r .c-s, .dg-r .c-l { display:none; }
+        .dg-r.rel .c-a { display:none; }
+        .dg-r:not(.rel) .c-r { grid-area:r; display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); align-self:center; }
+        .dg-r.rel { grid-template-areas:"g n s x" "g u s x"; grid-template-columns:22px minmax(0, 1fr) auto 24px; }
+        .dg-r.rel .c-s { grid-area:s; display:inline-flex; align-self:center; }
+        .dg-r.rel .c-u { grid-area:u; display:flex; }
+        .dg-r.rel .c-r { display:none; }
+        .dg-r.dg-more { display:grid; grid-template-areas:"g n x"; grid-template-columns:22px minmax(0, 1fr) 24px; min-height:46px; }
+        .dg-r.dg-more .c-n { grid-area:n; }
+        .dg-r.dg-more .c-x { grid-area:x; }
+        .dg-key { display:none; }
+        .dg-fold { padding-left:var(--ha-space-3, 12px); padding-right:var(--ha-space-3, 12px); }
+        .dg-q { flex:1 1 10rem; }
+        .dg-fact > ha-button { margin-left:0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dg-sk, .dg-in.fade, .dg-layer .dg-panel, .dg-layer .dg-scrim, .dg-card.grow * { animation:none !important; }
+        .dg-fx ha-svg-icon { transition:none; }
+      }
       /* Channel energy scan: the staged progress row and the bar chart. */
       .scan-steps { display:flex; flex-wrap:wrap; align-items:center;
                     gap:var(--ha-space-2, 8px) var(--ha-space-6, 24px);
@@ -3270,6 +3552,7 @@ class Z2MPanel extends HTMLElement {
     // The dialog is retained across renders, so it has to be put back on top of the
     // markup that just replaced it.
     this._hostPairDialog();
+    this._diagLayerHost();
     this._enter();
   }
 
@@ -3324,7 +3607,7 @@ class Z2MPanel extends HTMLElement {
     return `<div class="toolbar${this._narrow ? ' narrow' : ''}">
         <ha-icon-button id="back" data-act="back" data-path="${MDI.back}"
           data-label="Back"></ha-icon-button>
-        <div class="maintitle">${esc(this._title())}</div>
+        <div class="maintitle" id="maintitle">${esc(this._title())}</div>
         <ha-icon-button id="reload" data-act="refresh" data-path="${MDI.refresh}"
           data-label="Refresh"></ha-icon-button>
       </div>
@@ -4118,6 +4401,19 @@ class Z2MPanel extends HTMLElement {
       this._closePairDialog();
       return;
     }
+    // The Diagnostics pane or sheet is one level above its screen, and a stop other than
+    // Devices is one above the Devices stop. The browser's own Back never comes here: it
+    // pops the entry the pane pushed, or leaves, as the history says.
+    if (this._view.name === 'diagnostics') {
+      if (this._lat.ui.layer) {
+        this._diagLayerClose();
+        return;
+      }
+      if (this._view.stop && this._view.stop !== 'devices') {
+        this._diagStop('devices');
+        return;
+      }
+    }
     if (this._canGoBack()) {
       history.back();
       return;
@@ -4247,7 +4543,10 @@ class Z2MPanel extends HTMLElement {
   }
 
   _ownsDialogEntry() {
-    return !!(this._pairing && this._pairing.open && this._pairing.historyPushed);
+    return !!(
+      (this._pairing && this._pairing.open && this._pairing.historyPushed) ||
+      (this._lat && this._lat.ui.layer && this._lat.ui.pushed)
+    );
   }
 
   /** The history entry the pairing dialog pushed is still the current one but the
@@ -4257,7 +4556,8 @@ class Z2MPanel extends HTMLElement {
       typeof history !== 'undefined' &&
       !!history.state &&
       !!history.state[DIALOG_MARK] &&
-      !this._pairing.open
+      !this._pairing.open &&
+      !(this._lat && this._lat.ui.layer)
     );
   }
 
@@ -4324,6 +4624,8 @@ class Z2MPanel extends HTMLElement {
     }
     if (this._view.name === 'diagnostics') this._stopEnergyPoll();
     if (this._view.name === 'diagnostics') this._leaveLatency();
+    if (this._view.name === 'diagnostics') this._diagLayerClose({ fromPop: true, quiet: true });
+    if (this._view.name === 'map') this._unsub('latency');
     if (this._view.name === 'device') {
       this._latWakeStop();
       this._lat.dev = this._newLatDev(null);
@@ -4339,6 +4641,7 @@ class Z2MPanel extends HTMLElement {
     if (this._view.name === 'map') {
       if (this._subs.map) this._mountMap();
       else this._openMap();
+      this._latEnter();
     }
     if (this._view.name === 'diagnostics') {
       if (!this._diag.checked) this._runCoordinatorCheck();
@@ -4348,7 +4651,15 @@ class Z2MPanel extends HTMLElement {
       // polling is view-local and restarts here.
       if (this._diag.scan.running) this._startEnergyPoll();
     }
-    if (this._view.name === 'diagnostics') this._latEnter();
+    if (this._view.name === 'diagnostics') {
+      this._latEnter();
+      // Arrived from the map's "Open in diagnostics": show that device's pane.
+      if (this._pendingPane) {
+        const ieee = this._pendingPane;
+        this._pendingPane = null;
+        this._diagLayerOpen({ kind: 'device', ieee });
+      }
+    }
     if (this._view.name === 'binds' && this._binds.ieee !== this._view.ieee) {
       this._openBinds(this._view.ieee);
     }
@@ -8447,32 +8758,433 @@ class Z2MPanel extends HTMLElement {
 
   /* ------------------------------------------------------------ diagnostics */
 
+  /**
+   * The Diagnostics screen: one headline, three stops (Devices, Relays, Coordinator to
+   * Home Assistant) and the view of the stop being looked at. Every part that changes by
+   * itself lives in a box patched in place (see _syncMesh), so a statistics push never
+   * closes the pane, drops the search or moves the scroll.
+   */
   _diagView() {
     const d = this._diag;
-    const routers = d.routers;
+    const boxes = this._diagBoxes();
+    Object.keys(boxes).forEach((id) => {
+      this[`_dg_${id}`] = boxes[id];
+    });
+    return `<div class="dg" id="dgroot">
+      ${d.error ? `<ha-alert alert-type="error">${esc(d.error)}</ha-alert>` : ''}
+      <div class="dg-top">
+        <div id="dghead" class="dg-headbox" aria-live="polite">${boxes.dghead}</div>
+        <div class="dg-ctl"><div id="dgwin">${boxes.dgwin}</div><div id="latbtn" class="dg-btns">${boxes.latbtn}</div></div>
+      </div>
+      <div id="latprog">${boxes.latprog}</div>
+      <div id="dgstops">${boxes.dgstops}</div>
+      <div class="dg-stage" id="dgstage"><div id="meshbox" class="dg-body">${boxes.meshbox}</div></div>
+    </div>`;
+  }
 
+  /** Markup of every patched box, keyed by element id. */
+  _diagBoxes() {
+    const model = this._latModel();
+    const stop = this._view.stop || 'devices';
+    return {
+      dghead: this._diagHead(model),
+      dgwin: this._dgWin(model.sup.ok && !(this._lat.error && !this._lat.data)),
+      latbtn: this._latBtn(),
+      latprog: this._latProgInner(),
+      dgstops: this._diagStops(model),
+      meshbox: this._diagStage(model, stop),
+    };
+  }
+
+  _syncMesh() {
+    if (this._view.name !== 'diagnostics') return;
+    const boxes = this._diagBoxes();
+    Object.keys(boxes).forEach((id) => this._latPatch(id, boxes[id], `_dg_${id}`));
+    this._diagLayerPaint();
+  }
+
+  /** The test button and progress only; the rest of the head is patched by _syncMesh. */
+  _syncLatProg() {
+    if (this._view.name !== 'diagnostics') return;
+    this._latPatch('latbtn', this._latBtn(), '_dg_latbtn');
+    this._latPatch('latprog', this._latProgInner(), '_dg_latprog');
+  }
+
+  /** The window control: a segmented group, also used by the device page. */
+  _dgWin(show = true) {
+    if (!show) return '';
+    const cur = this._lat.window;
+    return `<div class="dg-seg" role="group" aria-label="Time window">${LAT_WINDOWS.map(
+      (w) => `<button type="button" data-act="latwin" data-v="${w.key}" data-fk="win-${w.key}"
+        aria-pressed="${w.key === cur}" aria-label="${esc(w.label)}">${esc(w.key.replace(/^(\d+)([hd])$/, '$1 $2'))}</button>`
+    ).join('')}</div>`;
+  }
+
+  _latBtn() {
+    const L = this._lat;
+    const T = L.test;
+    if (!this._latSupported().ok || (L.error && !L.data)) return '';
+    let btn = '';
+    if (this._latCap('probe')) {
+      btn = T.running
+        ? `<ha-button appearance="plain" size="m" class="dg-test" data-act="latcancel" data-fk="test"${
+          T.cancel ? ' disabled' : ''}>${T.cancel ? 'Stopping\u2026' : 'Cancel test'}</ha-button>`
+        : `<ha-button appearance="filled" size="m" class="dg-test" data-act="lattest" data-fk="test">${
+          icon(MDI.play)}Test now</ha-button>`;
+    }
+    return `${btn}<button type="button" class="dg-cog" data-act="dgsettings" data-fk="cog"
+      aria-label="Diagnostics settings"><ha-svg-icon data-path="${MDI.cog}"></ha-svg-icon></button>`;
+  }
+
+  /* ---- head and stops */
+
+  _diagHead(model) {
+    const L = this._lat;
+    if (!model.sup.ok || (L.error && !L.data)) return '';
+    if (!model.data) {
+      return `<div class="dg-hl"><span class="dg-sk dot"></span><div><span class="dg-sk line"></span><span
+        class="dg-sk line s"></span></div></div>`;
+    }
+    const n = model.attn.length;
+    const lk = model.look.length;
+    const fine = model.fine.length;
+    if (!model.rows.length) {
+      return `<div class="dg-hl"><div><h2>No numbers yet</h2><p>Numbers appear within a minute or two.</p></div></div>`;
+    }
+    // The verdict covers all three stops: devices, relays and the link to Home Assistant.
+    const sys = this._diagSysState(model);
+    const rel = this._diagRelayState(model);
+    const sysSays = sys.st === 'attn' ? sys.line : '';
+    let kind;
+    let title;
+    if (n) {
+      kind = 'attn';
+      title = `${plural(n, 'device')} ${n === 1 ? 'needs' : 'need'} attention`;
+    } else if (sysSays) {
+      kind = 'attn';
+      title = sysSays;
+    } else if (lk || sys.st === 'look' || rel.st === 'look') {
+      kind = 'look';
+      title = 'Nothing needs attention';
+    } else {
+      kind = 'ok';
+      title = 'Everything is fine';
+    }
+    const sub = [n && sysSays && sysSays, lk && `${lk} worth a look`, fine && `${fine} fine`].filter(Boolean).join(', ');
+    return `<div class="dg-hl">${dgGlyph(kind, 'big', DG_LABEL[kind])}<div><h2>${esc(title)}</h2>${
+      sub ? `<p>${esc(sub)}</p>` : ''}</div></div>`;
+  }
+
+  /** What the coordinator-to-Home-Assistant stop shows: the worst state of its three nodes. */
+  _diagSysState(model) {
+    const d = this._diag;
+    const h = model.h;
+    const b = model.data && model.data.bridge;
+    const flags = new Set((b && b.flags) || []);
+    const states = (this._hass && this._hass.states) || {};
+    const fw = COORD_FIRMWARE.some((e) => states[e[0]] && states[e[0]].state === 'on');
+    const missing = Array.isArray(d.routers) ? d.routers.length : 0;
+    const unhealthy = !!d.verify && d.verify.healthy === false;
+    const coord = missing || unhealthy ? 'attn' : fw ? 'look' : 'ok';
+    const z2m = flags.has('bridge_late') || flags.has('bridge_busy') ? 'attn' : 'ok';
+    const mqtt = (h && h.mqtt) || {};
+    const ha = (h && mqtt.connected === false) || flags.has('mqtt_slow') ? 'attn' : 'ok';
+    const rank = { attn: 2, look: 1, ok: 0 };
+    const st = [coord, z2m, ha].sort((a, c) => rank[c] - rank[a])[0];
+    const radio = b && this._latCap('radio_clock') ? this._latStat(b.radio_to_z2m_ms, 'p50') : null;
+    const soft = b ? this._latStat(b.z2m_to_ha_ms, 'p50') : null;
+    let line;
+    if (st === 'attn') {
+      if (missing) line = `${plural(missing, 'router')} missing from the coordinator`;
+      else if (unhealthy) line = 'The coordinator health check failed';
+      else if (z2m === 'attn') line = 'Zigbee2MQTT is falling behind';
+      else if (h && mqtt.connected === false) line = 'MQTT is disconnected';
+      else line = 'Messages to Home Assistant are slow';
+    } else if (st === 'look') {
+      line = 'A coordinator firmware update is available';
+    } else if (radio !== null && soft !== null) {
+      line = `All fine, ${fmtMs(radio + soft)} from end to end`;
+    } else {
+      line = 'All fine';
+    }
+    const known = !!(h || b || d.verify);
+    return { st: known ? st : 'none', line: known ? line : 'Not measured yet', coord, z2m, ha, radio, soft, flags, known };
+  }
+
+  /** Which relays carry how much. Mains-powered devices that others reach the coordinator through. */
+  _diagRelayState(model) {
+    const known = model.rows.some((m) => m.lat && m.lat.uses !== undefined && m.lat.uses !== null);
+    const relays = model.rows.filter((m) => m.mains && m.uses > 0)
+      .sort((a, c) => (c.link && c.link.weak) - (a.link && a.link.weak) || c.uses - a.uses);
+    const total = model.rows.length;
+    const top = relays.reduce((a, m) => (!a || m.uses > a.uses ? m : a), null);
+    const over = top && total && top.uses / total > 0.6 ? top : null;
+    const weak = relays.some((m) => m.link && m.link.weak);
+    let line;
+    const weakRelay = relays.find((m) => m.link && m.link.weak) || null;
+    if (!known) line = 'Not measured yet';
+    else if (over) line = `${over.name} carries ${over.uses} of ${total} devices`;
+    else if (weakRelay) line = `${weakRelay.name} has a weak link`;
+    else if (relays.length) line = `Load is spread over ${plural(relays.length, 'relay')}`;
+    else line = 'Every device talks to the coordinator directly';
+    return { known, relays, total, top, over, weak, weakRelay, st: !known ? 'none' : over || weak ? 'look' : 'ok', line };
+  }
+
+  _diagStops(model) {
+    const L = this._lat;
+    if (!model.sup.ok || (L.error && !L.data)) return '';
+    const cur = this._view.stop || 'devices';
+    if (!model.data) {
+      return `<div class="dg-stops">${['Devices', 'Relays', 'Coordinator to Home Assistant'].map(
+        (t) => `<div class="dg-stop"><span class="dg-sk dot"></span><span class="st"><b>${t}</b><span
+          class="dg-sk line s"></span></span></div>`).join('')}</div>`;
+    }
+    const n = model.attn.length;
+    const lk = model.look.length;
+    const sys = this._diagSysState(model);
+    const rel = this._diagRelayState(model);
+    const dev = n
+      ? { st: 'attn', line: `${n} ${n === 1 ? 'needs' : 'need'} attention` }
+      : lk ? { st: 'look', line: `${lk} worth a look` } : { st: 'ok', line: 'All fine' };
+    const stops = [
+      { key: 'devices', title: 'Devices', ...dev },
+      { key: 'relays', title: 'Relays', st: rel.st, line: rel.line },
+      { key: 'system', title: 'Coordinator to Home Assistant', st: sys.st, line: sys.line },
+    ];
+    const mark = (s) => (s.st === 'ok' && s.key === 'system'
+      ? `<span class="dg-ticks" role="img" aria-label="${DG_LABEL.ok}">${dgGlyph('ok', '', '').repeat(3)}</span>`
+      : dgGlyph(s.st, '', DG_LABEL[s.st]));
+    return `<div class="dg-stops" role="group" aria-label="Where to look">${stops.map((s, i) =>
+      `${i ? '<i class="dg-conn" aria-hidden="true"></i>' : ''}<button type="button" class="dg-stop"
+        data-act="dgstop" data-v="${s.key}" data-fk="stop-${s.key}"${s.key === cur ? ' aria-current="page"' : ''}>${mark(s)}<span
+        class="st"><b>${esc(s.title)}</b><small>${esc(s.line)}</small></span></button>`).join('')}</div>`;
+  }
+
+  /* ---- the stage */
+
+  _diagStage(model, stop) {
+    const L = this._lat;
+    const sup = model.sup;
+    let alerts = '';
+    if (!sup.ok) {
+      alerts = `<ha-alert alert-type="info" title="Response times are not available">${esc(sup.reason)}</ha-alert>`;
+    } else if (L.error) {
+      alerts = `<ha-alert alert-type="error">${esc(L.error)}<ha-button slot="action" appearance="plain"
+        size="s" data-act="latretry" data-fk="retry">Try again</ha-button></ha-alert>`;
+    }
+    if (!sup.ok || (L.error && !L.data)) {
+      return `<div class="dg-in">${alerts}${this._diagSystem(model)}</div>`;
+    }
+    const stale = !!L.data && !!L.data.window && L.data.window !== L.window;
+    const body = stop === 'relays'
+      ? this._diagRelays(model)
+      : stop === 'system' ? this._diagSystem(model) : this._diagDevices(model);
+    const fade = L.ui.fade ? ' fade' : '';
+    return `<div class="dg-in${stale ? ' stale' : ''}${fade}">${alerts}${body}</div>`;
+  }
+
+  _diagCols(model) {
+    const rows = model.rows;
+    return {
+      tl: !!model.tl && rows.some((m) => m.cells),
+      ans: rows.some((m) => m.answers),
+      sig: rows.some((m) => m.link && m.link.bars !== null && m.link.bars !== undefined),
+      lost: rows.some((m) => m.lost !== null || m.uncounted),
+    };
+  }
+
+  _diagDevices(model) {
+    const L = this._lat;
+    const ui = L.ui;
+    if (!model.data) {
+      return `<div class="dg-card"><div class="dg-sks">${[0, 1, 2, 3, 4].map(
+        () => '<div class="dg-r"><span class="dg-sk dot"></span><span class="dg-sk line"></span></div>').join('')}</div></div>`;
+    }
+    if (!model.rows.length) {
+      return '<div class="dg-card"><div class="dg-note">No response times yet. Numbers appear within a minute or two.</div></div>';
+    }
+    const cols = this._diagCols(model);
+    const tl = model.tl;
+    const head = `<div class="dg-r dg-th" aria-hidden="true"><span class="c-g"></span><span class="c-n">Device</span><span
+      class="c-w">${cols.tl ? 'Devices in trouble, hour by hour' : ''}</span>${cols.tl
+      ? `<span class="c-c">${dgFleet(tl.trouble)}<span class="axis"><span>${esc(latWindow(L.window).ago || '24 h ago')}</span><span>now</span></span></span>`
+      : ''}${cols.ans ? '<span class="c-a">Answers in</span>' : ''}${cols.sig ? '<span class="c-s">Signal</span>' : ''}${
+      cols.lost ? '<span class="c-l">Lost reports</span><span class="c-r">Lost reports</span>' : '<span class="c-r"></span>'}<span
+      class="c-x"></span></div>${cols.tl ? `<div class="dg-key" aria-hidden="true"><i class="o"></i>ordinary hour<i class="t"></i>trouble<i
+      class="n"></i>nothing heard</div>` : ''}`;
+    const fine = model.fine.length;
+    const open = ui.fine && !ui.q;
+    const fold = `<div class="dg-fold"><button type="button" class="dg-fb" data-act="dgfine" data-fk="fine"
+        aria-expanded="${open}"${fine ? '' : ' disabled'}><b>Fine</b><span>${plural(fine, 'device')}</span></button><label class="dg-q">${icon(MDI.search, '')}<input type="search"
+        data-dgq data-fk="dgq" placeholder="Find a device" aria-label="Find a device" autocomplete="off"
+        value="${esc(ui.q)}"></label><button type="button" class="dg-fx" data-act="dgfine" data-fk="finex"
+        aria-expanded="${open}" aria-label="${open ? 'Hide' : 'Show'} the fine devices"${fine ? '' : ' disabled'}><ha-svg-icon
+        data-path="${MDI.chevron}"></ha-svg-icon></button></div>`;
+    this._dgCols = cols;
+    const waiting = model.data.received_at ? ''
+      : '<div class="dg-note">No response times yet. Numbers appear within a minute or two.</div>';
+    return `${waiting}<div class="dg-card${cols.tl ? '' : ' no-tl'}${L.ui.animUntil > Date.now() ? ' grow' : ''}"
+      >${head}<div id="dglist">${this._diagList(model, cols)}</div>${fold}<div id="dgfine">${this._diagFine(model, cols)}</div></div>`;
+  }
+
+  _diagList(model, cols) {
+    const ui = this._lat.ui;
+    const q = ui.q.trim().toLowerCase();
+    let i = 0;
+    const rowsOf = (list) => list.map((m) => this._diagRow(m, cols, i++)).join('');
+    if (q) {
+      const rank = { attn: 0, look: 1, ok: 2 };
+      const hit = model.rows.filter((m) => m.name.toLowerCase().includes(q))
+        .sort((a, c) => rank[a.st] - rank[c.st] || a.name.localeCompare(c.name));
+      if (!hit.length) {
+        return `<div class="dg-note">No device matches \u201c${esc(ui.q.trim())}\u201d.
+          <ha-button appearance="plain" size="s" data-act="dgqclear" data-fk="qclear">Clear</ha-button></div>`;
+      }
+      return `<div class="dg-gh">Matches <span>${hit.length}</span></div>${rowsOf(hit)}`;
+    }
+    const g = (title, list) => (list.length
+      ? `<div class="dg-gh">${title} <span>${list.length}</span></div>${rowsOf(list)}` : '');
+    const cap = 4;
+    const more = !ui.lookAll && model.look.length > cap + 1 ? model.look.length - cap : 0;
+    const looks = more ? model.look.slice(0, cap) : model.look;
+    const moreRow = more
+      ? `<div class="dg-r dg-more" role="button" tabindex="0" data-act="dglook" data-fk="lookmore"><span class="c-g"></span><span
+        class="c-n">Show ${more} more</span><span class="c-x"><ha-svg-icon data-path="${MDI.chevron}"></ha-svg-icon></span></div>` : '';
+    return g('Needs attention', model.attn) + (looks.length
+      ? `<div class="dg-gh">Worth a look <span>${model.look.length}</span></div>${rowsOf(looks)}${moreRow}` : '');
+  }
+
+  _diagFine(model, cols) {
+    const ui = this._lat.ui;
+    if (ui.q.trim() || !ui.fine) return '';
+    return model.fine.map((m, i) => this._diagRow(m, cols, i)).join('');
+  }
+
+  _dgLostCell(m) {
+    if (m.lost !== null) {
+      if (m.lost < 0.05) return '<span class="q">0</span>';
+      const hot = m.lostFlag;
+      return `${dgLostBar(m.lost, hot)}<span class="num${hot ? ' hot' : ''}">${dgPct(m.lost)}</span>${
+        m.up ? `<span class="dg-up${hot ? ' hot' : ''}" role="img" aria-label="more than usual">\u25b2</span>` : ''}`;
+    }
+    return m.uncounted ? '<span class="q">not counted</span>' : '';
+  }
+
+  _diagRow(m, cols, i) {
+    const readings = [
+      m.lost !== null && m.lost >= 0.05 ? `lost ${dgPct(m.lost)}` : '',
+      m.answers ? `answers in ${m.answers}` : '',
+      m.link && m.link.bars ? `signal ${DG_SIGNAL[m.link.bars]}` : '',
+    ].filter(Boolean);
+    const label = `${m.name}${m.st === 'attn' ? ', needs attention' : m.st === 'look' ? ', worth a look' : ''}${
+      m.why.length ? `, ${m.why.join(', ').toLowerCase()}` : ''}${readings.length ? `, ${readings.join(', ')}` : ''}`;
+    const why = m.why.length ? esc(m.why.slice(0, 2).join(', ') + (m.why.length > 2 ? `, +${m.why.length - 2}` : '')) : '';
+    const chip = m.uses > 0 && m.st !== 'ok' && m.mains
+      ? `<span class="dg-chip">${esc(String(m.uses))} use it</span>` : '';
+    const sig = m.link && m.link.bars !== null && m.link.bars !== undefined
+      ? dgBars(m.link.bars, m.link.weak) : '';
+    const right = m.lost !== null || m.uncounted ? this._dgLostCell(m) : sig;
+    return `<div class="dg-r${m.st === 'ok' ? ' fine' : ''}" role="button" tabindex="0" data-dg="${esc(m.ieee)}"
+      data-fk="dg-${esc(m.ieee)}" aria-label="${esc(label)}"${this._diagIsOpen(m.ieee) ? ' aria-current="true"' : ''} style="--i:${Math.min(i, 5)}"><span class="c-g">${
+      m.st === 'ok' ? '' : dgGlyph(m.st, '', '')}</span><span class="c-n">${esc(m.name)}</span><span class="c-w">${why}${
+      chip}</span>${cols.tl ? `<span class="c-c">${m.cells ? dgCells(m.cells, 18) : ''}</span>` : ''}${
+      cols.ans ? `<span class="c-a">${m.answers ? `<span class="num${m.slow ? ' hot' : ''}">${esc(m.answers)}</span>` : ''}</span>` : ''}${
+      cols.sig ? `<span class="c-s">${sig}</span>` : ''}${cols.lost ? `<span class="c-l">${this._dgLostCell(m)}</span>` : ''}<span
+      class="c-r">${right}</span><span class="c-x"><ha-svg-icon data-path="${MDI.chevron}"></ha-svg-icon></span></div>`;
+  }
+
+  /** Whether the pane of this device is open: its row is painted with `aria-current` and patched on open and close. */
+  _diagIsOpen(ieee) {
+    const lay = this._lat.ui.layer;
+    return !!lay && lay.kind === 'device' && lay.ieee === ieee;
+  }
+
+  _diagMarkRows() {
+    Array.from(this.shadowRoot.querySelectorAll('[data-dg]')).forEach((el) => {
+      if (this._diagIsOpen(el.dataset.dg)) el.setAttribute('aria-current', 'true');
+      else el.removeAttribute('aria-current');
+    });
+  }
+
+  /** Typing in the search patches only the two list boxes, never the input itself. */
+  _diagSetQuery(value, input) {
+    const ui = this._lat.ui;
+    ui.q = String(value || '');
+    if (input) input.value = ui.q;
+    const r = this.shadowRoot;
+    const model = this._latModel();
+    const cols = this._dgCols || this._diagCols(model);
+    const list = r.getElementById('dglist');
+    const fine = r.getElementById('dgfine');
+    if (list) list.innerHTML = this._diagList(model, cols);
+    if (fine) fine.innerHTML = this._diagFine(model, cols);
+    this._hydrate();
+  }
+
+  /* ---- relays */
+
+  _diagRelays(model) {
+    const rs = this._diagRelayState(model);
+    if (!model.data) return this._diagDevices(model);
+    if (!rs.known) {
+      return '<div class="dg-card"><div class="dg-note">Relay load is not reported by this version of the integration yet.</div></div>';
+    }
+    const L = this._lat;
+    let fact;
+    if (rs.over) {
+      fact = `<div class="dg-fact">${dgGlyph('look', 'big', DG_LABEL.look)}<div><h3>${esc(rs.over.name)} carries ${
+        rs.over.uses} of your ${rs.total} devices</h3><p>If it loses power, most of the house has to find another way.
+        A second relay near it would share the load.</p></div><ha-button appearance="outlined" size="m" data-act="dgmap"
+        data-dgd="${esc(rs.over.ieee)}" data-fk="relmap">${icon(MDI.map)}Show on map</ha-button></div>`;
+    } else if (rs.weakRelay) {
+      const w = rs.weakRelay;
+      fact = `<div class="dg-fact">${dgGlyph('look', 'big', DG_LABEL.look)}<div><h3>${esc(w.name)} has a weak link</h3><p>${
+        esc(plural(w.uses, 'device'))} arrive${w.uses === 1 ? 's' : ''} through it. Moving it closer to the coordinator, or adding a
+        relay between them, would make those devices more reliable.</p></div></div>`;
+    } else if (rs.relays.length) {
+      fact = `<div class="dg-fact">${dgGlyph('ok', 'big', DG_LABEL.ok)}<div><h3>The load is spread over ${
+        plural(rs.relays.length, 'relay')}</h3><p>No single relay carries most of your devices.</p></div></div>`;
+    } else {
+      fact = `<div class="dg-fact">${dgGlyph('ok', 'big', DG_LABEL.ok)}<div><h3>No device relays for another</h3><p>Every
+        device talks to the coordinator directly.</p></div></div>`;
+    }
+    const max = rs.top ? rs.top.uses : 1;
+    const rows = rs.relays.map((m, i) => {
+      const weak = !!(m.link && m.link.weak);
+      const over = rs.over === m;
+      const glyph = weak || over ? dgGlyph('look', '', '') : '';
+      const label = `${m.name}${weak ? ', weak link' : ''}${over ? ', carries most devices' : ''}, ${plural(m.uses, 'device')} arrive through it`;
+      return `<div class="dg-r rel" role="button" tabindex="0" data-dg="${esc(m.ieee)}" data-fk="dg-${esc(m.ieee)}"
+        aria-label="${esc(label)}"${this._diagIsOpen(m.ieee) ? ' aria-current="true"' : ''} style="--i:${Math.min(i, 5)}"><span class="c-g">${glyph}</span><span class="c-n">${esc(m.name)}</span><span
+        class="c-s">${m.link && m.link.bars !== null && m.link.bars !== undefined ? dgBars(m.link.bars, weak) : ''}</span><span
+        class="c-u"><span class="dg-ub${over ? ' hot' : ''}"><i style="width:${Math.max(4, Math.round((m.uses / max) * 100))}%"></i></span><span
+        class="num">${plural(m.uses, 'device')}</span></span><span class="c-a">${m.answers ? `<span class="num${m.slow ? ' hot' : ''}">${esc(m.answers)}</span>` : ''}</span><span
+        class="c-x"><ha-svg-icon data-path="${MDI.chevron}"></ha-svg-icon></span></div>`;
+    }).join('');
+    const idle = model.rows.filter((m) => m.mains && !(m.uses > 0)).length;
+    return `${fact}<div class="dg-card rels${L.ui.animUntil > Date.now() ? ' grow' : ''}"><div class="dg-r dg-th" aria-hidden="true"><span
+      class="c-g"></span><span class="c-n">Relay</span><span class="c-s">Link</span><span class="c-u">Devices that arrive through it</span><span
+      class="c-a">Answers in</span><span class="c-x"></span></div>${rows}${idle
+      ? `<div class="dg-foot">${plural(idle, 'other mains-powered device')} carry nothing</div>` : ''}</div>`;
+  }
+
+  /* ---- coordinator to Home Assistant */
+
+  _diagSystem(model) {
+    const d = this._diag;
+    const routers = d.routers;
     let routerBody;
     if (!d.checked || d.checking) {
       routerBody = '<div class="note">Asking the coordinator for its routing table\u2026</div>';
     } else if (routers === null) {
       routerBody = '<div class="note">The coordinator table could not be read.</div>';
     } else if (!routers.length) {
-      routerBody =
-        '<ha-alert alert-type="success">Every router is present in the coordinator\u2019s table.</ha-alert>';
+      routerBody = '<ha-alert alert-type="success">Every router is present in the coordinator\u2019s table.</ha-alert>';
     } else {
-      routerBody = list(
-        routers
-          .map((r) =>
-            row({
-              icon: MDI.unlinked,
-              headline: esc(r.name || r.ieee),
-              text: esc(r.ieee),
-              data: ` data-ieee="${esc(r.ieee)}"`,
-              tap: true,
-            })
-          )
-          .join('')
-      );
+      routerBody = list(routers.map((r) => row({
+        icon: MDI.unlinked, headline: esc(r.name || r.ieee), text: esc(r.ieee),
+        data: ` data-ieee="${esc(r.ieee)}"`, tap: true,
+      })).join(''));
     }
     const routersCard = `<ha-card class="nav-card">
          <div class="card-header">Routers missing from the coordinator
@@ -8482,10 +9194,459 @@ class Z2MPanel extends HTMLElement {
          <div class="note">A router the coordinator cannot see is still reachable through its
          neighbours, but it will not be offered as a parent for devices that join next.</div>
        </ha-card>`;
+    return `<div class="cardgrid">${this._diagDelays(model)}${this._coordCard()}${this._energyCard()}${routersCard}</div>`;
+  }
 
-    return `<div class="cardgrid">${
-      d.error ? `<ha-alert alert-type="error">${esc(d.error)}</ha-alert>` : ''
-    }${this._coordCard()}${this._meshHealthCard()}${this._energyCard()}${routersCard}</div>`;
+  /** Where a message spends its time between the radio and Home Assistant. */
+  _diagDelays(model) {
+    const d = this._diag;
+    const h = model.h;
+    const sys = this._diagSysState(model);
+    const b = model.data && model.data.bridge;
+    let chips = '';
+    let alert = '';
+    if (h) {
+      const os = h.os || {};
+      const proc = h.process || {};
+      const mqtt = h.mqtt || {};
+      const c = [];
+      if (proc.uptime_sec != null) c.push(`<span class="chip2">Up ${esc(this._dur(proc.uptime_sec))}</span>`);
+      c.push(`<span class="chip2 ${mqtt.connected ? 'ok' : 'bad'}">MQTT ${mqtt.connected ? 'connected' : 'disconnected'}</span>`);
+      if (Number(mqtt.queued) > 0) c.push(`<span class="chip2 warn">${esc(String(mqtt.queued))} queued</span>`);
+      const load = Array.isArray(os.load_average) ? Number(os.load_average[0]) : NaN;
+      if (Number.isFinite(load)) c.push(`<span class="chip2">Load ${esc(load.toFixed(2))}</span>`);
+      chips = `<div class="devchips">${c.join('')}</div>`;
+    } else if (!d.meshError) {
+      chips = `<div class="note">${d.meshLoaded
+        ? 'Zigbee2MQTT has not published a health report yet. One arrives every ten minutes.'
+        : 'Reading the last health report\u2026'}</div>`;
+    }
+    const lines = [];
+    if (sys.flags.has('bridge_late')) lines.push('Messages from the coordinator reach Zigbee2MQTT late at times. This affects every device, not just one.');
+    if (sys.flags.has('bridge_busy')) lines.push('Zigbee2MQTT was too busy to keep up at times. This delays every device, not just one.');
+    if (sys.flags.has('mqtt_slow')) lines.push('Messages between Zigbee2MQTT and Home Assistant are slow. This affects every device, not just one.');
+    if (lines.length) {
+      alert = `<ha-alert alert-type="warning" title="Something is slowing every device">${lines.map((t) => `<div>${esc(t)}</div>`).join('')}</ha-alert>`;
+    }
+    const worst = (o) => (b ? this._latStat(o, 'max') : null);
+    const node = (name, st, sub) => `<div class="dg-node">${dgGlyph(st, '', DG_LABEL[st])}<b>${esc(name)}</b>${
+      sub ? `<small>${esc(sub)}</small>` : ''}</div>`;
+    const hop = (ms, max) => `<div class="dg-hop"><i aria-hidden="true"></i><span>${
+      ms !== null ? `${esc(fmtMs(ms))} typical` : 'not measured'}${max !== null && max !== undefined ? `<small>${esc(fmtMs(max))} worst</small>` : ''}</span></div>`;
+    const radioOn = this._latCap('radio_clock');
+    const flow = `<div class="dg-flow">${node('Coordinator', sys.coord, '')}${hop(sys.radio, radioOn && b ? worst(b.radio_to_z2m_ms) : null)}${
+      node('Zigbee2MQTT', sys.z2m, '')}${hop(sys.soft, b ? worst(b.z2m_to_ha_ms) : null)}${node('Home Assistant', sys.ha, '')}</div>`;
+    const learning = b && b.clock === 'learning' && radioOn && sys.radio === null
+      ? '<div class="note">The radio clock is still calibrating, so the first part of the path is not measured yet.</div>' : '';
+    return `<ha-card class="nav-card dg-delays"><div class="card-header">Delays from end to end</div><div class="card-content">${
+      flow}${learning}${alert}${chips}</div></ha-card>`;
+  }
+
+  /* ---- settings (the cog) */
+
+  _diagSettingsBody(model) {
+    const d = this._diag;
+    const L = this._lat;
+    const verifyChip = d.verifying
+      ? '<span class="chip">checking\u2026</span>'
+      : d.verify ? `<span class="chip ${d.verify.healthy ? 'ok' : 'off'}">${d.verify.healthy ? 'healthy' : 'unhealthy'}</span>` : '';
+    const env = model.env;
+    const age = env && env.received_at ? this._age(new Date(env.received_at * 1000).toISOString()) : null;
+    return `${model.sup.ok ? `${this._latBackground(model)}${this._latTelemetry(model)}` : ''}
+      <div class="lat-bg"><div class="ctl"><div class="ctl-info"><div class="ctl-name">Check the coordinator</div>
+        <div class="ctl-state">${d.meshError ? esc(d.meshError) : 'Asks Zigbee2MQTT whether the coordinator is healthy.'}</div></div>
+        <span class="header-actions">${verifyChip}<ha-button appearance="plain" size="s" data-act="health"
+        data-fk="verify"${d.verifying ? ' disabled' : ''}>Verify now</ha-button></span></div></div>
+      ${model.sup.ok && this._latCap('probe') ? '<div class="note">Test now sends a few small test messages to each mains-powered device, one after another.</div>' : ''}
+      ${model.sup.ok ? this._latHonesty() : ''}
+      ${model.h ? `<div class="note">Counters cover roughly the last 10 minutes: Zigbee2MQTT resets them after each report${
+        age ? `, and this one arrived ${esc(age)}` : ''}.</div>` : ''}`;
+  }
+
+  _latHonesty() {
+    const open = this._lat.open.honest ? ' open' : '';
+    return `<details class="dg-how" data-latfold="honest"${open}><summary>How these numbers are measured</summary><div class="note">
+        For mains-powered devices the card measures the real there-and-back time: from
+        the moment a command leaves until the device's answer is back. For everything
+        that reports by itself, it measures from the moment the coordinator's radio heard
+        the message until Home Assistant received it.</div>
+      <div class="note">It cannot measure the moment a battery sensor noticed something,
+        because Zigbee messages carry no time from the device. For battery devices the
+        card shows the route instead, and how quickly the routers on it respond.</div>
+      <div class="note">How many hops a message took, and which device handed it to the
+        coordinator, is read from every message. The count says "about" until the device's
+        own route reports have confirmed it, or one of its messages has arrived directly.</div>
+      <div class="note">Missed reports are counted from the running number most devices put on
+        their own messages. Devices that do not number them steadily are left out, because
+        a gap in their numbers would prove nothing.</div>
+      <div class="note">Typical is the middle value. Worst is the slowest one seen in the period.</div></details>`;
+  }
+
+  /* ---- the cause, the path and the pane body */
+
+  _diagCause(m, all) {
+    if (m.st === 'ok') {
+      const bits = [];
+      if (m.answers) bits.push(`answers in ${m.answers}`);
+      if (m.rep && m.rep.missed === 0) bits.push('no reports lost');
+      return bits.length ? `Nothing wrong: ${bits.join(', ')}.` : 'Nothing wrong.';
+    }
+    const pieces = [];
+    const losing = m.reasons.some((r) => r.kind === 'losing_reports') && m.rep && m.rep.missed > 0;
+    if (losing) pieces.push(`${m.rep.missed} of its last ${m.rep.total} reports never arrived.`);
+    const rid = m.behind;
+    const relay = rid && all[rid] ? all[rid].name || rid : null;
+    if (m.notes.some((n) => n.kind === 'behind_weak_relay')) {
+      pieces.push(relay
+        ? `${pieces.length ? 'They travel' : 'Its messages travel'} through ${relay}, whose link to the coordinator is weak.`
+        : 'Its messages travel through a relay whose link to the coordinator is weak.');
+    }
+    m.reasons.concat(m.notes)
+      .filter((r) => r.kind !== 'behind_weak_relay' && r.kind !== 'path_varies' && !(losing && r.kind === 'losing_reports'))
+      .sort((a, c) => (c.w || 0) - (a.w || 0))
+      .forEach((r) => {
+        if (r.text) pieces.push(r.text);
+      });
+    return pieces.slice(0, 3).join(' ');
+  }
+
+  _diagLinkLine(link) {
+    if (!link || link.bars === null || link.bars === undefined) {
+      return '<span class="q">not measured yet, a map scan fills it in</span>';
+    }
+    const word = link.weak || link.bars <= 1 ? 'weak' : { 4: 'strong', 3: 'good', 2: 'fair' }[link.bars] || 'strong';
+    const rssi = num(link.rssi);
+    const rp = num(link.retried_pct);
+    const text = `${word}${rssi !== null ? ` (${Math.round(rssi)} dBm)` : ''}${
+      rp !== null && rp >= 10 ? `, ${Math.round(rp)} of 100 messages sent twice` : ''}`;
+    return `${dgBars(link.bars, link.weak)}<span class="${link.weak ? 'hot' : ''}">${esc(text)}</span>`;
+  }
+
+  /** The vertical "path its messages take". Empty when neither hops nor a link are known. */
+  _diagPath(m, all, coordName) {
+    const path = this._latPath(m);
+    const hops = path ? path.hops : null;
+    const main = (path && path.by.find((e) => e.ieee && all[e.ieee]))
+      || (m.link && all[m.link.to] ? { ieee: m.link.to } : null);
+    if (!hops && !m.link && !main) return '';
+    const kind = m.dev && /battery/i.test(String(m.dev.power_source || '')) ? 'battery device'
+      : m.dev && m.dev.type === 'Router' ? 'plug-in router' : '';
+    const node = (name, sub, cls) => `<div class="dg-st ${cls}"><i class="dot"></i><div><b>${esc(name)}</b>${
+      sub ? `<small>${esc(sub)}</small>` : ''}</div></div>`;
+    const ln = (inner, weak) => `<div class="dg-ln${weak ? ' weak' : ''}"><i class="sg"></i><span>${inner}</span></div>`;
+    const parts = [node(m.name, kind, 'dev')];
+    if (main) {
+      const relay = all[main.ieee];
+      const rid = main.ieee;
+      const own = m.link && m.link.to === rid ? m.link : null;
+      const gap = hops > 2 ? hops - 2 : 0;
+      parts.push(gap
+        ? ln(`<span class="q">${plural(gap, 'more hop')} in between, not identified</span>`, false)
+        : ln(this._diagLinkLine(own), !!(own && own.weak)));
+      const uses = relay.uses > 0 ? `${plural(relay.uses, 'device')} use${relay.uses === 1 ? 's' : ''} this relay` : '';
+      const relayDev = this._dev(rid);
+      parts.push(node((relayDev && relayDev.friendly_name) || rid, uses, 'relay'));
+      parts.push(ln(this._diagLinkLine(relay.link), !!(relay.link && relay.link.weak)));
+    } else {
+      parts.push(ln(this._diagLinkLine(m.link), !!(m.link && m.link.weak)));
+    }
+    parts.push(node(coordName, '', 'coord'));
+    const also = path ? path.by.filter((e) => e !== main && e.ieee && num(e.share) >= 0.05).slice(0, 3) : [];
+    const alsoHtml = also.length
+      ? `<div class="dg-also">Also through ${also.map((e) => `${esc((all[e.ieee] && all[e.ieee].name) || e.name || e.ieee)} ${Math.round(e.share * 100)} %`).join(', ')}</div>`
+      : '';
+    return `<div class="dg-sec"><h3>The path its messages take</h3><div class="dg-path">${parts.join('')}</div>${alsoHtml}</div>`;
+  }
+
+  _diagPaneBody(m, model, onPage) {
+    const L = this._lat;
+    const all = model.all;
+    const coord = this._devices.find((x) => x.type === 'Coordinator');
+    const coordName = (coord && coord.friendly_name) || 'Coordinator';
+    const lat = m.lat || {};
+    const rt = lat.rt || {};
+    const win = latWindow(L.window).phrase.replace(/^the /, '');
+    const kv = (k, v, hot) => `<div class="dg-kv"><span>${esc(k)}</span><b class="${hot ? 'hot' : ''}">${v}</b></div>`;
+    const rows = [];
+    if (m.lost !== null) rows.push(kv(`Lost reports, ${win}`, esc(dgPct(m.lost)), m.lostFlag));
+    else if (m.uncounted) rows.push(kv(`Lost reports, ${win}`, '<span class="q">not counted</span>'));
+    const base = m.base;
+    if (base && num(base.lost_pct) !== null && base.window !== L.window && m.lost !== null) {
+      rows.push(kv(`Lost reports, ${latWindow(base.window).phrase.replace(/^the /, '')}`, esc(dgPct(base.lost_pct))));
+    }
+    if (m.answers) {
+      const worst = num(rt.max);
+      rows.push(kv('Answers in', `${esc(fmtMs(num(rt.p50)))} typical${worst !== null ? `, ${esc(fmtMs(worst))} slowest` : ''}`, m.slow));
+    }
+    const rx = lat.rx || {};
+    const radio = num(rx.radio_ms && rx.radio_ms.p50);
+    const soft = num(rx.soft_ms && rx.soft_ms.p50);
+    if (radio !== null || soft !== null) {
+      rows.push(kv('Reports reach Home Assistant in', esc(fmtMs((radio || 0) + (soft || 0)))));
+    }
+    const seen = Math.max(num(rt.last_at) || 0, num(lat.wake && lat.wake.last_at) || 0);
+    if (seen) rows.push(kv('Last heard', esc(this._age(new Date(seen * 1000).toISOString()))));
+    const heard = num(rx.n);
+    const cells = m.cells
+      ? `<div class="dg-sec"><div class="dg-sech"><h3>${esc(win.charAt(0).toUpperCase() + win.slice(1))}</h3>${heard !== null ? `<span>heard ${esc(plural(heard, 'time'))}</span>` : ''}</div>${
+        dgCells(m.cells, 26)}<div class="dg-axis" aria-hidden="true"><span>${esc(latWindow(L.window).ago || '24 h ago')}</span><span>now</span></div></div>`
+      : '';
+    const help = this._latHelpHtml(this._latFailHelp(m, !!onPage), 'lat-line lhelp');
+    const T = L.dev;
+    let acts = '';
+    if (m.mains && this._latCap('probe') && !L.test.running) {
+      const t = T.test || {};
+      const res = Array.isArray(t.results) && t.results.length
+        ? `<ol class="lpings" aria-live="polite">${t.results.map((x) => { const p = this._latPingText(x); return `<li${p.bad ? ' class="warn"' : ''}>${esc(p.text)}</li>`; }).join('')}</ol>` : '';
+      acts += `<ha-button appearance="filled" size="m" data-act="latdevtest" data-fk="devtest"${t.running ? ' disabled' : ''}>${
+        t.running ? 'Testing\u2026' : 'Test this device'}</ha-button>${res}`;
+    }
+    const wake = m.dev && m.dev.type === 'EndDevice' && L.data && L.data.caps && L.data.caps.wake === true
+      ? this._latWakeInner(lat) : '';
+    return `<p class="dg-cause">${esc(m.sentence)}</p>${this._diagPath(m, all, coordName)}${cells}${
+      rows.length ? `<div class="dg-sec dg-kvs">${rows.join('')}</div>` : ''}${help}${wake}<div class="dg-acts">${acts}<ha-button
+      appearance="outlined" size="m" data-act="dgmap" data-dgd="${esc(m.ieee)}" data-fk="pmap">${icon(MDI.map)}Show on map</ha-button>${onPage ? '' : `<ha-button
+      appearance="outlined" size="m" data-act="dgdevice" data-dgd="${esc(m.ieee)}" data-fk="pdev">Open device</ha-button>`}</div>`;
+  }
+
+  /* ---- the pane (wide) and the sheet (narrow) */
+
+  _diagIsSheet() {
+    const w = this._app && this._app.clientWidth;
+    return typeof w === 'number' && w > 0 && w < 680;
+  }
+
+  _diagLayerInner(model) {
+    const ui = this._lat.ui;
+    const lay = ui.layer;
+    let title;
+    let glyph = '';
+    let body;
+    if (lay.kind === 'settings') {
+      title = 'Diagnostics settings';
+      body = this._diagSettingsBody(model);
+    } else {
+      const m = model.rows.find((x) => x.ieee === lay.ieee);
+      const dev = this._dev(lay.ieee);
+      title = (m && m.name) || (dev && dev.friendly_name) || 'Device';
+      glyph = m ? dgGlyph(m.st, '', DG_LABEL[m.st]) : '';
+      body = m ? this._diagPaneBody(m, model)
+        : '<div class="dg-note">No numbers for this device yet.</div>';
+    }
+    return `<div class="dg-scrim" data-dgscrim></div><div class="dg-panel" tabindex="-1" role="document"><div class="dg-ph">${glyph}<h2 id="dgtitle">${esc(title)}</h2><button
+      type="button" class="dg-close" data-act="dgclose" data-fk="pclose" aria-label="Close"><ha-svg-icon
+      data-path="${MDI.close}"></ha-svg-icon></button></div><div class="dg-pbody" id="dgpbody" data-pbody>${body}</div></div>`;
+  }
+
+  _diagLayerPaint(model) {
+    const ui = this._lat.ui;
+    const el = this._dgEl;
+    if (!ui.layer || !el) return;
+    const html = this._diagLayerInner(model || this._latModel());
+    if (html === this._dgPainted) return;
+    this._dgPainted = html;
+    const body = el.querySelector('[data-pbody]');
+    const keep = body ? body.scrollTop : 0;
+    const ae = this.shadowRoot.activeElement;
+    const key = ae && ae.dataset ? ae.dataset.fk : null;
+    el.innerHTML = html;
+    el.setAttribute('aria-labelledby', 'dgtitle');
+    this._wire(el);
+    this._wireLatency(el);
+    const nb = el.querySelector('[data-pbody]');
+    if (nb) nb.scrollTop = keep;
+    if (key) {
+      const again = Array.from(el.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === key);
+      if (again && again.focus) again.focus();
+    }
+  }
+
+  /** Put the layer where the current width wants it. Safe to call after every render. */
+  _diagLayerHost() {
+    const ui = this._lat.ui;
+    const el = this._dgEl;
+    if (!ui.layer || !el) return;
+    const r = this.shadowRoot;
+    const sheet = this._diagIsSheet();
+    const parent = sheet ? r : r.getElementById('dgstage');
+    el.className = `dg-layer ${sheet ? 'sheet' : 'pane'}${ui.entering ? ' enter' : ''}`;
+    el.setAttribute('aria-modal', sheet ? 'true' : 'false');
+    if (parent && el.parentNode !== parent) parent.appendChild(el);
+    if (this._app && this._app.toggleAttribute) this._app.toggleAttribute('inert', sheet);
+    if (typeof ResizeObserver !== 'undefined' && this._app && !this._dgRO) {
+      this._dgRO = new ResizeObserver(() => {
+        if (this._lat.ui.layer && this._dgSheet !== this._diagIsSheet()) this._diagLayerHost();
+      });
+      this._dgRO.observe(this._app);
+    }
+    this._dgSheet = sheet;
+  }
+
+  _diagLayerOpen(layer) {
+    const L = this._lat;
+    const ui = L.ui;
+    clearTimeout(this._dgLeaveT);
+    const had = !!ui.layer;
+    if (layer.kind === 'device' && L.dev.ieee !== layer.ieee) {
+      this._latWakeStop();
+      L.dev = this._newLatDev(layer.ieee);
+    }
+    ui.layer = layer;
+    ui.back = layer.kind === 'device' ? layer.ieee : null;
+    if (!had) {
+      this._haNavigate(this._currentPath(), { data: { [DIALOG_MARK]: 'diag' } });
+      ui.pushed = true;
+      ui.entering = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
+    }
+    if (!this._dgEl) {
+      const el = document.createElement('div');
+      el.setAttribute('role', 'dialog');
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape') return;
+        ev.stopPropagation();
+        this._diagLayerClose();
+      });
+      el.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.dataset && ev.target.dataset.dgscrim !== undefined) this._diagLayerClose();
+      });
+      el.addEventListener('animationend', () => {
+        ui.entering = false;
+        if (el.className.includes(' enter')) el.className = el.className.replace(' enter', '');
+      });
+      this._dgEl = el;
+    }
+    this._dgPainted = null;
+    this._diagLayerHost();
+    this._diagLayerPaint();
+    this._diagMarkRows();
+    if (!had && typeof document !== 'undefined' && document.addEventListener) {
+      // The pane does not trap focus, so Escape has to work from wherever focus is.
+      this._dgEsc = (ev) => {
+        if (ev.key === 'Escape' && this._lat.ui.layer) this._diagLayerClose();
+      };
+      document.addEventListener('keydown', this._dgEsc);
+    }
+    if (!had) {
+      const first = this._dgEl.querySelector('[data-fk]');
+      const close = Array.from(this._dgEl.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === 'pclose') || first;
+      if (close && close.focus) close.focus();
+      // A pane lower on the page than the screen is tall must be fully visible.
+      const panel = this._dgEl.querySelector('.dg-panel');
+      if (!this._diagIsSheet() && panel && panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  /** `fromPop`: the history entry is already gone. `quiet`: leaving, so no focus or animation. */
+  _diagLayerClose({ fromPop = false, quiet = false } = {}) {
+    const ui = this._lat.ui;
+    const lay = ui.layer;
+    if (!lay) return;
+    const pushed = ui.pushed;
+    const back = ui.back;
+    if (this._dgEsc && typeof document !== 'undefined' && document.removeEventListener) {
+      document.removeEventListener('keydown', this._dgEsc);
+      this._dgEsc = null;
+    }
+    ui.layer = null;
+    ui.pushed = false;
+    ui.entering = false;
+    if (lay.kind === 'device') this._latWakeStop();
+    const el = this._dgEl;
+    const done = () => {
+      if (ui.layer) return;
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      this._dgPainted = null;
+      if (this._app && this._app.toggleAttribute) this._app.toggleAttribute('inert', false);
+      this._diagMarkRows();
+      if (quiet) return;
+      const r = this.shadowRoot;
+      const target = lay.kind === 'settings'
+        ? 'cog'
+        : back ? `dg-${back}` : null;
+      const again = target && Array.from(r.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === target);
+      if (again && again.focus) again.focus();
+    };
+    const animated = !quiet && el && el.parentNode && typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (animated) {
+      el.className = `${el.className.replace(' enter', '')} leave`;
+      this._dgLeaveT = setTimeout(done, 190);
+    } else {
+      done();
+    }
+    if (!fromPop && pushed && typeof history !== 'undefined' && history.back) history.back();
+  }
+
+  /**
+   * Switch stops. Devices is the default stop: leaving it for Relays or the system view
+   * adds exactly one history entry, so the browser's Back returns to Devices before it
+   * leaves Diagnostics; moving between the other two replaces that entry, and returning
+   * to Devices takes the entry back off (a deep link into a sub-stop has none to take).
+   */
+  _diagStop(stop) {
+    const from = this._view.stop || 'devices';
+    if (!DG_STOPS.includes(stop) || stop === from) return;
+    const ui = this._lat.ui;
+    const layerEntry = !!(ui.layer && ui.pushed);
+    this._diagLayerClose({ fromPop: true, quiet: true });
+    if (stop === 'devices' && ui.stopPushed) {
+      this._diagShowStop(stop);
+      if (typeof history !== 'undefined' && history.go) history.go(layerEntry ? -2 : -1);
+      return;
+    }
+    const push = from === 'devices' && !layerEntry;
+    this._diagShowStop(stop);
+    ui.stopPushed = stop !== 'devices' && (ui.stopPushed || from === 'devices');
+    this._haNavigate(this._viewPath(this._view), { replace: !push });
+  }
+
+  /** The screen half of a stop change: same page, new view, a short crossfade. */
+  _diagShowStop(stop) {
+    const ui = this._lat.ui;
+    if (stop === 'devices') ui.stopPushed = false;
+    this._view = { name: 'diagnostics', stop };
+    const r = this.shadowRoot;
+    const page = r.getElementById('page');
+    if (page) page.setAttribute('header', this._title());
+    const mt = r.getElementById('maintitle');
+    if (mt) mt.textContent = this._title();
+    ui.fade = true;
+    this._syncMesh();
+    ui.fade = false;
+  }
+
+  /* ---- the map's view of the same numbers */
+
+  _meshForMap() {
+    const model = this._latModel();
+    if (!model.sup.ok || !model.data) return null;
+    const coord = this._devices.find((x) => x.type === 'Coordinator');
+    const devices = {};
+    model.rows.forEach((m) => {
+      const path = this._latPath(m);
+      devices[m.ieee] = {
+        name: m.name,
+        type: m.dev && m.dev.type === 'Router' ? 'Router' : 'EndDevice',
+        status: m.st,
+        why: m.why.slice(),
+        bars: m.link ? m.link.bars : null,
+        weak: !!(m.link && m.link.weak),
+        linkTo: m.link ? m.link.to : null,
+        uses: m.uses || 0,
+        hops: path ? path.hops : null,
+        path: path ? path.by.filter((e) => e.ieee).map((e) => ({ ieee: e.ieee, share: e.share })) : [],
+        answers: m.answers || null,
+        lost: m.lost,
+        lostFlag: !!m.lostFlag,
+      };
+    });
+    return { window: this._lat.window, coordinator: coord ? coord.ieee_address : ((this._summary && this._summary.coordinator) || {}).ieee_address || null, devices };
+  }
+
+  _syncMapMesh() {
+    if (this._view.name !== 'map') return;
+    const el = this._map.el;
+    if (el) el.mesh = this._meshForMap();
   }
 
   /* ------------------------------------------------------------- coordinator */
@@ -8587,9 +9748,12 @@ class Z2MPanel extends HTMLElement {
     return {
       window: '24h',
       data: null, loaded: false, loading: false, again: false, error: null, missing: false,
-      filter: 'all', sort: 'worst',
-      open: { all: false, honest: false },
-      attnAll: false,
+      open: { honest: false },
+      // The Diagnostics screen's own state: search text, whether the fine group is
+      // open, the one pane/sheet (`layer`) and when the first-paint growth ends.
+      ui: {
+        q: '', fine: false, lookAll: false, layer: null, pushed: false, stopPushed: false, entering: false, fade: false, animUntil: 0, back: null,
+      },
       bgBusy: false, bgError: null, zsBusy: false, zsError: null,
       test: this._newLatTest(),
       dev: this._newLatDev(null),
@@ -8657,7 +9821,10 @@ class Z2MPanel extends HTMLElement {
       L.again = false;
       return this._loadLatency();
     }
+    // The bars and cells grow once, the first time numbers are painted.
+    if (L.data && !L.ui.animUntil) L.ui.animUntil = Date.now() + 700;
     this._syncMesh();
+    this._syncMapMesh();
     return this._syncLatDevice();
   }
 
@@ -8694,7 +9861,7 @@ class Z2MPanel extends HTMLElement {
     return !caps || caps[name] !== false;
   }
 
-  /** Everything the card needs about each device, computed once per render. */
+  /** Everything the Diagnostics screen needs about each device, computed once per render. */
   _latModel() {
     const L = this._lat;
     const sup = this._latSupported();
@@ -8703,51 +9870,76 @@ class Z2MPanel extends HTMLElement {
     const env = this._diag.mesh;
     const h = (env && env.health) || null;
     const perDev = (h && h.devices) || {};
-    const ids = new Set(this._devices.map((x) => x.ieee_address));
-    Object.keys(perDev).forEach((k) => ids.add(k));
+    const isCoord = (ieee) => { const d = this._dev(ieee); return !!d && d.type === 'Coordinator'; };
+    const ids = new Set(this._devices.filter((x) => x.type !== 'Coordinator').map((x) => x.ieee_address));
+    Object.keys(perDev).forEach((k) => { if (!isCoord(k)) ids.add(k); });
+    const tlDev = data && data.timeline && data.timeline.dev ? data.timeline.dev : null;
+    const tl = tlDev && Array.isArray(data.timeline.trouble) ? data.timeline : null;
     const rows = [];
     ids.forEach((ieee) => {
-      const dev = this._dev(ieee) || null;
-      const hc = perDev[ieee] || null;
-      const m = {
-        ieee, dev, hc, lat: all[ieee] || null,
-        name: (dev && dev.friendly_name) || ieee,
-        mains: !!dev && dev.type === 'Router',
-      };
-      // Silence is only evidence for a ROUTER: mains powered, always listening and
-      // relaying for others. Battery devices sleep through whole health windows.
-      const silent = !!h && m.mains && !(hc && (hc.messages || 0) > 0);
-      const found = this._latReasons(m, all, silent, this._lat.window);
-      // Problems need a person; notes are normal on their own (see _latWorth).
-      m.reasons = found.filter((r) => !r.note);
-      m.notes = found.filter((r) => r.note);
-      m.help = this._latFailHelp(m, false);
-      m.weight = m.reasons.reduce((a, r) => Math.max(a, r.w), 0);
-      rows.push(m);
+      rows.push(this._latItem(ieee, all[ieee] || null, all, perDev[ieee] || null, h, tlDev ? tlDev[ieee] || '' : null));
     });
-    const attn = rows
-      .filter((m) => m.reasons.length)
-      .sort((a, b) => {
-        const wc = (m) => num(m.lat && m.lat.rt && m.lat.rt.max);
-        return (b.weight - a.weight)
-          || (b.reasons.length - a.reasons.length)
-          || ((wc(b) === null ? -1 : wc(b)) - (wc(a) === null ? -1 : wc(a)))
-          || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-      });
-    // When the radio being busy is behind the failures of several devices, say it once
-    // for the card instead of repeating it on every row.
-    const busyRows = attn.filter((m) => m.help.some((x) => x.kind === 'busy'));
-    const busyShared = busyRows.length >= 2 ? busyRows.length : 0;
-    if (busyShared) busyRows.forEach((m) => { m.help = m.help.filter((x) => x.kind !== 'busy'); });
-    // No fault, but something worth a look: many hops or a route that keeps changing.
-    // Arriving by two relays is how a healthy mesh behaves, so it never lists a device.
-    const watch = rows
-      .filter((m) => !m.reasons.length && m.notes.some((n) => n.kind !== 'path_varies'))
-      .sort((a, b) => {
-        const w = (m) => m.notes.reduce((x, n) => Math.max(x, n.w), 0);
-        return (w(b) - w(a)) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-      });
-    return { sup, data, all, h, env, rows, attn, watch, busyShared };
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    const lostOf = (m) => (m.lost === null ? -1 : m.lost);
+    const attn = rows.filter((m) => m.st === 'attn')
+      .sort((a, b) => (b.weight - a.weight) || (lostOf(b) - lostOf(a))
+        || (b.reasons.length - a.reasons.length) || byName(a, b));
+    const look = rows.filter((m) => m.st === 'look')
+      .sort((a, b) => (b.uses - a.uses) || (b.weight - a.weight) || byName(a, b));
+    const fine = rows.filter((m) => m.st === 'ok').sort(byName);
+    return { sup, data, all, h, env, rows, attn, look, fine, tl };
+  }
+
+  /**
+   * One device as the Diagnostics screen sees it: the plain-word reasons, its status
+   * (attn: a person should act, look: worth a glance, ok), and the figures of each cell.
+   * `cells` is the device's slice of the timeline string, or null when the backend
+   * sends none (an older one), so nothing is drawn rather than an empty strip.
+   */
+  _latItem(ieee, lat, all, hc, h, cells) {
+    const dev = this._dev(ieee) || null;
+    const m = {
+      ieee, dev, hc, lat,
+      name: (dev && dev.friendly_name) || ieee,
+      mains: !!dev && dev.type === 'Router',
+    };
+    // Silence is only evidence for a ROUTER: mains powered, always listening and
+    // relaying for others. Battery devices sleep through whole health windows.
+    const silent = !!h && m.mains && !(hc && (hc.messages || 0) > 0);
+    const found = this._latReasons(m, all, silent, this._lat.window);
+    // Problems need a person; notes are normal on their own.
+    m.reasons = found.filter((r) => !r.note);
+    m.notes = found.filter((r) => r.note);
+    m.weight = m.reasons.reduce((a, r) => Math.max(a, r.w), 0);
+    m.help = this._latFailHelp(m, false);
+    m.cells = cells;
+    m.uses = num(lat && lat.uses) || 0;
+    m.link = (lat && lat.link) || null;
+    m.base = (lat && lat.base) || null;
+    m.behind = (lat && lat.behind) || null;
+    const calm = m.notes.filter((n) => n.kind !== 'path_varies' && n.kind !== 'behind_weak_relay');
+    m.st = m.reasons.length ? 'attn' : calm.length ? 'look' : 'ok';
+    // The words in the list: the device's own reasons, worst first, one of each. Being
+    // behind a weak relay is only added to a device that has a problem of its own.
+    const shorts = (list) => {
+      const seen = new Set();
+      return list.filter((r) => r.short && !seen.has(r.short) && seen.add(r.short)).map((r) => r.short);
+    };
+    m.why = m.st === 'attn'
+      ? shorts(m.reasons.concat(m.notes.filter((n) => n.kind !== 'path_varies')).sort((a, b) => b.w - a.w))
+      : m.st === 'look' ? shorts(calm) : [];
+    m.rep = this._latReports(m);
+    const rp = lat && lat.rx && lat.rx.reports;
+    m.lost = m.rep ? (num(rp.missed_pct) ?? (m.rep.total ? (m.rep.missed / m.rep.total) * 100 : 0)) : null;
+    m.uncounted = !!rp && !m.rep && this._latCap('seq');
+    const bl = m.base ? num(m.base.lost_pct) : null;
+    m.up = m.lost !== null && bl !== null && m.lost >= bl * 1.25 && m.lost - bl >= 1;
+    m.lostFlag = m.reasons.some((r) => r.kind === 'losing_reports');
+    const rt = lat && lat.rt;
+    m.answers = m.mains && rt && rt.n > 0 ? fmtMs(rt.p50) : null;
+    m.slow = !!lat && (lat.flags || []).includes('slow');
+    m.sentence = this._diagCause(m, all);
+    return m;
   }
 
   /**
@@ -8775,12 +9967,12 @@ class Z2MPanel extends HTMLElement {
     const path = this._latPath(m);
 
     if (flags.has('failing')) {
-      add(90, counts ? `Commands are failing: ${counts}.` : 'Commands are failing.');
+      add(90, counts ? `Commands are failing: ${counts}.` : 'Commands are failing.', { short: 'Not answering' });
     } else if (flags.has('unreliable')) {
-      add(60, counts ? `Some commands fail: ${counts}.` : 'Some commands fail.');
+      add(60, counts ? `Some commands fail: ${counts}.` : 'Some commands fail.', { short: 'Sometimes no answer' });
     }
-    if (flags.has('slow')) add(80, `Slow to respond${speed ? `. ${speed}.` : '.'}`);
-    else if (flags.has('watch')) add(40, `Slow at times${speed ? `. ${speed}.` : '.'}`);
+    if (flags.has('slow')) add(80, `Slow to respond${speed ? `. ${speed}.` : '.'}`, { short: 'Slow to answer' });
+    else if (flags.has('watch')) add(40, `Slow at times${speed ? `. ${speed}.` : '.'}`, { short: 'Slow at times' });
     const retried = rt ? num(rt.retried) : null;
     if (retried !== null && retried > 0 && sent !== null && (flags.has('failing') || flags.has('unreliable'))) {
       add(55, `Needed retries: ${retried} of ${sent} commands had to be sent again.`);
@@ -8798,20 +9990,21 @@ class Z2MPanel extends HTMLElement {
       const hit = path && lat.via ? path.by.find((e) => e.ieee === lat.via) : null;
       const byLast = !!lat.via && !onRoute && !!hit && hit.share >= 0.5;
       if (!viaName) {
-        add(50, `${what} travel through a slow relay.`);
+        add(50, `${what} travel through a slow relay.`, { short: 'Behind a slow relay' });
       } else {
         const tail = vf.has('failing') || vf.has('unreliable')
           ? 'which often fails to answer'
           : `which is slow${vt ? ` (typically ${vt})` : ''}`;
         add(50, byLast
           ? `${what} mostly reach the coordinator through ${viaName}, ${tail}.`
-          : `${what} travel through ${viaName}, ${tail}.`);
+          : `${what} travel through ${viaName}, ${tail}.`, { short: 'Behind a slow relay' });
       }
     }
     if (flags.has('losing_reports')) {
       const rp = this._latReports(m);
       add(65, rp && rp.missed > 0
-        ? `It is losing reports: ${rp.text}.` : 'It is losing some of its reports.', { kind: 'losing_reports' });
+        ? `It is losing reports: ${rp.text}.` : 'It is losing some of its reports.',
+      { kind: 'losing_reports', short: 'Loses reports' });
     }
     // Since the backend splits flags from notes, these three are only observations; an
     // older backend still sends them as flags, which keeps the earlier wording and tier.
@@ -8824,29 +10017,38 @@ class Z2MPanel extends HTMLElement {
       const text = ch ? `Its route keeps changing: ${timesText(ch)} in ${win}.`
         : di ? `The coordinator keeps searching for a route to it: ${timesText(di)} in ${win}.`
           : 'Its route keeps changing.';
-      add(35, text, { kind: 'route_unstable', note: soft('route_unstable') });
+      add(35, text, { kind: 'route_unstable', note: soft('route_unstable'), short: 'Route keeps changing' });
     }
     if (seen('far')) {
       const n = path ? path.hops : null;
       add(45, `Its messages take ${n ? `${path.assumed ? 'about ' : ''}${n} hops` : 'many hops'} to arrive; `
-        + 'each hop adds delay and a chance of loss.', { kind: 'far', note: soft('far') });
+        + 'each hop adds delay and a chance of loss.',
+      { kind: 'far', note: soft('far'), short: path && path.hops ? `Far away, ${path.hops} hops` : 'Far away' });
     }
     // Coordinator telemetry (SMLIGHT ZeroStack): always observations, never faults.
     if (notes.has('link_retries')) {
       const z = lat.zs;
-      add(34, z && num(z.sent) ? `Commands to it often need a retry on the first hop: ${z.retried} of ${z.sent} in ${win}.`
-        : 'Commands to it often need a retry on the first hop.', { kind: 'link_retries', note: true });
+      add(34, z && num(z.sent) ? `${z.retried} of ${z.sent} messages to it had to be sent twice in ${win}.`
+        : 'Messages to it often have to be sent twice.', { kind: 'link_retries', note: true, short: 'Weak link' });
     }
     if (notes.has('weak_signal')) {
       const mean = lat.zs && lat.zs.rssi ? num(lat.zs.rssi.mean) : null;
       add(33, mean !== null ? `Its link is weak: the coordinator hears its replies at ${Math.round(mean)} dBm on average.`
-        : 'Its link is weak.', { kind: 'weak_signal', note: true });
+        : 'Its link is weak.', { kind: 'weak_signal', note: true, short: 'Weak link' });
     }
     if (notes.has('dup_repeats')) {
       const dup = lat.dup;
       const n = dup ? (num(dup.aps) || 0) + (num(dup.nwk) || 0) : 0;
       add(32, n ? `The coordinator turned away ${n} repeated copies of its messages in ${win}.`
-        : 'The coordinator keeps turning away repeated copies of its messages.', { kind: 'dup_repeats', note: true });
+        : 'The coordinator keeps turning away repeated copies of its messages.',
+      { kind: 'dup_repeats', note: true, short: 'Repeats itself' });
+    }
+    if (notes.has('behind_weak_relay')) {
+      const rel = lat.behind ? this._dev(lat.behind) : null;
+      const rn = (rel && rel.friendly_name) || lat.behind;
+      add(36, rn ? `Its messages travel through ${rn}, whose link to the coordinator is weak.`
+        : 'Its messages travel through a relay whose link to the coordinator is weak.',
+      { kind: 'behind_weak_relay', note: true, short: 'Behind a weak relay' });
     }
     if (seen('path_varies')) {
       if (soft('path_varies')) {
@@ -8864,21 +10066,23 @@ class Z2MPanel extends HTMLElement {
       const proc = rx && rx.z2m_proc_ms ? fmtMs(rx.z2m_proc_ms.p50) : null;
       if (debounce !== null && debounce > 0) {
         add(30, `Its reports are held back by its debounce setting (${debounce} s)`
-          + `${proc ? `, so Zigbee2MQTT typically takes ${proc} to pass them on` : ''}.`);
+          + `${proc ? `, so Zigbee2MQTT typically takes ${proc} to pass them on` : ''}.`, { short: 'Held back by a setting' });
       } else if (hasOpt) {
-        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check its debounce setting.`);
+        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check its debounce setting.`,
+          { short: 'Held back by a setting' });
       } else {
-        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check this device's settings.`);
+        add(30, `Zigbee2MQTT holds its reports back${proc ? ` (typically ${proc})` : ''}. Check this device's settings.`,
+          { short: 'Held back by a setting' });
       }
     }
     const hc = m.hc;
     if (hc && (hc.leave_count || 0) > 0) {
-      add(25, `Left and rejoined the network ${timesText(hc.leave_count)}.`);
+      add(25, `Left and rejoined the network ${timesText(hc.leave_count)}.`, { short: 'Left and rejoined' });
     }
     if (hc && (hc.network_address_changes || 0) > 0) {
-      add(20, `Changed network address ${timesText(hc.network_address_changes)}.`);
+      add(20, `Changed network address ${timesText(hc.network_address_changes)}.`, { short: 'Changed address' });
     }
-    if (silent) add(70, 'Router silent since the last health reset.');
+    if (silent) add(70, 'Router silent since the last health reset.', { short: 'Silent' });
     return out.sort((a, b) => b.w - a.w);
   }
 
@@ -8947,25 +10151,6 @@ class Z2MPanel extends HTMLElement {
     return help.map((x) => `<div class="${cls}">${esc(`${x.meaning} ${x.advice}`)}</div>`).join('');
   }
 
-  _latWindowChips() {
-    const cur = this._lat.window;
-    return `<div class="lat-seg" role="group" aria-label="Time window">${LAT_WINDOWS.map(
-      (w) => `<button type="button" class="lchip" data-act="latwin" data-v="${w.key}"
-        data-fk="win-${w.key}" aria-pressed="${w.key === cur}">${esc(w.label)}</button>`
-    ).join('')}</div>`;
-  }
-
-  /** "Numbers cover the last 24 hours, updated 2 min ago." */
-  _latWhen() {
-    const L = this._lat;
-    const win = latWindow(L.window).phrase;
-    const d = L.data;
-    if (L.loading && (!d || d.window !== L.window)) return `Updating the numbers for ${win}\u2026`;
-    if (!d || !num(d.received_at)) return `Numbers cover ${win}.`;
-    const age = this._age(new Date(d.received_at * 1000).toISOString());
-    return `Numbers cover ${win}, updated ${age}.`;
-  }
-
   /** Typical or worst for one stat block, or null when it has no samples. */
   _latStat(o, k) {
     return o && (o.n === undefined || o.n > 0) ? num(o[k]) : null;
@@ -8977,12 +10162,6 @@ class Z2MPanel extends HTMLElement {
     const T = L.test;
     if (!this._latSupported().ok || !this._latCap('probe')) return '';
     if (L.error && !L.data) return '';
-    const btn = T.running
-      ? `<ha-button appearance="plain" size="m" class="lat-primary" data-act="latcancel"
-          data-fk="test"${T.cancel ? ' disabled' : ''}>${T.cancel ? 'Stopping\u2026' : 'Cancel test'}</ha-button>`
-      : `<ha-button appearance="filled" size="m" class="lat-primary" data-act="lattest"
-          data-fk="test">Test now</ha-button>`;
-    const hint = 'Sends a few small test messages to each mains-powered device, one after another.';
     let prog = '';
     if (T.running || T.finished) {
       const good = T.results.filter((x) => !x.bad).length;
@@ -9017,146 +10196,7 @@ class Z2MPanel extends HTMLElement {
             class="lres-val${x.bad ? ' warn' : ''}">${esc(x.text)}</span></div>`).join('')}
         </div>`;
     }
-    return `<div class="lat-act">${btn}<span class="lat-hint">${hint}</span></div>${prog}`;
-  }
-
-  /** Up, MQTT, load, and how long a message takes from the coordinator to Home Assistant. */
-  _latStrip(model) {
-    const d = this._diag;
-    const h = model.h;
-    let top = '';
-    if (h) {
-      const os = h.os || {};
-      const proc = h.process || {};
-      const mqtt = h.mqtt || {};
-      const chips = [];
-      if (proc.uptime_sec != null) {
-        chips.push(`<span class="chip2">Up ${esc(this._dur(proc.uptime_sec))}</span>`);
-      }
-      chips.push(`<span class="chip2 ${mqtt.connected ? 'ok' : 'bad'}">MQTT ${
-        mqtt.connected ? 'connected' : 'disconnected'
-      }</span>`);
-      if (Number(mqtt.queued) > 0) {
-        chips.push(`<span class="chip2 warn">${esc(String(mqtt.queued))} queued</span>`);
-      }
-      const load = Array.isArray(os.load_average) ? Number(os.load_average[0]) : NaN;
-      if (Number.isFinite(load)) {
-        chips.push(`<span class="chip2">Load ${esc(load.toFixed(2))}</span>`);
-      }
-      top = `<div class="devchips">${chips.join('')}</div>`;
-    } else if (!d.meshError) {
-      top = `<div class="note">${
-        d.meshLoaded
-          ? 'Zigbee2MQTT has not published a health report yet. One arrives every ten minutes.'
-          : 'Reading the last health report\u2026'
-      }</div>`;
-    }
-
-    let path = '';
-    let alerts = '';
-    const b = model.data && model.data.bridge;
-    if (b) {
-      const radio = this._latCap('radio_clock') ? b.radio_to_z2m_ms : null;
-      const soft = b.z2m_to_ha_ms;
-      const tr = this._latStat(radio, 'p50');
-      const ts = this._latStat(soft, 'p50');
-      const typ = [tr, ts].filter((v) => v !== null);
-      if (typ.length) {
-        const wr = [this._latStat(radio, 'max'), this._latStat(soft, 'max')].filter((v) => v !== null);
-        const label = tr !== null && ts !== null
-          ? 'Coordinator to Home Assistant'
-          : tr !== null ? 'Coordinator to Zigbee2MQTT' : 'Zigbee2MQTT to Home Assistant';
-        path = `${label}: ${fmtMs(typ.reduce((a, v) => a + v, 0))} typical`
-          + `${wr.length ? `, ${fmtMs(wr.reduce((a, v) => a + v, 0))} worst` : ''}.`;
-      } else if (b.clock === 'learning' && this._latCap('radio_clock')) {
-        path = 'The radio clock is still calibrating, so the first part of the path is not measured yet.';
-      }
-      const f = new Set(b.flags || []);
-      const lines = [];
-      if (f.has('bridge_late')) {
-        lines.push('Messages from the coordinator reach Zigbee2MQTT late at times. This affects every device, not just one.');
-      }
-      if (f.has('bridge_busy')) {
-        lines.push('Zigbee2MQTT was too busy to keep up at times. This delays every device, not just one.');
-      }
-      if (f.has('mqtt_slow')) {
-        lines.push('Messages between Zigbee2MQTT and Home Assistant are slow. This affects every device, not just one.');
-      }
-      if (lines.length) {
-        alerts = `<div class="lat-alerts"><ha-alert alert-type="warning" title="Something is slowing every device">${
-          lines.map((t) => `<div>${esc(t)}</div>`).join('')}</ha-alert></div>`;
-      }
-    }
-    return `${top}${path ? `<div class="lat-line">${esc(path)}</div>` : ''}${alerts}`;
-  }
-
-  _latAttention(model) {
-    const L = this._lat;
-    const attn = model.attn;
-    if (!attn.length) {
-      if (!model.h && !model.data) return '';
-      const text = model.data
-        ? 'Nothing needs attention. No device is slow, failing, or has dropped off the network.'
-        : 'No device has dropped, rejoined, or gone silent since the last check.';
-      return `<div class="lat-alerts"><ha-alert alert-type="success">${text}</ha-alert></div>`;
-    }
-    const LIMIT = 8;
-    const shown = L.attnAll ? attn : attn.slice(0, LIMIT);
-    const more = attn.length > LIMIT
-      ? `<div class="lat-more"><ha-button appearance="plain" size="s" data-act="latattn"
-          data-fk="attn">${L.attnAll ? 'Show fewer' : `Show ${attn.length - LIMIT} more`}</ha-button></div>`
-      : '';
-    const shared = model.busyShared
-      ? `<div class="lat-alerts"><ha-alert alert-type="warning" title="Several devices are failing for the same reason">`
-        + `<div>${esc(`${model.busyShared} devices had commands fail because the coordinator\u2019s radio was busy. `
-          + `${LAT_FAIL_HELP.busy.meaning} ${LAT_FAIL_HELP.busy.mains}`)}</div></ha-alert></div>`
-      : '';
-    return `${shared}<div class="lsub">Needs attention (${attn.length})</div>${shown.map((m) =>
-      `<div class="lrow attn" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
-        ${icon(MDI.alert, '')}
-        <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.reasons.map(
-          (r) => `<div class="lreason">${esc(r.text)}</div>`).join('')}${m.notes.map(
-          (r) => `<div class="lreason lnote">${esc(r.text)}</div>`).join('')}${
-          this._latHelpHtml(m.help, 'lhelp')}</div>
-        <ha-icon-next></ha-icon-next>
-      </div>`).join('')}${more}`;
-  }
-
-  /**
-   * The calmer second tier: devices with no fault whose messages take many hops or whose
-   * route keeps changing. Collapsed, and counted in its own heading, so the first list
-   * stays "things to fix". Empty when the backend sends no notes (older versions).
-   */
-  _latWorth(model) {
-    const list = model.watch || [];
-    if (!list.length) return '';
-    const body = `<div class="note">These devices have no fault. Their messages take many hops, their route
-        keeps changing, or their link is weak, which can add delay.</div>${list.map((m) =>
-      `<div class="lrow attn calm" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
-        ${icon(MDI.info, '')}
-        <div class="lrow-main"><div class="lrow-name">${esc(m.name)}</div>${m.notes.map(
-          (r) => `<div class="lreason lnote">${esc(r.text)}</div>`).join('')}</div>
-        <ha-icon-next></ha-icon-next>
-      </div>`).join('')}`;
-    return this._latFold('worth', `Worth a look (${list.length})`, body);
-  }
-
-  /** "3 hops via Hall plug (38 ms), Attic repeater", or null when the route is unknown. */
-  _latRouteText(m, all, withTimes) {
-    const route = m.lat && m.lat.route;
-    if (!route || !this._latCap('routes')) return null;
-    const relays = Array.isArray(route.relays) ? route.relays : [];
-    const hops = num(route.hops);
-    if (hops === null && !relays.length) return null;
-    const n = hops !== null ? hops : relays.length + 1;
-    if (!relays.length) return n <= 1 ? 'Direct to the coordinator' : `${n} hops`;
-    const names = relays.map((ieee) => {
-      const nm = (this._dev(ieee) || {}).friendly_name || ieee;
-      const r = all[ieee] && all[ieee].rt;
-      const t = withTimes && r && r.n > 0 ? fmtMs(r.p50) : null;
-      return t ? `${nm} (${t})` : nm;
-    });
-    return `${n} hops via ${names.join(', ')}`;
+    return prog;
   }
 
   /**
@@ -9213,102 +10253,6 @@ class Z2MPanel extends HTMLElement {
     return num(m.lat && m.lat.route && m.lat.route.hops);
   }
 
-  _latListRow(m, all) {
-    const rt = m.lat && m.lat.rt;
-    const rx = m.lat && m.lat.rx;
-    let fig;
-    if (rt && rt.n > 0 && fmtMs(rt.p50)) fig = `<b>${esc(fmtMs(rt.p50))}</b> typical`;
-    else if (!m.mains && this._latHops(m) !== null) {
-      const n = this._latHops(m);
-      fig = n <= 1 ? 'Direct' : `${n} hops`;
-    } else fig = Object.keys(all).length ? (m.mains ? 'No test yet' : 'No data yet') : '';
-    const facts = [];
-    if (rt && rt.n > 0 && fmtMs(rt.max)) facts.push(`${fmtMs(rt.max)} worst`);
-    const sent = rt ? num(rt.attempts) : null;
-    const okp = rt ? num(rt.ok_pct) : null;
-    if (okp !== null && sent) facts.push(`${Math.round(okp)}% delivered`);
-    // A device whose messages split between relays has them named once, as a plain
-    // fact, not as "delivered by A and 1 other" plus a second sentence.
-    const varies = (m.notes || []).some((n) => n.kind === 'path_varies');
-    const pth = this._latPath(m);
-    const route = this._latPathText(pth, all, !m.mains, varies)
-      || this._latRouteText(m, all, !m.mains);
-    if (route) facts.push(route);
-    if (varies) {
-      const by = this._latArrivesBy(pth);
-      if (by) facts.push(by);
-    }
-    const rp = this._latReports(m);
-    if (rp && rp.missed > 0) facts.push(rp.text);
-    const lqi = rx ? num(rx.lqi) : null;
-    if (lqi !== null) facts.push(`signal ${Math.round(lqi)} of 255`);
-    const msgs = num(rx && rx.n) ?? num(m.hc && m.hc.messages);
-    if (msgs !== null) facts.push(`${msgs} ${msgs === 1 ? 'message' : 'messages'}`);
-    if (m.hc && (m.hc.leave_count || 0) > 0) facts.push(`left the network ${timesText(m.hc.leave_count)}`);
-    if (m.hc && (m.hc.network_address_changes || 0) > 0) {
-      facts.push(`changed address ${timesText(m.hc.network_address_changes)}`);
-    }
-    return `<div class="lrow" role="button" tabindex="0" data-ieee="${esc(m.ieee)}">
-        <span class="lrow-name" title="${esc(m.name)}">${esc(m.name)}</span>
-        <span class="lrow-fig${m.reasons.length ? ' warn' : ''}">${fig}</span>
-        ${facts.length ? `<span class="lrow-sub">${facts.map((f) => `<span>${esc(f)}</span>`).join('')}</span>` : ''}
-      </div>`;
-  }
-
-  _latFold(key, header, body) {
-    const open = !!this._lat.open[key];
-    return this._has('ha-expansion-panel')
-      ? `<ha-expansion-panel header="${esc(header)}" data-latfold="${key}"${open ? ' expanded' : ''}>${body}</ha-expansion-panel>`
-      : `<details class="lfold" data-latfold="${key}"${open ? ' open' : ''}><summary>${esc(header)}</summary>${body}</details>`;
-  }
-
-  _latAllDevices(model) {
-    const L = this._lat;
-    const { rows, all } = model;
-    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-    const hasRt = this._latCap('round_trips')
-      && rows.some((m) => m.lat && m.lat.rt && num(m.lat.rt.max) !== null);
-    const hasRoute = rows.some((m) => this._latHops(m) !== null);
-    const sorts = hasRt
-      ? [['worst', 'Worst response'], ['name', 'Name']]
-      : [['messages', 'Most messages'], ['name', 'Name']];
-    if (hasRoute) sorts.push(['hops', 'Hops']);
-    const sort = sorts.some((s) => s[0] === L.sort) ? L.sort : sorts[0][0];
-    const msgRate = (m) => num(m.hc && m.hc.messages_per_sec) ?? num(m.hc && m.hc.messages)
-      ?? num(m.lat && m.lat.rx && m.lat.rx.n);
-    const metric = {
-      worst: (m) => num(m.lat && m.lat.rt && m.lat.rt.max),
-      hops: (m) => this._latHops(m),
-      messages: msgRate,
-    };
-    const cmp = sort === 'name'
-      ? byName
-      : (a, b) => ((metric[sort](b) ?? -1) - (metric[sort](a) ?? -1)) || byName(a, b);
-    const filters = [
-      ['all', 'All', rows.length],
-      ['problems', 'Problems', rows.filter((m) => m.reasons.length).length],
-      ['mains', 'Mains powered', rows.filter((m) => m.mains).length],
-      ['battery', 'Battery', rows.filter((m) => !m.mains).length],
-    ];
-    const pass = {
-      all: () => true,
-      problems: (m) => m.reasons.length > 0,
-      mains: (m) => m.mains,
-      battery: (m) => !m.mains,
-    }[filters.some((f) => f[0] === L.filter) ? L.filter : 'all'];
-    const shown = rows.filter(pass).sort(cmp);
-    const chip = (act, key, label, cur) => `<button type="button" class="lchip" data-act="${act}"
-      data-v="${key}" data-fk="${act}-${key}" aria-pressed="${key === cur}">${esc(label)}</button>`;
-    const body = `<div class="lchips" role="group" aria-label="Show">${filters.map(
-        (f) => chip('latfilter', f[0], `${f[1]} (${f[2]})`, L.filter)).join('')}</div>
-      <div class="lchips" role="group" aria-label="Sort by">${sorts.map(
-        (s) => chip('latsort', s[0], s[1], sort)).join('')}</div>
-      <div>${shown.length
-        ? shown.map((m) => this._latListRow(m, all)).join('')
-        : '<div class="note">No devices match this filter.</div>'}</div>`;
-    return this._latFold('all', `All devices (${rows.length})`, body);
-  }
-
   _latBackground(model) {
     const L = this._lat;
     const cfg = model.data && model.data.config;
@@ -9350,147 +10294,6 @@ class Z2MPanel extends HTMLElement {
   }
 
   /** What the coordinator itself knows about a device, one plain line each; nothing when it knows nothing. */
-  _latCoordLines(m) {
-    const lat = m.lat || {};
-    const out = [];
-    const line = (text, quiet) => out.push(`<div class="lat-line${quiet ? ' quiet' : ''}">${esc(text)}</div>`);
-    const name = (ieee) => (this._dev(ieee) || {}).friendly_name || ieee;
-    const topo = lat.topo;
-    if (topo) {
-      const rssi = num(topo.rssi);
-      if (rssi !== null && rssi < 0) line(`Signal at the coordinator: ${Math.round(rssi)} dBm.`);
-      // The table describes the newest message the coordinator heard, at the moment it
-      // was asked. How many hops messages take is counted on the messages themselves
-      // (_latPath); the table's own hop count is the route it keeps for sending, and is
-      // only shown for a device none of whose messages has been counted.
-      const via = typeof topo.last_hop === 'string' && topo.last_hop !== 'self' ? name(topo.last_hop) : null;
-      const secs = num(topo.age_s);
-      const ago = secs === null || secs < 0 ? null
-        : `${secs < 60 ? `${Math.round(secs)} s` : secs < 3600 ? `${Math.round(secs / 60)} min` : `${Math.round(secs / 3600)} h`} before the coordinator was asked`;
-      if (topo.last_hop === 'self') line(`Last heard directly by the coordinator${ago ? ` (${ago})` : ''}.`);
-      else if (via) line(`Last heard through ${via}${ago ? ` (${ago})` : ''}.`);
-      else if (ago) line(`Last heard ${ago}.`, true);
-      const hops = num(topo.hops);
-      if (hops !== null && hops >= 2 && topo.hops_kind === 0 && !this._latPath(m)) {
-        line(`The route the coordinator keeps to it has ${hops} hops.`);
-      }
-    }
-    const zs = lat.zs;
-    if (zs && num(zs.sent) > 0) {
-      const retried = num(zs.retried) || 0;
-      line(retried
-        ? `Commands to it needed a retry on the first hop ${retried} of ${zs.sent} times (${Math.round(num(zs.retried_pct) || 0)}%).`
-        : `All ${zs.sent} commands reached the first hop without a retry.`);
-      const rs = zs.rssi;
-      if (rs && num(rs.mean) !== null) {
-        line(`The coordinator hears its replies at ${Math.round(rs.mean)} dBm on average${
-          num(rs.min) !== null ? ` (weakest ${Math.round(rs.min)})` : ''}.`, true);
-      }
-      if (num(zs.noack) > 0) line(`${zs.noack} got no acknowledgement from the first hop.`, true);
-      if (num(zs.aps) > 0) line(`${zs.aps} had to be sent again by the network layer.`, true);
-    }
-    const dup = lat.dup;
-    const dups = dup ? (num(dup.aps) || 0) + (num(dup.nwk) || 0) : 0;
-    if (dups > 0) line(`The coordinator turned away ${dups} repeated copies of its messages.`, true);
-    return out;
-  }
-
-  _latHonesty() {
-    return this._latFold('honest', 'How these numbers are measured', `<div class="note">
-        For mains-powered devices the card measures the real there-and-back time: from
-        the moment a command leaves until the device's answer is back. For everything
-        that reports by itself, it measures from the moment the coordinator's radio heard
-        the message until Home Assistant received it.</div>
-      <div class="note">It cannot measure the moment a battery sensor noticed something,
-        because Zigbee messages carry no time from the device. For battery devices the
-        card shows the route instead, and how quickly the routers on it respond.</div>
-      <div class="note">How many hops a message took, and which device handed it to the
-        coordinator, is read from every message. The count says "about" until the device's
-        own route reports have confirmed it, or one of its messages has arrived directly.</div>
-      <div class="note">Missed reports are counted from the running number most devices put on
-        their own messages. Devices that do not number them steadily are left out, because
-        a gap in their numbers would prove nothing.</div>
-      <div class="note">Typical is the middle value. Worst is the slowest one seen in the period.</div>`);
-  }
-
-  _meshInner() {
-    const d = this._diag;
-    const L = this._lat;
-    const model = this._latModel();
-    const sup = model.sup;
-    const verifyChip = d.verifying
-      ? '<span class="chip">checking\u2026</span>'
-      : d.verify
-        ? `<span class="chip ${d.verify.healthy ? 'ok' : 'off'}">${
-            d.verify.healthy ? 'healthy' : 'unhealthy'
-          }</span>`
-        : '';
-    const parts = [`<div class="card-header">Mesh health
-        <span class="header-actions">${verifyChip}<ha-button appearance="plain" size="s"
-          data-act="health" data-fk="verify"${d.verifying ? ' disabled' : ''}>Verify now</ha-button></span>
-      </div>`];
-    if (d.meshError) {
-      parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(d.meshError)}</ha-alert></div>`);
-    }
-    const showControls = sup.ok && !(L.error && !L.data);
-    if (showControls) {
-      parts.push(this._latWindowChips(), `<div class="lat-when">${esc(this._latWhen())}</div>`);
-    }
-    const prog = this._latProgInner();
-    this._lastLatProg = prog;
-    parts.push(`<div id="latprog">${prog}</div>`);
-    if (L.error) {
-      parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(L.error)}<ha-button
-        slot="action" appearance="plain" size="s" data-act="latretry" data-fk="retry">Try again</ha-button></ha-alert></div>`);
-    }
-    if (!sup.ok) {
-      parts.push(`<div class="lat-alerts"><ha-alert alert-type="info" title="Response times are not available">${
-        esc(sup.reason)}</ha-alert></div>`);
-    } else if (model.data && !num(model.data.received_at) && !Object.keys(model.all).length) {
-      parts.push('<div class="note">No response times yet. They appear within a minute or two of Zigbee2MQTT starting to report.</div>');
-    }
-    const stale = !!L.data && !!L.data.window && L.data.window !== L.window;
-    parts.push(`<div class="lat-body${stale ? ' stale' : ''}">${this._latStrip(model)}${
-      this._latAttention(model)}${this._latWorth(model)}${this._latAllDevices(model)}</div>`);
-    parts.push(this._latBackground(model));
-    parts.push(this._latTelemetry(model));
-    if (sup.ok) parts.push(this._latHonesty());
-    const env = model.env;
-    if (model.h) {
-      const age = env && env.received_at
-        ? this._age(new Date(env.received_at * 1000).toISOString())
-        : null;
-      parts.push(`<div class="note">Counters cover roughly the last 10 minutes: Zigbee2MQTT resets
-        them after each report${age ? `, and this one arrived ${esc(age)}` : ''}.</div>`);
-    }
-    return parts.join('');
-  }
-
-  /**
-   * The Diagnostics card that answers "is my mesh healthy, and how fast is it".
-   * The box is patched in place by _syncMesh; see the section comment above.
-   */
-  _meshHealthCard() {
-    const inner = this._meshInner();
-    this._lastMesh = inner;
-    return `<ha-card class="nav-card"><div id="meshbox">${inner}</div></ha-card>`;
-  }
-
-  _syncMesh() {
-    if (this._view.name !== 'diagnostics') return;
-    this._latPatch('meshbox', this._meshInner(), '_lastMesh');
-  }
-
-  _syncLatProg() {
-    if (this._view.name !== 'diagnostics') return;
-    const html = this._latProgInner();
-    if (html === this._lastLatProg) return;
-    this._latPatch('latprog', html, '_lastLatProg');
-    // The whole-card memo contains this box; keep it in step so a later _syncMesh
-    // compares against what is really on screen.
-    this._lastMesh = this._meshInner();
-  }
-
   /** Replace one box's markup, keeping keyboard focus on the same control. */
   _latPatch(id, html, memo) {
     const r = this.shadowRoot;
@@ -9500,18 +10303,51 @@ class Z2MPanel extends HTMLElement {
     this[memo] = html;
     const ae = r.activeElement;
     const key = ae && ae.dataset ? ae.dataset.fk : null;
+    let sel = null;
+    try {
+      if (key && ae.selectionStart !== undefined && ae.selectionStart !== null) {
+        sel = [ae.selectionStart, ae.selectionEnd];
+      }
+    } catch (_) {
+      sel = null; // inputs without a selection range throw on read
+    }
     box.innerHTML = html;
     this._hydrate();
     if (key) {
       const again = Array.from(r.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === key);
-      if (again && again.focus) again.focus();
+      if (again && again.focus) {
+        again.focus();
+        if (sel && again.setSelectionRange) again.setSelectionRange(sel[0], sel[1]);
+      }
     }
   }
 
   /** Fold state and the background switch; once per element, so a patch is cheap. */
-  _wireLatency() {
-    const r = this.shadowRoot;
+  _wireLatency(root) {
+    const r = root || this.shadowRoot;
     if (!r) return;
+    Array.from(r.querySelectorAll('[data-dg]')).forEach((el) => {
+      if (el._z2mLat) return;
+      el._z2mLat = true;
+      const open = () => this._diagLayerOpen({ kind: 'device', ieee: el.dataset.dg });
+      el.addEventListener('click', open);
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        ev.preventDefault();
+        open();
+      });
+    });
+    Array.from(r.querySelectorAll('[data-dgq]')).forEach((el) => {
+      if (el._z2mLat) return;
+      el._z2mLat = true;
+      el.addEventListener('input', () => this._diagSetQuery(el.value));
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && el.value) {
+          ev.stopPropagation();
+          this._diagSetQuery('', el);
+        }
+      });
+    });
     Array.from(r.querySelectorAll('[data-latbg]')).forEach((el) => {
       const cfg = this._lat.data && this._lat.data.config;
       if (cfg) el.checked = !!cfg.background;
@@ -9530,9 +10366,6 @@ class Z2MPanel extends HTMLElement {
       if (el._z2mLat) return;
       el._z2mLat = true;
       const key = el.dataset.latfold;
-      el.addEventListener('expanded-changed', (ev) => {
-        this._lat.open[key] = !!(ev.detail && ev.detail.expanded);
-      });
       el.addEventListener('toggle', () => {
         this._lat.open[key] = !!el.open;
       });
@@ -9725,28 +10558,6 @@ class Z2MPanel extends HTMLElement {
     this._loadLatency();
   }
 
-  /** Missed-report and repeat lines for the device page (see _latReports). */
-  _latReportLines(m, reasons) {
-    const rx = m.lat && m.lat.rx;
-    // Older backends send neither the field nor the capability: say nothing then.
-    if (!rx || !('reports' in rx) || !this._latCap('seq')) return [];
-    const out = [];
-    const rp = this._latReports(m);
-    if (!rp) {
-      out.push('<div class="lat-line quiet">Missed reports cannot be counted for this device.</div>');
-    } else if (rp.missed > 0) {
-      // The warning above already says it when the backend flagged it.
-      if (!reasons.some((r) => r.kind === 'losing_reports')) out.push(`<div class="lat-line">${esc(rp.text)}.</div>`);
-    } else {
-      out.push(`<div class="lat-line quiet">All ${rp.counted} ${rp.counted === 1 ? 'report' : 'reports'} arrived.</div>`);
-    }
-    const rep = rx.reports ? num(rx.reports.repeats) : null;
-    if (rep > 0) {
-      out.push(`<div class="lat-line quiet">${rep === 1 ? '1 message was' : `${rep} messages were`} sent more than once.</div>`);
-    }
-    return out;
-  }
-
   /** "42 s" or "1 min 12 s". */
   _latElapsed(sec) {
     const s = Math.max(0, Math.floor(sec));
@@ -9937,6 +10748,10 @@ class Z2MPanel extends HTMLElement {
   }
 
   _syncLatDevice() {
+    if (this._view.name === 'diagnostics') {
+      this._diagLayerPaint();
+      return;
+    }
     if (this._view.name !== 'device') return;
     const d = this._dev(this._view.ieee);
     if (!d) return;
@@ -9962,8 +10777,7 @@ class Z2MPanel extends HTMLElement {
     const mains = d.type === 'Router';
     const win = latWindow(L.window);
     const data = V.data;
-    const all = (L.data && L.data.devices) || {};
-    const parts = [header, this._latWindowChips()];
+    const parts = [header, this._dgWin(true)];
     parts.push(`<div class="lat-when">${esc(
       V.loading && (!data || V.window !== L.window)
         ? `Updating the numbers for ${win.phrase}\u2026`
@@ -9973,125 +10787,20 @@ class Z2MPanel extends HTMLElement {
         slot="action" appearance="plain" size="s" data-act="latretry" data-fk="retry">Try again</ha-button></ha-alert></div>`);
     }
     if (data) {
+      const model = this._latModel();
       const env = this._diag.mesh;
       const hc = env && env.health && env.health.devices ? env.health.devices[d.ieee_address] : null;
-      const m = { ieee: d.ieee_address, dev: d, hc: hc || null, lat: data, name: d.friendly_name, mains };
-      const found = this._latReasons(m, all, false, L.window);
-      const reasons = found.filter((r) => !r.note);
-      const calm = found.filter((r) => r.note && r.kind !== 'path_varies');
-      const varies = found.some((r) => r.note && r.kind === 'path_varies');
-      if (reasons.length) {
-        parts.push(`<div class="lat-alerts"><ha-alert alert-type="warning">${reasons.map(
-          (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
-      }
-      if (calm.length) {
-        parts.push(`<div class="lat-alerts"><ha-alert alert-type="info">${calm.map(
-          (r) => `<div>${esc(r.text)}</div>`).join('')}</ha-alert></div>`);
-      }
-      const help = this._latFailHelp(m, true);
-      if (help.length) parts.push(this._latHelpHtml(help, 'lat-line lhelp'));
-      const rt = data.rt || null;
-      const rx = data.rx || null;
-      const route = data.route || null;
-      const tiles = [];
-      if (rt && rt.n > 0) {
-        if (fmtMs(rt.p50)) tiles.push(`<div class="sens"><div class="sens-v">${esc(fmtMs(rt.p50))}</div><div class="sens-l">Typical response</div></div>`);
-        if (fmtMs(rt.max)) tiles.push(`<div class="sens"><div class="sens-v">${esc(fmtMs(rt.max))}</div><div class="sens-l">Worst response</div></div>`);
-      }
-      const sent = rt ? num(rt.attempts) : null;
-      if (rt && sent && num(rt.ok_pct) !== null) {
-        const got = num(rt.n) ?? Math.round(sent * rt.ok_pct / 100);
-        tiles.push(`<div class="sens"><div class="sens-v">${esc(String(Math.round(rt.ok_pct)))}%</div><div class="sens-l">Delivered</div><div class="sens-t">${got} of ${sent}</div></div>`);
-      }
-      if (tiles.length) parts.push(`<div class="sens-grid">${tiles.join('')}</div>`);
-
-      const radio = this._latStat(rx && rx.radio_to_z2m_ms, 'p50');
-      const proc = this._latStat(rx && rx.z2m_proc_ms, 'p50');
-      const soft = this._latStat(L.data && L.data.bridge && L.data.bridge.z2m_to_ha_ms, 'p50');
-      const parts50 = [radio, proc, soft].filter((v) => v !== null);
-      if (rx && parts50.length) {
-        const wmax = [this._latStat(rx.radio_to_z2m_ms, 'max'), this._latStat(rx.z2m_proc_ms, 'max'),
-          this._latStat(L.data && L.data.bridge && L.data.bridge.z2m_to_ha_ms, 'max')]
-          .filter((v) => v !== null);
-        parts.push(`<div class="lat-line">Counting from when the coordinator hears them, its reports reach Home Assistant in ${esc(
-          fmtMs(parts50.reduce((a, v) => a + v, 0)))} typically${
-          wmax.length ? `, ${esc(fmtMs(wmax.reduce((a, v) => a + v, 0)))} at worst` : ''}.</div>`);
-      }
-      const lqi = rx ? num(rx.lqi) : null;
-      if (lqi !== null) parts.push(`<div class="lat-line quiet">Signal ${Math.round(lqi)} of 255.</div>`);
-      parts.push(...this._latCoordLines(m));
-      parts.push(...this._latReportLines(m, reasons));
-      const path = this._latPath(m);
-      if (path) {
-        parts.push(`<div class="lat-line">${esc(this._latPathText(path, all, false))}.</div>`);
-        if (path.by.length > 1) {
-          parts.push(varies
-            ? `<div class="lat-line quiet">${esc(this._latArrivesBy(path))}. This is normal.</div>`
-            : `<div class="lat-line quiet">Delivered by: ${esc(this._latBreakdown(path))}.</div>`);
-        }
-        if (path.hops > 1 && path.min !== null && path.max !== null && path.min !== path.max) {
-          parts.push(`<div class="lat-line quiet">Messages took between ${path.min} and ${path.max} hops.</div>`);
-        }
-      } else if (varies) {
-        parts.push('<div class="lat-line quiet">Its messages arrive by more than one relay. This is normal.</div>');
-      }
-
+      const cells = data.timeline && data.timeline.cells ? data.timeline.cells : null;
+      const m = this._latItem(d.ieee_address, data, model.all, hc || null, model.h, cells);
+      parts.push(this._diagPaneBody(m, model, true));
       if (this._latCap('round_trips')) parts.push(this._latChart(data.series, L.window));
-
-      if (route && this._latCap('routes')) {
-        const relays = Array.isArray(route.relays) ? route.relays : [];
-        const names = relays.map((ieee) => (this._dev(ieee) || {}).friendly_name || ieee);
-        const alt = `Route to the coordinator: ${[...names, 'the coordinator'].join(', then ')}`;
-        const node = (ieee) => {
-          const nm = (this._dev(ieee) || {}).friendly_name || ieee;
-          const r = all[ieee] && all[ieee].rt;
-          const t = r && r.n > 0 ? fmtMs(r.p50) : null;
-          return `<li><button type="button" class="lnode" data-ieee="${esc(ieee)}">${esc(nm)}${
-            t ? `<small>typically ${esc(t)}</small>` : ''}</button></li>`;
-        };
-        parts.push(`<div class="lsub">Route</div><ol class="lchain" aria-label="${esc(alt)}">
-          <li><span class="lnode">This device</span></li>${relays.map(node).join('')}
-          <li><span class="lnode">Coordinator</span></li></ol>`);
-        if (path) {
-          const rh = num(route.hops) ?? relays.length + 1;
-          const rl = relays.length ? relays[relays.length - 1] : null;
-          const ml = path.by.length ? path.by[0].ieee : undefined;
-          if (rh !== path.hops || (ml !== undefined && ml !== rl)) {
-            parts.push(`<div class="lat-line quiet">This route record (${rh === 1 ? '1 hop' : `${rh} hops`})
-              differs from what the messages actually did, which is described above.</div>`);
-          }
-        }
-      }
-      if (!tiles.length && !rx && !route && !(Array.isArray(data.series) && data.series.length)) {
-        parts.push(`<div class="note">No measurements for this device in ${esc(win.phrase)} yet.${
-          mains ? ' Test its response time below to get the first one.' : ' They appear after it next reports.'}</div>`);
-      }
-    } else if (!V.error) {
-      parts.push(`<div class="note">${V.loading ? 'Reading response times\u2026' : 'No response times yet.'}</div>`);
-    }
-
-    if (mains && this._latCap('probe')) {
-      const T = V.test;
-      parts.push(`<div class="lat-act"><ha-button appearance="filled" size="m" class="lat-primary"
-        data-act="latdevtest" data-fk="devtest"${T.running ? ' disabled' : ''}>${
-          T.running ? 'Testing\u2026' : 'Test response time'}</ha-button><span class="lat-hint">Sends three
-        small test messages and shows how long each one takes.</span></div>`);
-      if (T.error) parts.push(`<div class="lat-alerts"><ha-alert alert-type="error">${esc(T.error)}</ha-alert></div>`);
-      if (T.results) {
-        parts.push(`<ol class="lpings" aria-live="polite">${T.results.map((x) => {
-          const p = this._latPingText(x);
-          return `<li${p.bad ? ' class="warn"' : ''}>${esc(p.text)}</li>`;
-        }).join('')}</ol>`);
-      }
-    } else if (!mains) {
-      const caps = L.data && L.data.caps;
-      if (d.type === 'EndDevice' && caps && caps.wake === true) {
-        parts.push(this._latWakeInner(data));
-      } else {
+      if (!mains && !(d.type === 'EndDevice' && L.data && L.data.caps && L.data.caps.wake === true)) {
         parts.push(`<div class="note">This device runs on a battery and sleeps most of the time, so it cannot
           answer a test on demand: a test would only measure when it next wakes up. The numbers above come from
           what it sends by itself and from the routers it talks through.</div>`);
       }
+    } else if (!V.error) {
+      parts.push(`<div class="note">${V.loading ? 'Reading response times\u2026' : 'No response times yet.'}</div>`);
     }
     return parts.join('');
   }
@@ -10608,8 +11317,20 @@ class Z2MPanel extends HTMLElement {
       el.reveal = this._map.first;
       this._map.first = false;
       if (this._map.topology) el.topology = this._map.topology;
+      // A tap on "Open in diagnostics" in the map's own panel: same page the list opens.
+      el.addEventListener('z2m-open-diagnostics', (ev) => {
+        const ieee = ev && ev.detail && ev.detail.ieee;
+        if (!ieee) return;
+        this._pendingPane = ieee;
+        this._go({ name: 'diagnostics' });
+      });
     }
     stage.appendChild(el);
+    el.mesh = this._meshForMap();
+    if (this._map.focusIeee) {
+      el.selected = this._map.focusIeee;
+      this._map.focusIeee = null;
+    }
     this._syncScan();
   }
 
@@ -10969,7 +11690,7 @@ class Z2MPanel extends HTMLElement {
         }
         return;
 
-      // Verify now on the Mesh health card: the on-demand check, kept as a chip.
+      // Verify now in the settings sheet: the on-demand check, kept as a chip.
       case 'health': {
         const diag = this._diag;
         if (diag.verifying) return undefined;
@@ -10986,19 +11707,37 @@ class Z2MPanel extends HTMLElement {
         return diag.error ? this._render() : this._syncMesh();
       }
 
-      // Mesh health: response-time window, list filter and sort, tests.
+      // Diagnostics: response-time window, tests.
       case 'latwin':
         this._latSetWindow(el.dataset.v);
         return undefined;
-      case 'latfilter':
-        this._lat.filter = el.dataset.v;
+      case 'dgstop':
+        return this._diagStop(el.dataset.v);
+      case 'dgfine':
+        this._lat.ui.fine = !this._lat.ui.fine;
         return this._syncMesh();
-      case 'latsort':
-        this._lat.sort = el.dataset.v;
-        return this._syncMesh();
-      case 'latattn':
-        this._lat.attnAll = !this._lat.attnAll;
-        return this._syncMesh();
+      case 'dglook': {
+        const first = this._latModel().look[4];
+        this._lat.ui.lookAll = true;
+        this._diagSetQuery(this._lat.ui.q);
+        const again = first && Array.from(this.shadowRoot.querySelectorAll('[data-fk]')).find((e) => e.dataset.fk === `dg-${first.ieee}`);
+        if (again && again.focus) again.focus();
+        return undefined;
+      }
+      case 'dgqclear': {
+        const box = this.shadowRoot.getElementById('dgq')
+          || Array.from(this.shadowRoot.querySelectorAll('[data-dgq]'))[0];
+        return this._diagSetQuery('', box);
+      }
+      case 'dgsettings':
+        return this._diagLayerOpen({ kind: 'settings' });
+      case 'dgclose':
+        return this._diagLayerClose();
+      case 'dgdevice':
+        return this._go({ name: 'device', ieee: el.dataset.dgd });
+      case 'dgmap':
+        this._map.focusIeee = el.dataset.dgd;
+        return this._go({ name: 'map' });
       case 'lattest':
         return this._latRunTest();
       case 'latcancel':
@@ -11015,9 +11754,9 @@ class Z2MPanel extends HTMLElement {
         this._syncMesh();
         return this._syncLatDevice();
       case 'latdevtest':
-        return this._latRunDevTest(this._view.ieee);
+        return this._latRunDevTest(this._lat.dev.ieee);
       case 'latwake':
-        return this._latWakeStart(this._view.ieee);
+        return this._latWakeStart(this._lat.dev.ieee);
       case 'latwakecancel':
         return this._latWakeCancel();
 

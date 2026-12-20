@@ -36,7 +36,15 @@ from custom_components.z2m.latency import (
 )
 
 # Observations that are normal on their own: listed in `notes`, never in `flags`.
-NOTES = ("route_unstable", "path_varies", "far", "link_retries", "weak_signal", "dup_repeats")
+NOTES = (
+    "route_unstable",
+    "path_varies",
+    "far",
+    "behind_weak_relay",
+    "link_retries",
+    "weak_signal",
+    "dup_repeats",
+)
 
 INTEGRATION = Path(__file__).parent.parent / "custom_components" / "z2m"
 BASE = "zigbee2mqtt"
@@ -939,6 +947,11 @@ def test_a_device_with_nothing_in_the_window_still_answers(
         "topo": None,
         "dup": None,
         "route": None,
+        "base": None,
+        "link": None,
+        "uses": 0,
+        "behind": None,
+        "timeline": {"step": 3600, "t": [float(NOON + (i - 23) * 3600) for i in range(24)], "cells": "." * 24},
         "series": [],
         "rx_series": [],
     }
@@ -2348,3 +2361,339 @@ async def test_the_telemetry_setting_is_sent_to_the_extension_and_validated(
         assert refused["error"]["code"] == "invalid_format", bad
     assert engine.config["zs_telemetry"] is True
     assert engine.config["topo_interval"] == 300
+
+
+# ------------------------------------------------ timeline, comparison and own link
+
+
+def feed(engine: Z2MLatency, clock: Clock, windows: list[tuple[float, dict]], now: float | None = None) -> None:
+    """Deliver windows oldest first, then put the clock at `now` (default: just after the last)."""
+    for t1, devices in sorted(windows, key=lambda item: item[0]):
+        assert deliver(engine, clock, window(t1, devices))
+    if now is not None:
+        clock.now = now
+
+
+def direct(rssi: int | None = -60, lqi: int | None = 120, **kwargs) -> dict:
+    """A device heard directly, with the coordinator's own record of it."""
+    topo = topo_block(hops=1, kind=1, last_hop=None, **kwargs) | {"lqi": lqi}
+    if rssi is None:
+        del topo["rssi"]
+    else:
+        topo["rssi"] = rssi
+    return {"rx": rx_hops({1: 20}), "topo": topo}
+
+
+def behind(relay: str, **kwargs) -> dict:
+    """A device whose frames all come through `relay`."""
+    return {"rx": rx_hops({2: 20}, {relay: 20}), **kwargs}
+
+
+@pytest.mark.parametrize(
+    ("label", "entry", "char"),
+    [
+        ("nothing in it", {"topo": topo_block()}, "."),
+        ("answers, nothing wrong", {"rt": rt({1: 4}, 10.0)}, "o"),
+        ("only heard", {"rx": rx_hops({1: 2})}, "o"),
+        ("only a probe", {"rt": rt({}, 0.0, probes=1)}, "o"),
+        ("one in three failed", {"rt": rt({1: 2}, 10.0, fail=1)}, "x"),
+        ("two tries are too few", {"rt": rt({}, 0.0, fail=2)}, "o"),
+        ("one in thirty-one failed", {"rt": rt({1: 30}, 10.0, fail=1)}, "o"),
+        ("one in ten failed", {"rt": rt({1: 9}, 10.0, fail=1)}, "x"),
+        ("slow at the line over three answers", {"rt": rt({10: 3}, 500.0)}, "x"),
+        ("a millisecond under", {"rt": rt({10: 3}, 498.0)}, "o"),
+        ("slow but only two answers", {"rt": rt({10: 2}, 500.0)}, "o"),
+        ("tail over a second", {"rt": rt({2: 2, 14: 1}, 2000.0)}, "x"),
+        ("three reports lost in a hundred", {"rx": rx_seq(ok=97, gap=3, missed=3)}, "x"),
+        ("two lost is under the line", {"rx": rx_seq(ok=98, gap=2, missed=2)}, "o"),
+        ("lost but too few frames to believe", {"rx": rx_seq(ok=40, gap=3, missed=3)}, "o"),
+    ],
+)
+def test_a_timeline_cell_uses_the_flags_own_rules_on_that_cell_alone(
+    engine: Z2MLatency, clock: Clock, label: str, entry: dict, char: str
+) -> None:
+    feed(engine, clock, [(NOON + 600, {PLUG: entry})])
+    timeline = engine.report("24h", now=clock.now)["timeline"]
+    assert timeline["dev"][PLUG] == "." * 23 + char, label
+
+
+def test_the_24h_timeline_has_a_cell_per_hour_and_counts_devices_in_trouble(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    ok, bad = {"rt": rt({1: 4}, 10.0)}, {"rt": rt({1: 2}, 10.0, fail=2)}
+    feed(
+        engine,
+        clock,
+        [
+            (NOON - 2 * 3600 + 600, {PLUG: ok, RELAY: ok}),
+            (NOON - 3600 + 600, {PLUG: bad, RELAY: bad, LEAF: ok}),
+            (NOON + 600, {PLUG: ok}),
+        ],
+        now=NOON + 1200,
+    )
+    timeline = engine.report("24h", now=clock.now)["timeline"]
+
+    assert timeline["step"] == 3600
+    assert timeline["t"][0] == NOON - 23 * 3600 and timeline["t"][-1] == NOON
+    assert timeline["dev"][PLUG] == "." * 21 + "oxo"
+    assert timeline["dev"][RELAY] == "." * 21 + "ox."
+    assert timeline["dev"][LEAF] == "." * 22 + "o."
+    assert timeline["trouble"] == [0] * 22 + [2, 0]
+    assert {len(s) for s in timeline["dev"].values()} == {len(timeline["t"]), len(timeline["trouble"])}
+
+
+def test_the_1h_timeline_merges_the_minute_windows_in_fives(engine: Z2MLatency, clock: Clock) -> None:
+    # Each minute alone is fine (two tries); the five together are half failed.
+    one = {"rt": rt({1: 1}, 10.0, fail=1)}
+    feed(
+        engine,
+        clock,
+        [(NOON + 60 * k, {PLUG: one}) for k in range(5)] + [(NOON + 600, {PLUG: {"rt": rt({1: 4}, 10.0)}})],
+        now=NOON + 660,
+    )
+    timeline = engine.report("1h", now=clock.now)["timeline"]
+
+    assert timeline["step"] == 300
+    assert timeline["t"][-1] == NOON + 600 and len(timeline["t"]) == 12
+    assert timeline["dev"][PLUG] == "." * 9 + "x.o"
+    assert timeline["trouble"][9:] == [1, 0, 0]
+
+
+@pytest.mark.parametrize(("window", "cells", "step"), [("1h", 12, 300), ("24h", 24, 3600), ("7d", 7, 86400), ("14d", 14, 86400)])
+def test_every_timeline_string_is_as_long_as_its_axis_even_with_no_data(
+    engine: Z2MLatency, clock: Clock, window: str, cells: int, step: int
+) -> None:
+    feed(engine, clock, [(NOON - 86400 + 600, {PLUG: {"rt": rt({1: 4}, 10.0)}}), (NOON + 600, {RELAY: {"rt": rt({1: 4}, 10.0)}})])
+    timeline = engine.report(window, now=clock.now)["timeline"]
+
+    assert timeline["step"] == step
+    assert len(timeline["t"]) == len(timeline["trouble"]) == cells
+    assert all(b - a == step for a, b in zip(timeline["t"], timeline["t"][1:]))
+    assert timeline["dev"] and all(len(s) == cells for s in timeline["dev"].values())
+    assert set("".join(timeline["dev"].values())) <= set("o.x")
+
+
+def test_the_daily_timelines_have_a_cell_per_day(engine: Z2MLatency, clock: Clock) -> None:
+    bad = {"rt": rt({1: 2}, 10.0, fail=2)}
+    feed(engine, clock, [(NOON - 6 * 86400, {PLUG: bad}), (NOON - 3 * 86400, {PLUG: {"rt": rt({1: 4}, 10.0)}})], now=NOON + 600)
+    seven = engine.report("7d", now=clock.now)["timeline"]
+    fourteen = engine.report("14d", now=clock.now)["timeline"]
+
+    assert seven["dev"][PLUG] == "x..o..."
+    assert fourteen["dev"][PLUG] == "." * 7 + "x..o..."
+    assert seven["trouble"] == [1, 0, 0, 0, 0, 0, 0]
+
+
+def test_an_unsupported_report_has_no_timeline(engine: Z2MLatency, clock: Clock) -> None:
+    engine.set_installed(False, "not installed")
+    report = engine.report("24h", now=clock.now)
+    assert report["supported"] is False and report["timeline"] is None
+    assert engine.device_report(PLUG, "24h", now=clock.now)["timeline"] is None
+
+
+def test_the_device_report_carries_its_own_timeline_cells(engine: Z2MLatency, clock: Clock) -> None:
+    feed(engine, clock, [(NOON - 3600 + 600, {PLUG: {"rt": rt({1: 2}, 10.0, fail=2)}}), (NOON + 600, {PLUG: {"rt": rt({1: 4}, 10.0)}})])
+    view = engine.device_report(PLUG, "24h", now=clock.now)
+    fleet = engine.report("24h", now=clock.now)["timeline"]
+
+    assert view["timeline"]["cells"] == fleet["dev"][PLUG] == "." * 22 + "xo"
+    assert view["timeline"]["step"] == 3600 and view["timeline"]["t"] == fleet["t"]
+
+
+def test_each_device_is_compared_with_the_next_longer_window(engine: Z2MLatency, clock: Clock) -> None:
+    long_ago = {"rt": rt({2: 10}, 15.0), "rx": rx_seq(ok=100)}
+    now = {"rt": rt({2: 5}, 15.0, fail=5), "rx": rx_seq(ok=95, gap=5, missed=5)}
+    feed(engine, clock, [(NOON - 5 * 86400, {PLUG: long_ago}), (NOON + 600, {PLUG: now})])
+    for window_, base_window in (("1h", "24h"), ("24h", "7d"), ("7d", "14d")):
+        view = engine.report(window_, now=clock.now)["devices"][PLUG]
+        assert view["base"]["window"] == base_window
+    assert engine.report("14d", now=clock.now)["devices"][PLUG]["base"] is None
+
+    # The week holds both: 15 of 20 answered, a median of 12.5 ms, 5 of 205 reports lost.
+    assert engine.report("24h", now=clock.now)["devices"][PLUG]["base"] == {
+        "window": "7d", "lost_pct": 2.4, "p50": 12.5, "ok_pct": 75.0,
+    }
+    # An hour is compared with the day, which has only the new window.
+    assert engine.report("1h", now=clock.now)["devices"][PLUG]["base"] == {
+        "window": "24h", "lost_pct": 4.8, "p50": 12.5, "ok_pct": 50.0,
+    }
+    assert engine.device_report(PLUG, "24h", now=clock.now)["base"]["window"] == "7d"
+
+
+def test_a_device_with_nothing_in_the_longer_window_has_no_base(engine: Z2MLatency, clock: Clock) -> None:
+    feed(engine, clock, [(NOON + 600, {PLUG: {"topo": topo_block()}, RELAY: {"rt": rt({1: 4}, 10.0)}})])
+    devices = engine.report("1h", now=clock.now)["devices"]
+    assert devices[PLUG]["base"] is None
+    assert devices[RELAY]["base"] == {"window": "24h", "lost_pct": None, "p50": 7.5, "ok_pct": 100.0}
+
+
+@pytest.mark.parametrize(
+    ("rssi", "lqi", "bars", "weak"),
+    [
+        (-66, 120, 4, False),
+        (-67, 120, 3, False),
+        (-74, 120, 3, False),
+        (-75, 120, 2, False),
+        (-84, 120, 2, False),
+        (-85, 120, 1, True),
+        (None, 130, 4, False),
+        (None, 129, 3, False),
+        (None, 100, 3, False),
+        (None, 99, 2, False),
+        (None, 60, 2, False),
+        (None, 59, 1, False),
+        (None, 55, 1, False),
+        (None, 54, 1, True),
+    ],
+)
+def test_a_direct_device_has_bars_and_a_weak_line_from_the_coordinators_reading(
+    engine: Z2MLatency, clock: Clock, rssi: int | None, lqi: int, bars: int, weak: bool
+) -> None:
+    view = plug_view(engine, clock, direct(rssi, lqi))
+    assert view["link"] == {
+        "to": "coordinator", "rssi": rssi, "lqi": lqi, "bars": bars, "weak": weak, "retried_pct": None,
+        "source": "coordinator",
+    }
+    assert ("weak_signal" in view["notes"]) is weak
+    assert view["behind"] is None
+
+
+def test_retries_make_a_direct_link_weak_and_acknowledgements_stand_in_for_a_missing_table(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    view = plug_view(engine, clock, {"rx": rx_hops({1: 20}), "zs": zs_block(10, 3, rssi=(5, -70.0))})
+    assert view["link"] == {
+        "to": "coordinator", "rssi": -70.0, "lqi": None, "bars": 3, "weak": True, "retried_pct": 30.0,
+        "source": "coordinator",
+    }
+    assert view["notes"] == ["link_retries"]
+
+
+def test_a_device_with_no_reading_at_all_has_a_link_without_numbers_or_none(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    feed(engine, clock, [(NOON, {PLUG: {"rx": rx_hops({1: 5})}, RELAY: {"rt": rt({1: 4}, 10.0)}})])
+    devices = engine.report("24h", now=clock.now)["devices"]
+    assert devices[PLUG]["link"] == {
+        "to": "coordinator", "rssi": None, "lqi": None, "bars": None, "weak": False, "retried_pct": None,
+        "source": None,
+    }
+    assert devices[RELAY]["link"] is None
+
+
+def link_to(relay: str, lqi: int | None = None, bars: int | None = None, weak: bool = False) -> dict:
+    return {
+        "to": relay, "rssi": None, "lqi": lqi, "bars": bars, "weak": weak, "retried_pct": None,
+        "source": None if lqi is None else "scan",
+    }
+
+
+def test_behind_a_weak_relay_a_device_is_not_called_weak_itself(engine: Z2MLatency, clock: Clock) -> None:
+    # The coordinator's readings for PLUG and LEAF are about their last relay's link.
+    noisy = {"zs": zs_block(10, 4, rssi=(5, -92.0)), "topo": topo_block(rssi=-92, last_hop=RELAY) | {"lqi": 30}}
+    feed(
+        engine,
+        clock,
+        [(NOON, {RELAY: direct(-90, 40), PLUG: behind(RELAY, **noisy), LEAF: behind(RELAY, **noisy), SENSOR: {"rx": rx_hops({2: 20}, {FAR: 20})}, FAR: direct(-60, 120)})],
+    )
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    for ieee in (PLUG, LEAF):
+        assert devices[ieee]["notes"] == ["behind_weak_relay"], "no weak_signal or link_retries of its own"
+        assert devices[ieee]["behind"] == RELAY
+        assert devices[ieee]["link"] == link_to(RELAY)
+    assert devices[RELAY]["link"]["weak"] is True and devices[RELAY]["notes"] == ["weak_signal"]
+    assert devices[RELAY]["uses"] == 2 and devices[RELAY]["behind"] is None
+    # Behind a healthy relay: nothing to say.
+    assert devices[SENSOR]["notes"] == [] and devices[SENSOR]["behind"] is None
+    assert devices[FAR]["uses"] == 1
+
+
+def test_a_device_behind_a_relay_reads_its_own_link_from_the_cached_map(engine: Z2MLatency, clock: Clock) -> None:
+    feed(engine, clock, [(NOON, {RELAY: direct(-90, 40), PLUG: behind(RELAY), LEAF: behind(RELAY), SENSOR: behind(RELAY)})])
+    topology = {
+        "links": [
+            {"source": PLUG, "target": RELAY, "lqi": 40, "relationship": 1},  # the relay's table lists PLUG
+            {"source": RELAY, "target": LEAF, "lqi": 140, "relationship": 0},  # LEAF's table lists the relay
+            {"source": SENSOR, "target": RELAY, "lqi": None, "relationship": 1},  # never rated
+            {"source": PLUG, "target": FAR, "lqi": 250, "relationship": 3},  # someone else's neighbour
+        ]
+    }
+    devices = engine.report("24h", now=clock.now, topology=topology)["devices"]
+
+    assert devices[PLUG]["link"] == link_to(RELAY, 40, 1, True)
+    assert devices[PLUG]["behind"] == RELAY and "behind_weak_relay" in devices[PLUG]["notes"]
+    assert devices[LEAF]["link"] == link_to(RELAY, 140, 4)
+    assert devices[SENSOR]["link"] == link_to(RELAY)
+    assert engine.device_report(PLUG, "24h", now=clock.now, topology=topology)["link"] == link_to(RELAY, 40, 1, True)
+
+    for missing in (None, {"coordinator": None, "nodes": [], "links": []}):
+        again = engine.report("24h", now=clock.now, topology=missing)["devices"]
+        assert again[PLUG]["link"] == link_to(RELAY), "no cached map or no row: unknown, not zero"
+        assert again[PLUG]["behind"] == RELAY, "the relay's own link still says the relay is weak"
+
+
+def test_a_device_without_a_main_relay_has_no_link_and_a_relay_needs_half_the_frames(
+    engine: Z2MLatency, clock: Clock
+) -> None:
+    split = {"rx": rx_hops({2: 20}, {RELAY: 9, FAR: 11})}
+    edge = {"rx": rx_hops({2: 20}, {RELAY: 10, FAR: 10})}
+    vague = {"rx": rx_hops({2: 20}, {RELAY: 8, FAR: 7, PLUG: 5})}
+    feed(engine, clock, [(NOON, {RELAY: direct(-90, 40), FAR: direct(-90, 40), PLUG: split, LEAF: edge, SENSOR: vague})])
+    devices = engine.report("24h", now=clock.now)["devices"]
+
+    assert devices[PLUG]["link"]["to"] == FAR and devices[PLUG]["behind"] == FAR
+    assert devices[LEAF]["link"]["to"] == RELAY, "half of the frames is a main relay; a tie goes to the lower address"
+    assert devices[SENSOR]["link"] is None and devices[SENSOR]["behind"] is None, "no relay carries half"
+    # 9 of 20 is not enough for PLUG to use RELAY; LEAF hands half of its frames to each.
+    assert devices[RELAY]["uses"] == 1
+    assert devices[FAR]["uses"] == 2
+    assert devices[PLUG]["uses"] == 0
+
+
+async def test_the_cached_map_reaches_the_report_but_asking_never_scans(
+    hass: HomeAssistant, loaded: MockConfigEntry, hass_ws_client
+) -> None:
+    client = await hass_ws_client(hass)
+    coordinator = hass.data[DOMAIN][loaded.entry_id]
+    now = latency_of(hass, loaded)._time()
+    fire_window(hass, window(now - 5, {RELAY: direct(-90, 40), PLUG: behind(RELAY)}))
+    await settle()
+
+    before = (await ask(client, 1, {"type": "z2m/latency", "window": "1h"}))["result"]
+    assert before["devices"][PLUG]["link"] == link_to(RELAY)
+    assert coordinator.map is None and coordinator.map_scanning is False
+
+    coordinator.map = {"coordinator": COORD, "nodes": [], "links": [{"source": PLUG, "target": RELAY, "lqi": 100}]}
+    after = (await ask(client, 2, {"type": "z2m/latency", "window": "1h"}))["result"]
+    one = (await ask(client, 3, {"type": "z2m/latency/device", "device": PLUG, "window": "1h"}))["result"]
+
+    assert after["devices"][PLUG]["link"] == link_to(RELAY, 100, 3)
+    assert one["link"] == after["devices"][PLUG]["link"]
+    assert len(one["timeline"]["cells"]) == 12 and len(after["timeline"]["t"]) == 12
+    assert coordinator.map_scanning is False
+
+
+async def test_history_saved_before_these_fields_loads_and_reports_them_empty(
+    hass: HomeAssistant, hass_storage: dict, engine: Z2MLatency, clock: Clock
+) -> None:
+    feed(engine, clock, [(NOON, {PLUG: {"rt": rt({2: 3}, 15.0), "rx": rx_hops({1: 10})}})])
+    await engine.async_flush()
+    saved = hass_storage["z2m.latency"]["data"]
+    for tier in ("hourly", "daily"):
+        for bucket in saved[tier].values():
+            for key in ("wake", "zs", "topo", "dup"):
+                del bucket["dev"][PLUG][key]
+            for key in ("hops", "via", "seq", "assumed"):
+                bucket["dev"][PLUG]["rx"].pop(key, None)
+    old = Z2MLatency(hass, BASE, lambda: DEVICES)
+    old._time = clock
+    await old.async_load()
+    old.set_installed(True)
+
+    report = old.report("24h", now=clock.now)
+    view = report["devices"][PLUG]
+    assert report["timeline"]["dev"][PLUG] == "." * 23 + "o"
+    assert view["link"] is None and view["behind"] is None and view["uses"] == 0
+    assert view["base"] == {"window": "7d", "lost_pct": None, "p50": 12.5, "ok_pct": 100.0}
+    assert old.device_report(PLUG, "7d", now=clock.now)["timeline"]["cells"] == "." * 6 + "o"

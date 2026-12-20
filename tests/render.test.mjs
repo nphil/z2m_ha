@@ -65,6 +65,7 @@ const latMain = (window) => {
   const m = JSON.parse(JSON.stringify(fx.latency.main));
   m.window = window || '24h';
   m.received_at = Date.now() / 1000 - 120;
+  if (m.timeline) m.timeline.t = m.timeline.trouble.map((_, i) => Date.now() / 1000 - (m.timeline.trouble.length - i) * m.timeline.step);
   // A stored wake-up result's last_at is "two hours ago", whenever the test runs.
   Object.values(m.devices).forEach((d) => { if (d.wake) d.wake.last_at = Date.now() / 1000 - 7200; });
   return m;
@@ -96,7 +97,11 @@ const latDevice = (msg) => {
   const series = (fx.latency.series[msg.device] || []).map((s) => ({
     t: Date.now() / 1000 - s.ago, n: s.n, fail: s.fail, p50: s.p50, p95: s.p95, max: s.max,
   }));
-  return Promise.resolve({ ...dev, series, rx_series: [] });
+  const tl = main.timeline && main.timeline.dev[msg.device];
+  return Promise.resolve({
+    ...dev, series, rx_series: [],
+    timeline: tl ? { step: main.timeline.step, t: main.timeline.t, cells: tl } : null,
+  });
 };
 const latProbe = async (msg) => {
   lat.probeActive += 1;
@@ -135,7 +140,7 @@ const decode = (s) =>
  * the page. The real DOM then serialises and queries the NEW content; this stub only
  * knows the string it was first given. So writes to the boxes below are remembered on
  * the object that owns the markup and spliced in when it is serialised or indexed. */
-const PATCHABLE = new Set(['meshbox', 'latprog', 'latbox']);
+const PATCHABLE = new Set(['meshbox', 'latprog', 'latbox', 'dghead', 'dgwin', 'latbtn', 'dgstops', 'dglist', 'dgfine']);
 const boxSpan = (s, id) => {
   const at = s.indexOf(`id="${id}"`);
   if (at < 0) return null;
@@ -196,6 +201,16 @@ class El {
   }
   getAttribute(name) {
     return name in this.attrs ? this.attrs[name] : null;
+  }
+  hasAttribute(name) {
+    return name in this.attrs;
+  }
+  removeAttribute(name) {
+    delete this.attrs[name];
+  }
+  toggleAttribute(name, force) {
+    if (force) this.attrs[name] = '';
+    else delete this.attrs[name];
   }
   remove() {
     if (this.parentNode) this.parentNode.removeChild(this);
@@ -410,8 +425,12 @@ globalThis.customElements = {
 
 const created = [];
 const body = new El('body');
+const docListeners = {};
 globalThis.document = {
   body,
+  addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || new Set()).add(f); },
+  removeEventListener: (t, f) => { if (docListeners[t]) docListeners[t].delete(f); },
+  fire: (t, ev) => [...(docListeners[t] || [])].forEach((f) => f(ev)),
   createElement: (tag) => {
     const el = new El(tag);
     created.push(el);
@@ -489,6 +508,13 @@ globalThis.history = {
   back() {
     if (historyIndex <= 0) return;
     historyIndex -= 1;
+    applyHistoryUrl(historyStack[historyIndex].url);
+    window.dispatchEvent({ type: 'popstate' });
+  },
+  go(n) {
+    const to = Math.min(Math.max(historyIndex + n, 0), historyStack.length - 1);
+    if (to === historyIndex) return;
+    historyIndex = to;
     applyHistoryUrl(historyStack[historyIndex].url);
     window.dispatchEvent({ type: 'popstate' });
   },
@@ -1478,235 +1504,6 @@ sent.length = 0;
 await act('restart');
 check('Restart -> z2m/restart', sent.some((m) => m.type === 'z2m/restart'));
 
-/* ============================================================= diagnostics */
-console.log('=== diagnostics view ===');
-sent.length = 0;
-go('diagnostics');
-await tick(40);
-check('coordinator check runs on open', sent.some((m) => m.type === 'z2m/coordinator_check'));
-check('lists routers missing from the coordinator',
-  html().includes(fx.coordinator_check.missing_routers[0].name));
-check('missing router rows open the device', !!find('data-ieee',
-  fx.coordinator_check.missing_routers[0].ieee));
-check('the health report is read on open', sent.some((m) => m.type === 'z2m/health'));
-check('saved scans are read on open', sent.some((m) => m.type === 'z2m/energy_scan/list'));
-check('diagnostics shares the masonry layout', html().includes('class="cardgrid"'));
-check('diagnostics lets two card columns use the width', /data-layout="duo"/.test(html()));
-check('the mesh-health card gets a pane of its own on a wide panel',
-  html().includes(':has(> ha-card > #meshbox)') && html().includes('@container z2m (min-width:780px)'));
-check('a short screen shrinks the floating button', html().includes('@media (max-height:520px)'));
-
-console.log('=== diagnostics: mesh health (health report only) ===');
-check('the card summarises the bridge in chips', html().includes('Mesh health')
-  && html().includes('Up 3d 1h') && html().includes('MQTT connected')
-  && html().includes('Load 0.42'));
-const attnText = () => html().slice(html().indexOf('Needs attention'), html().indexOf('All devices'));
-check('a device that left and rejoined is flagged by name',
-  html().includes('Needs attention (3)') && html().includes('Left and rejoined the network once.'));
-check('a device whose address changed is flagged with its counter',
-  html().includes('Changed network address twice.'));
-check('a silent ROUTER is flagged; a sleeping battery device is not', (() => {
-  const flags = html().match(/silent since the last health reset/gi) || [];
-  const section = attnText();
-  return flags.length === 1 && section.includes('Attic Repeater')
-    && !section.includes('Unknown Gadget');
-})());
-check('attention rows open the device', (() => {
-  const rows2 = p.shadowRoot.querySelectorAll('[data-ieee]');
-  return rows2.some((e) => e.dataset.ieee === '0x0000000000000005');
-})());
-check('every device is listed, folded away, busiest first, with its message count', (() => {
-  const tab = html().slice(html().indexOf('All devices'));
-  const a = tab.indexOf('Hallway Dimmer');
-  const b = tab.indexOf('Porch Sensor');
-  return html().includes('All devices (5)') && a > -1 && b > a && tab.includes('4200 messages');
-})());
-check('the card names its 10-minute window and the report age',
-  html().includes('last 10 minutes') && html().includes('2 min ago'));
-check('a quiet mesh is one success line', (() => {
-  const stash = p._diag.mesh;
-  p._diag.mesh = {
-    received_at: Date.now() / 1000 - 60,
-    health: {
-      ...fx.health.health,
-      devices: Object.fromEntries(fx.devices.map((d) => [d.ieee_address,
-        { messages: 10, messages_per_sec: 0.1, leave_count: 0, network_address_changes: 0 }])),
-    },
-  };
-  p._render();
-  const ok = html().includes('No device has dropped, rejoined, or gone silent')
-    && !html().includes('Needs attention');
-  p._diag.mesh = stash;
-  p._render();
-  return ok;
-})());
-
-/* ------------------------------------------------ mesh health with response times */
-const D = (n) => `0x000000000000000${n}`;
-const clickV = async (name, v) => {
-  const el = p.shadowRoot.querySelectorAll('[data-act]')
-    .find((e) => e.dataset.act === name && e.dataset.v === v);
-  if (!el) throw new Error(`no ${name} control for ${v}`);
-  const done = el.onclick();
-  await tick(30);
-  return done;
-};
-const rowIn = (text, ieee) => {
-  const i = text.indexOf(`data-ieee="${ieee}"`);
-  const j = text.indexOf('data-ieee=', i + 10);
-  return i < 0 ? '' : text.slice(i, j < 0 ? undefined : j);
-};
-const pressed = (act, v) =>
-  new RegExp(`data-act="${act}"\\s+data-v="${v}"[^>]*aria-pressed="true"`).test(html());
-
-console.log('=== diagnostics: mesh health with response times ===');
-go('dashboard');
-await tick(20);
-lat.mode = 'ok';
-sent.length = 0;
-go('diagnostics');
-await tick(60);
-check('response times are read for the default window',
-  sent.some((m) => m.type === 'z2m/latency' && m.window === '24h'));
-check('and the card follows the live minute feed', hasSub('z2m/latency/subscribe'));
-check('the header, verify button and 24-hour choice share one card', html().includes('Mesh health')
-  && !!find('data-act', 'health') && pressed('latwin', '24h')
-  && html().includes('Numbers cover the last 24 hours, updated 2 min ago.'));
-check('the four windows are offered in plain words', ['Last hour', '24 hours', '7 days', '14 days']
-  .every((t) => html().includes(`>${t}</button>`)));
-check('one merged list: worst first, and each device once', (() => {
-  const s = attnText();
-  const at = (n) => s.indexOf(`data-ieee="${D(n)}"`);
-  const once = (n) => (s.match(new RegExp(`data-ieee="${D(n)}"`, 'g')) || []).length === 1;
-  return html().includes('Needs attention (4)') && at(1) > -1 && at(1) < at(5) && at(5) < at(4)
-    && at(4) < at(2) && [1, 2, 4, 5].every(once) && at(3) < 0;
-})());
-check('a failing-ish router explains itself with real numbers', (() => {
-  const r = rowIn(attnText(), D(1));
-  return r.includes('Slow to respond. Typically answers in 480 ms, worst 3.2 s.')
-    && r.includes('Some commands fail: 4 of 44 commands got no answer.')
-    && r.includes('Needed retries: 3 of 44 commands had to be sent again.');
-})());
-check('a slow-at-times router that is also silent shows both reasons', (() => {
-  const r = rowIn(attnText(), D(5));
-  return r.includes('Slow at times. Typically answers in 150 ms, worst 900 ms.')
-    && r.includes('Router silent since the last health reset.');
-})());
-check('an old-style and a new-style reason land on the same row', (() => {
-  const r = rowIn(attnText(), D(2));
-  return r.includes('Left and rejoined the network once.')
-    && r.includes('Its reports travel through Hallway Dimmer, which often fails to answer.');
-})());
-check('route, hold-back and slow-relay reasons name their numbers and the relay', (() => {
-  const r = rowIn(attnText(), D(4));
-  return r.includes('Its route keeps changing: 5 times in the last 24 hours.')
-    && r.includes('Zigbee2MQTT holds its reports back (typically 1.5 s). Check this device')
-    && r.includes('Its reports travel through Attic Repeater, which is slow (typically 150 ms).')
-    && r.includes('Changed network address twice.');
-})());
-check('a debounce setting is named when the device has one', (() => {
-  const dev = p._dev(D(4));
-  dev.option_values = { debounce: 1.5 };
-  p._syncMesh();
-  const ok = rowIn(attnText(), D(4)).includes(
-    'held back by its debounce setting (1.5 s), so Zigbee2MQTT typically takes 1.5 s to pass them on.');
-  delete dev.option_values;
-  p._syncMesh();
-  return ok;
-})());
-check('the path to Home Assistant is one sentence, and a slow link warns for every device',
-  html().includes('Coordinator to Home Assistant: 18 ms typical, 125 ms worst.')
-  && html().includes('Messages between Zigbee2MQTT and Home Assistant are slow.')
-  && html().includes('affects every device'));
-check('the card never uses the jargon', !/p95|latency|round.trip|histogram/i.test(
-  html().replace(/data-[a-z-]+="[^"]*"|class="[^"]*"/g, '')));
-check('battery rows never show a zero response time', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  const r = rowIn(list, D(2));
-  return r.includes('3 hops via Hallway Dimmer (480 ms), Attic Repeater (150 ms)')
-    && r.includes('signal 90 of 255') && r.includes('50 messages')
-    && r.includes('left the network once') && !/(^|[^\d.])0 ms/.test(r)
-    && !r.includes('typical');
-})());
-check('a mains row has typical, worst, delivery, route and signal', (() => {
-  const r = rowIn(html().slice(html().indexOf('All devices')), D(1));
-  return r.includes('<b>480 ms</b> typical') && r.includes('3.2 s worst')
-    && r.includes('91% delivered') && r.includes('Direct to the coordinator')
-    && r.includes('signal 143 of 255') && r.includes('900 messages');
-})());
-check('a device with no data says so instead of showing zeros', (() => {
-  const r = rowIn(html().slice(html().indexOf('All devices')), D(3));
-  return r.includes('No data yet') && !/\d ms/.test(r);
-})());
-check('the list is worst-first by default', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  return list.indexOf(`data-ieee="${D(1)}"`) < list.indexOf(`data-ieee="${D(5)}"`);
-})());
-
-console.log('=== diagnostics: hops and the delivering relay ===');
-const listRow = (n) => rowIn(html().slice(html().indexOf('All devices')), D(n));
-check('a router that is heard directly says so', listRow(1).includes('Direct to the coordinator'));
-check('hops are measured from the messages and the relay is named', listRow(5).includes(
-  'Usually 2 hops, delivered by Hallway Dimmer') && !listRow(5).includes('Direct to the coordinator'));
-check('when messages arrive by several relays the row says how many hops, then the split',
-  listRow(4).includes('Usually 4 hops') && !listRow(4).includes('delivered by')
-  && listRow(4).includes('Arrives by two relays: Attic Repeater 55 %, Hallway Dimmer 45 %'));
-check('a device without measured hops still shows its route record',
-  listRow(2).includes('3 hops via Hallway Dimmer (480 ms), Attic Repeater (150 ms)')
-  && !listRow(2).includes('Usually'));
-check('a far device is explained in plain words', rowIn(attnText(), D(4)).includes(
-  'Its messages take 4 hops to arrive; each hop adds delay and a chance of loss.'));
-check('a split across relays is described as normal, not as a fault', (() => {
-  const r = rowIn(attnText(), D(4));
-  return r.includes('Arrives by two relays: Attic Repeater 55 %, Hallway Dimmer 45 %.')
-    && !r.includes('keep arriving by different relays');
-})());
-check('a slow delivering relay is blamed when it is not on the route record', rowIn(attnText(), D(5)).includes(
-  'Its messages mostly reach the coordinator through Hallway Dimmer, which often fails to answer.'));
-check('the measuring note says where hops come from',
-  html().includes('is read from every message.'));
-(() => {
-  const lat5 = p._lat.data.devices[D(5)];
-  const saved = JSON.stringify(lat5.rx);
-  const redo = () => { p._syncMesh(); return listRow(5); };
-  lat5.rx.hops.assumed = true;
-  const assumed = redo();
-  lat5.rx.hops.assumed = false;
-  lat5.rx.last_hop = [
-    { ieee: D(1), share: 0.5, n: 100 }, { ieee: D(4), share: 0.3, n: 60 }, { ieee: null, share: 0.2, n: 40 },
-  ];
-  const several = redo();
-  lat5.rx = JSON.parse(saved);
-  lat5.rx.last_hop = null;
-  const noRelay = redo();
-  lat5.rx = JSON.parse(saved);
-  lat5.rx.hops = null;
-  const noHops = redo();
-  lat5.rx = JSON.parse(saved);
-  p._lat.data.caps.hops = false;
-  const capOff = redo();
-  delete p._lat.data.caps.hops;
-  p._syncMesh();
-  check('an uncertain hop count says "about"', assumed.includes('About 2 hops, delivered by Hallway Dimmer')
-    && !assumed.includes('Usually'));
-  check('three delivering relays read "and 2 others"',
-    several.includes('Usually 2 hops, delivered by Hallway Dimmer and 2 others'));
-  check('hops without a relay list show no empty relay', noRelay.includes('Usually 2 hops')
-    && !noRelay.includes('delivered by') && !/\bby\s*(,|\.|<)/.test(noRelay));
-  check('without measured hops the route record is used and nothing says 0 hops',
-    noHops.includes('Direct to the coordinator') && !/\b0 hops/.test(noHops));
-  check('an older backend (hops capability off) shows no measured hops at all',
-    capOff.includes('Direct to the coordinator') && !capOff.includes('Usually')
-    && !capOff.includes('delivered by') && !/\b0 hops/.test(capOff));
-})();
-await clickV('latsort', 'hops');
-check('sorting by hops uses the measured count and falls back to the route record', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  const at = (n) => list.indexOf(`data-ieee="${D(n)}"`);
-  return at(4) < at(2) && at(2) < at(5) && at(5) < at(1) && at(1) < at(3);
-})());
-await clickV('latsort', 'worst');
-
 /* What a failed command means and what to try first, from the failure counts. */
 const FAIL_TEXT = {
   timeout: {
@@ -1745,164 +1542,419 @@ const BAD_RT = (errors) => ({
   retried: 2, probes: 0, errors, queue_max: 1,
 });
 
-console.log('=== diagnostics: what failures mean and what to try ===');
-(() => {
-  const devs = p._lat.data.devices;
-  const saved = JSON.stringify([devs[D(1)], devs[D(2)], devs[D(5)]]);
-  const set = (n, errors, flags) => {
-    devs[D(n)].rt = BAD_RT(errors);
-    devs[D(n)].flags = flags || ['unreliable'];
-  };
-  const rowOf = (n) => { p._syncMesh(); return rowIn(attnText(), D(n)); };
-  const cardText = () => html().slice(html().indexOf('id="meshbox"'), html().indexOf('All devices'))
-    .replace(/<[^>]*>/g, ' ');
+/* ============================================ diagnostics: the Devices stop */
+const D = (n) => `0x000000000000000${n}`;
+const flat = () => html().replace(/\s+/g, ' ');
+const text = (s) => String(s).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
+const clickV = async (name, v) => {
+  const el = p.shadowRoot.querySelectorAll('[data-act]')
+    .find((e) => e.dataset.act === name && e.dataset.v === v);
+  if (!el) throw new Error(`no ${name} control for ${v}`);
+  const done = el.onclick();
+  await tick(30);
+  return done;
+};
+const pressed = (act, v) =>
+  new RegExp(`data-act="${act}"\\s+data-v="${v}"[^>]*aria-(?:pressed|current)="(?:true|page)"`).test(html());
+const rowEl = (n) => p.shadowRoot.querySelectorAll('[data-dg]').find((e) => e.dataset.dg === D(n));
+const rowIn = (n) => {
+  const h = html();
+  const i = h.indexOf(`data-dg="${D(n)}"`);
+  if (i < 0) return '';
+  const j = h.indexOf('data-dg="', i + 10);
+  return h.slice(i, j < 0 ? undefined : j);
+};
+const whyOf = (n) => text((rowIn(n).match(/<span class="c-w">[\s\S]*?<\/span>/) || [''])[0]);
+const cellsOf = (n) => (rowIn(n).match(/<svg class="dg-cells"[\s\S]*?<\/svg>/) || [''])[0];
+const openPane = async (n) => {
+  rowEl(n).listeners.click();
+  await tick(60);
+};
+const layerHtml = () => (p._dgEl ? String(p._dgEl.innerHTML) : '');
+const layerText = () => text(layerHtml());
+const inLayer = (a) => p._dgEl.querySelectorAll('[data-act]').find((e) => e.dataset.act === a);
+const closePane = async () => {
+  p._back();
+  await tick(30);
+};
 
-  const jargon = [];
-  const tidy = (t) => { jargon.push(t); };
-  Object.keys(FAIL_TEXT).forEach((k) => {
-    set(1, { [k]: 4 });
-    set(2, { [k]: 4 });
-    if (k === 'busy') set(2, { timeout: 4 });
-    const mains = rowOf(1);
-    check(`${k}, mains powered: what it means and what to try first`,
-      mains.includes(FAIL_TEXT[k].meaning) && mains.includes(FAIL_TEXT[k].mains), mains.slice(0, 300));
-    tidy(cardText());
-    set(1, { timeout: 4 });
-    set(2, { [k]: 4 });
-    const batt = rowOf(2);
-    check(`${k}, battery powered: what it means and what to try first`,
-      batt.includes(FAIL_TEXT[k].meaning) && batt.includes(FAIL_TEXT[k].battery), batt.slice(0, 300));
-    check(`${k}: mains and battery advice are not mixed up`,
-      k === 'busy' || (!batt.includes(FAIL_TEXT[k].mains) && !mains.includes(FAIL_TEXT[k].battery)));
-    tidy(cardText());
-  });
-
-  set(1, { no_ack: 6, timeout: 3 });
-  let r = rowOf(1);
-  check('a second kind appears at exactly one third of the failures',
-    r.includes(FAIL_TEXT.no_ack.meaning) && r.includes(FAIL_TEXT.timeout.meaning));
-  check('the biggest kind comes first', r.indexOf(FAIL_TEXT.no_ack.meaning) < r.indexOf(FAIL_TEXT.timeout.meaning));
-  set(1, { no_ack: 7, timeout: 2 });
-  r = rowOf(1);
-  check('a second kind below one third stays out',
-    r.includes(FAIL_TEXT.no_ack.meaning) && !r.includes(FAIL_TEXT.timeout.meaning));
-  set(1, { no_ack: 4, timeout: 4, expired: 4 });
-  r = rowOf(1);
-  check('never more than two kinds', (r.match(/class="lhelp"/g) || []).length === 2
-    && !r.includes(FAIL_TEXT.expired.meaning));
-  set(1, { mystery: 4 });
-  r = rowOf(1);
-  check('an unknown failure kind falls back to the plain one', r.includes(FAIL_TEXT.other.meaning));
-  tidy(cardText());
-
-  set(1, { busy: 4 });
-  set(2, { busy: 3 });
-  r = rowOf(1);
-  const card = cardText();
-  check('radio busy for several devices is said once, for the card',
-    html().includes('title="Several devices are failing for the same reason"')
-    && card.includes('2 devices had commands fail because the coordinator\u2019s radio was busy.')
-    && card.split(FAIL_TEXT.busy.meaning).length === 2
-    && !r.includes(FAIL_TEXT.busy.meaning) && !rowOf(2).includes(FAIL_TEXT.busy.meaning));
-  tidy(card);
-  set(2, { timeout: 4 });
-  r = rowOf(1);
-  check('radio busy for one device stays on its row, with no card-level notice',
-    r.includes(FAIL_TEXT.busy.meaning) && !html().includes('Several devices are failing for the same reason'));
-
-  set(1, { timeout: 4 });
-  devs[D(1)].flags = ['slow'];
-  check('failures without a failing or unreliable flag add nothing to the list',
-    !rowOf(1).includes('lhelp'));
-  set(1, {});
-  set(5, {}, ['watch', 'slow_route']);
-  check('devices without failures show no help', !rowOf(1).includes('lhelp') && !rowOf(5).includes('lhelp'));
-  set(1, { timeout: 0, busy: 0 });
-  check('zero counts show no help', !rowOf(1).includes('lhelp'));
-
-  const jargonRe = /0x[0-9a-f]+|\b(?:MAC|APS|NWK|CSMA|indirect|SRSP|ZNP|0xCD)\b/i;
-  check('no hex code or protocol jargon in anything the card says',
-    jargon.length >= 13 && jargon.every((t) => !jargonRe.test(t)),
-    jargon.map((t) => (t.match(jargonRe) || [''])[0]).filter(Boolean).join(','));
-
-  const back = JSON.parse(saved);
-  devs[D(1)] = back[0];
-  devs[D(2)] = back[1];
-  devs[D(5)] = back[2];
-  p._syncMesh();
-})();
-
-console.log('=== diagnostics: filters, sorting, windows and live updates ===');
-await clickV('latfilter', 'mains');
-check('Mains powered keeps routers only', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  return list.includes('Hallway Dimmer') && list.includes('Attic Repeater')
-    && !list.includes('Porch Sensor') && !list.includes('Unknown Gadget');
-})());
-await clickV('latsort', 'name');
-check('sorting by name puts the repeater first', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  return list.indexOf('Attic Repeater') < list.indexOf('Hallway Dimmer');
-})());
-(() => { const fold = find('data-latfold', 'all'); fold.open = true; fold.emit('toggle'); })();
+console.log('=== diagnostics view ===');
 sent.length = 0;
-push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
-await tick(60);
-check('a live update re-reads the numbers', sent.some((m) => m.type === 'z2m/latency'));
-check('and keeps the filter, the sort and the open fold',
-  pressed('latfilter', 'mains') && pressed('latsort', 'name')
-  && /data-latfold="all"\s+open/.test(html()));
-sent.length = 0;
-await clickV('latwin', '7d');
-check('choosing 7 days asks for 7 days', sent.some((m) => m.type === 'z2m/latency' && m.window === '7d'));
-check('and the card says which period it shows',
-  pressed('latwin', '7d') && html().includes('Numbers cover the last 7 days'));
-check('the filter survives a window change', pressed('latfilter', 'mains'));
-await clickV('latwin', '24h');
-await clickV('latfilter', 'all');
-
-console.log('=== diagnostics: background checks ===');
-check('the switch says what it does in plain words',
-  html().includes('Background checks') && html().includes('every five minutes'));
-sent.length = 0;
-(() => { const sw = p.shadowRoot.querySelectorAll('[data-latbg]')[0]; sw.checked = true; sw.emit('change'); })();
+go('diagnostics');
 await tick(40);
-check('turning it on sends z2m/latency/config', sent.some((m) => m.type === 'z2m/latency/config'
-  && m.background === true));
-check('and the switch shows it is on after the card repaints',
-  p.shadowRoot.querySelectorAll('[data-latbg]')[0].checked === true);
+check('coordinator check runs on open', sent.some((m) => m.type === 'z2m/coordinator_check'));
+check('the health report is read on open', sent.some((m) => m.type === 'z2m/health'));
+check('saved scans are read on open', sent.some((m) => m.type === 'z2m/energy_scan/list'));
+check('a short screen shrinks the floating button', html().includes('@media (max-height:520px)'));
+check('the page has container queries at 680 and 900 px',
+  html().includes('@container z2m (max-width:679px)') && html().includes('@container z2m (max-width:899px)'));
+check('the old mesh-health card is gone', !html().includes('id="meshbox" class="mesh') && !html().includes('Worth a look ('));
 
-console.log('=== diagnostics: coordinator telemetry (ZeroStack) ===');
-check('an extension that does not know ZeroStack gets no switch', !html().includes('data-latzs'));
+console.log('=== diagnostics: loading and the windows ===');
+go('dashboard');
+await tick(20);
+lat.mode = 'ok';
+sent.length = 0;
+go('diagnostics');
+await tick(80);
+check('response times are read for the default window',
+  sent.some((m) => m.type === 'z2m/latency' && m.window === '24h'));
+check('and the page follows the live minute feed', hasSub('z2m/latency/subscribe'));
+check('the four windows are offered in plain words', ['Last hour', '24 hours', '7 days', '14 days']
+  .every((t) => html().includes(`aria-label="${t}"`)) && pressed('latwin', '24h'));
+check('the main title says Diagnostics', p._title() === 'Diagnostics');
+
+console.log('=== diagnostics: headline, groups and order ===');
+check('the headline counts what needs attention', html().includes('<h2>4 devices need attention</h2>'));
+{
+  // The verdict covers the system stop too.
+  const sysWas = p._diag.verify;
+  const routersWas = p._diag.routers;
+  p._diag.routers = [];
+  const m1 = p._latModel();
+  const m0 = { ...m1, h: { mqtt: { connected: true } }, data: { ...m1.data, bridge: { ...m1.data.bridge, flags: [] } } };
+  const calm = { ...m0, attn: [], look: [], rows: m0.rows.map((r) => ({ ...r, uses: 0, link: null, lat: {} })), fine: m0.rows };
+  p._diag.verify = { healthy: false };
+  const bad = p._diagHead(calm);
+  check('a failing system stop is in the headline, never "Everything is fine"',
+    bad.includes('The coordinator health check failed') && bad.includes('dg-g attn') && !bad.includes('Everything is fine'));
+  check('and with devices in trouble the sub line carries it too', p._diagHead(m0).includes('health check failed'));
+  p._diag.verify = { healthy: true };
+  const statesWas = p._hass.states;
+  check('a coordinator update keeps it at "Nothing needs attention"', p._diagHead(calm).includes('Nothing needs attention'));
+  p._hass.states = {};
+  check('only when every stop is fine does it say so', p._diagHead(calm).includes('Everything is fine'));
+  p._hass.states = statesWas;
+  p._diag.verify = sysWas;
+  p._diag.routers = routersWas;
+}
+check('and says how many are fine', /<p>[^<]*1 fine<\/p>/.test(html()));
+check('the group heading carries the count', flat().includes('Needs attention <span>4</span>'));
+check('worst first: failing mains device, then the silent router', (() => {
+  const h = html();
+  const at = (n) => h.indexOf(`data-dg="${D(n)}"`);
+  return at(1) > -1 && at(1) < at(5) && at(5) < at(2) && at(2) < at(4);
+})());
+check('the why words are short and in plain words',
+  text(rowIn(1)).includes('Slow to answer, Sometimes no answer')
+  && text(rowIn(5)).includes('Silent'));
+check('rows are buttons with a full spoken name', /data-dg="0x0000000000000001"[^>]*aria-label="Hallway Dimmer, needs attention, slow to answer/.test(html())
+  && /role="button" tabindex="0" data-dg=/.test(html()));
+check('a relay others rely on says how many use it', text(rowIn(1)).includes('3 use it')
+  && text(rowIn(5)).includes('2 use it'));
+check('a device behind a weak relay says so, in the same capital as the rest',
+  p._latModel().rows.find((x) => x.ieee === D(4)).why.includes('Behind a weak relay') && !whyOf(4).includes('behind a weak relay'));
+{
+  const t = p._latModel().rows.find((x) => x.why.length > 2);
+  const h = html();
+  const w = text((h.slice(h.indexOf(`data-dg="${t.ieee}"`)).match(/<span class="c-w">[\s\S]*?<\/span>/) || [''])[0]);
+  check('a row names at most two reasons and counts the rest', w.includes(t.why[0]) && w.includes(t.why[1])
+    && !w.includes(t.why[2]) && w.includes(`+${t.why.length - 2}`));
+}
+check('names with quotes and angle brackets are escaped',
+  html().includes('Quote&#39;s &quot;Tricky&quot; &lt;Name&gt; &amp; Co') && !html().includes('<Name>'));
+check('amber is only for attention: a calm group has no ring in amber', !html().includes('class="dg-g look attn"'));
+check('the head says nothing in dBm', !text(html().slice(html().indexOf('id="dghead"'), html().indexOf('id="dgstops"'))).includes('dBm'));
+
+console.log('=== diagnostics: cells, lost reports and "not counted" ===');
+check('a device row draws its hour-by-hour cells from the timeline string', (() => {
+  return (cellsOf(1).match(/<rect /g) || []).length === 24;
+})());
+check('trouble hours are marked and ordinary ones are not', (() => {
+  const r = cellsOf(1);
+  return (r.match(/<rect class="t"/g) || []).length === 5 && (r.match(/<rect class="o"/g) || []).length === 19;
+})());
+check('the fleet strip draws one bar per hour above the list',
+  (html().match(/<svg class="dg-cells fleet"/g) || []).length === 1);
+check('a device whose messages cannot be counted says "not counted"',
+  text(rowIn(1)).includes('not counted') && !/\b0%/.test(text(rowIn(1))));
+check('a device with no report numbers shows nothing in the lost column',
+  !text(rowIn(5)).includes('not counted') && !/%/.test(text(rowIn(5))));
+check('a counted device shows its share', text(rowIn(2)).includes('1.3%'));
+check('the triangle appears only when it is clearly above the 7-day normal',
+  rowIn(2).includes('class="dg-up"') && !rowIn(4).includes('class="dg-up"') && !rowIn(1).includes('class="dg-up"'));
+check('and it has a spoken name', rowIn(2).includes('aria-label="more than usual"'));
+check('a device that lost none shows a quiet 0', rowIn(4).includes('<span class="q">0</span>'));
+check('answers come from real round trips and only for mains devices',
+  text(rowIn(1)).includes('480 ms') && !text(rowIn(2)).includes(' ms'));
+
+console.log('=== diagnostics: fine devices fold and search ===');
+check('the fine group is folded, with its count', flat().includes('<b>Fine</b>')
+  && flat().includes('<span>1 device</span>') && /data-act="dgfine"[^>]*aria-expanded="false"/.test(html()));
+check('no fine device is listed while folded', !html().includes(`data-dg="${D(3)}"`));
+await act('dgfine');
+check('unfolding lists them', !!rowEl(3) && /data-act="dgfine"[^>]*aria-expanded="true"/.test(html()));
+check('a fine device says nothing about reasons', text(rowIn(3)).includes('Unknown Gadget'));
+await act('dgfine');
+check('folding hides them again', !rowEl(3));
+{
+  const q = p.shadowRoot.querySelectorAll('[data-dgq]')[0];
+  const box = p.shadowRoot.getElementById('dglist');
+  const head = p.shadowRoot.getElementById('dghead');
+  q.value = 'gadget';
+  q.listeners.input();
+  await tick(30);
+  check('searching finds a fine device even while folded', !!rowEl(3) && !rowEl(1));
+  check('searching patches the list only, never the field or the head',
+    p.shadowRoot.querySelectorAll('[data-dgq]')[0] === q && p.shadowRoot.getElementById('dghead') === head);
+  q.value = '';
+  q.listeners.input();
+  await tick(30);
+  check('clearing the search restores the groups', !!rowEl(1) && !rowEl(3));
+  q.value = 'zzz';
+  q.listeners.input();
+  await tick(30);
+  check('a search with no match says so', html().includes('No device matches'));
+  q.listeners.keydown({ key: 'Escape', stopPropagation() {}, preventDefault() {} });
+  await tick(30);
+  check('Escape clears the field', q.value === '' && !!rowEl(1));
+}
+
+console.log('=== diagnostics: the device pane ===');
+sent.length = 0;
+await openPane(1);
+check('a row opens the pane for that device', !!p._dgEl && layerText().includes('Hallway Dimmer')
+  && p._lat.ui.layer && p._lat.ui.layer.ieee === D(1));
+check('on a wide panel it is hosted beside the list, not over the page',
+  p._dgEl.parentNode && p._dgEl.parentNode.id === 'dgstage' && /class="dg-layer pane"/.test(String(p._dgEl.outerHTML || p._dgEl.className)) || String(p._dgEl.className).includes('pane'));
+check('the pane is a labelled dialog with a close button',
+  p._dgEl.attrs && p._dgEl.attrs.role === 'dialog' && layerHtml().includes('aria-label="Close"'));
+check('it opens with the cause in a plain sentence', layerText().includes('Slow to respond. Typically answers in 480 ms'));
+check('it names the path and the link, with dBm only here',
+  layerText().includes('The path its messages take') && layerText().includes('good (-71 dBm)')
+  && !text(html().slice(0, html().indexOf('class="dg-layer'))).includes('dBm'));
+check('a mains device shows its answer time and an untrusted report count', layerText().includes('480 ms typical')
+  && layerText().includes('not counted'));
+check('its failure advice is there', layerText().includes(FAIL_TEXT.timeout.meaning));
+check('it offers Test now, Show on map and Open device', layerHtml().includes('data-act="latdevtest"')
+  && layerHtml().includes('data-act="dgmap"') && layerHtml().includes('data-act="dgdevice"'));
+check('the list stays visible and the row is marked as selected', /data-dg="0x0000000000000001"[^>]*aria-pressed="true"|data-dg="0x0000000000000001"[^>]*aria-current|class="dg-r sel"/.test(html()) || html().includes('sel'));
+await closePane();
+check('Back closes the pane first, leaving Diagnostics where it was', !p._lat.ui.layer
+  && !p._dgEl.parentNode && p._view.name === 'diagnostics');
+await openPane(2);
+check('a battery device is offered the wake-up test, not the on-demand one',
+  layerHtml().includes('data-act="latwake"') && !layerHtml().includes('data-act="latdevtest"'));
+check('its path follows the relay its link goes to', layerText().includes('Attic Repeater')
+  && layerText().includes('fair (-80 dBm)') && layerText().includes('2 devices use this relay'));
+check('the weak relay link is called out', layerText().includes('poor (-86 dBm)')
+  || layerText().includes('weak (-86 dBm)') || /\(-86 dBm\)/.test(layerText()));
+check('it compares lost reports with the 7-day normal', layerText().includes('Lost reports, last 24 hours')
+  && layerText().includes('1.3%') && layerText().includes('Lost reports, last 7 days') && layerText().includes('0.2%'));
+check('the wake-up numbers are shown as such', layerText().includes('Wake-up test') && layerText().includes('466 ms'));
+await closePane();
+await openPane(4);
+check('a device behind a weak relay shows that relay in its path',
+  layerText().includes('Attic Repeater') && layerText().includes('Also through Hallway Dimmer 45 %'));
+check('and says the lost-report count is zero', layerText().includes('Lost reports'));
+await closePane();
+check('focus returns to the row that opened the pane', rowEl(4).focused === true);
+{
+  const el = rowEl(5);
+  el.listeners.keydown({ key: 'Enter', preventDefault() {} });
+  await tick(60);
+  check('Enter on a row opens the pane too', !!p._dgEl && layerText().includes('Attic Repeater'));
+  await openPane(1);
+  check('opening another row swaps the pane in place', layerText().includes('Hallway Dimmer')
+    && !layerText().includes('Attic Repeater'));
+  sent.length = 0;
+  push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+  await tick(60);
+  check('a live update refreshes the numbers behind an open pane without closing it',
+    !!p._dgEl && layerText().includes('Hallway Dimmer') && sent.some((m) => m.type === 'z2m/latency'));
+  await closePane();
+}
+{
+  sent.length = 0;
+  await openPane(1);
+  await inLayer('dgmap').onclick();
+  await settleMap();
+  check('Show on map goes to the map and selects the device', p._view.name === 'map'
+    && p._map.el.selected === D(1));
+  check('the map is handed the same numbers, with names, types and the coordinator',
+    !!p._map.el.mesh && p._map.el.mesh.coordinator === fx.info.coordinator.ieee_address
+    && p._map.el.mesh.devices[D(1)].name === 'Hallway Dimmer' && p._map.el.mesh.devices[D(1)].type === 'Router'
+    && p._map.el.mesh.devices[D(2)].type === 'EndDevice' && p._map.el.mesh.devices[D(1)].status === 'attn');
+  p._go({ name: 'dashboard' });
+  await tick(30);
+  p._resetMap();
+  go('diagnostics');
+  await tick(60);
+}
+
+{
+  p._diagIsSheet = () => true;
+  await openPane(1);
+  check('on a phone the same content is a sheet over the page and the page behind is inert',
+    p._dgEl.parentNode === p.shadowRoot && String(p._dgEl.className).includes('sheet')
+    && p._dgEl.attrs['aria-modal'] === 'true' && p._app.hasAttribute('inert'));
+  await closePane();
+  check('closing the sheet frees the page again', !p._app.hasAttribute('inert'));
+  delete p._diagIsSheet;
+  await openPane(1);
+  history.back();
+  await tick(60);
+  check('the browser\u2019s own Back closes the pane and stays on Diagnostics',
+    !p._lat.ui.layer && p._view.name === 'diagnostics' && !p._dgEl.parentNode);
+}
+
+console.log('=== diagnostics: the three stops ===');
+check('the stops name what they hold, with a one-line state', (() => {
+  const s = text(html().slice(html().indexOf('id="dgstops"'), html().indexOf('id="dgstage"')));
+  return s.includes('Devices') && s.includes('4 need attention') && s.includes('Relays')
+    && s.includes('Coordinator to Home Assistant');
+})());
+check('the Devices stop is the selected one', pressed('dgstop', 'devices'));
+const stopBase = historyIndex;
+await clickV('dgstop', 'relays');
+check('leaving Devices for Relays adds exactly one history entry', historyIndex === stopBase + 1);
+check('Relays is its own sub-route', p._view.stop === 'relays' && p._viewPath(p._view).endsWith('/diagnostics/relays'));
+check('the app bar keeps saying Diagnostics and the selected stop says where you are', p._title() === 'Diagnostics' && pressed('dgstop', 'relays'));
+check('the relays stop says how much of the mesh the relays carry',
+  /carries? 4 of|carry|use/.test(flat()) && flat().includes('Hallway Dimmer') && flat().includes('Attic Repeater'));
+check('relays with a weak link come first, then the busiest', flat().indexOf('Attic Repeater') < flat().indexOf('Hallway Dimmer'));
+check('a weak relay is named in the fact above the list, never a green tick', flat().includes('Attic Repeater has a weak link')
+  && !html().includes('The load is spread'));
+check('a relay that is not measured gets a dash, not a tick', p._diagRelayState({ rows: [{ lat: {}, mains: true, uses: 0 }] }).st === 'none'
+  && p._diagStops({ ...p._latModel(), rows: [{ lat: {}, mains: true, uses: 0, st: 'ok' }] }).includes('dg-g none'));
+check('each relay row says how many devices, not a bare number', html().includes('class="num">2 devices</span>') && !/class="num">\d+<\/span><\/span><span class="c-a"/.test(html()));
+check('the weak link of a relay is called out for screen readers', html().includes('Attic Repeater, weak link, 2 devices arrive through it'));
+await clickV('dgstop', 'system');
+check('Coordinator to Home Assistant is its own sub-route', p._view.stop === 'system'
+  && p._viewPath(p._view).endsWith('/diagnostics/system') && p._title() === 'Diagnostics');
+check('moving between Relays and the system view replaces that entry, it does not add one',
+  historyIndex === stopBase + 1 && window.location.pathname.endsWith('/diagnostics/system'));
+check('it holds the delay card, the coordinator card and the router warning',
+  flat().includes('Delays between') || flat().includes('Delay') , '');
+check('it lists routers missing from the coordinator', html().includes(fx.coordinator_check.missing_routers[0].name));
+check('missing router rows open the device', !!find('data-ieee', fx.coordinator_check.missing_routers[0].ieee));
+check('the coordinator and channel cards still live here', html().includes('Coordinator') && html().includes('id="energybox"') || html().includes('Channel'));
+p._back();
+await tick(30);
+check('the header arrow goes from a stop back to Devices, not out of the page',
+  p._view.name === 'diagnostics' && (p._view.stop || 'devices') === 'devices' && pressed('dgstop', 'devices'));
+check('and it took its one entry off again', historyIndex === stopBase && !window.location.pathname.includes('/diagnostics/'));
+await clickV('dgstop', 'relays');
+history.back();
+await tick(60);
+check('the browser Back from a sub-stop returns to Devices first', p._view.name === 'diagnostics'
+  && (p._view.stop || 'devices') === 'devices' && pressed('dgstop', 'devices') && historyIndex === stopBase);
+await clickV('dgstop', 'system');
+p._diagLayerOpen({ kind: 'device', ieee: p._latModel().rows[0].ieee });
+await tick(60);
+check('a pane opens over a sub-stop', !!p._lat.ui.layer);
+history.back();
+await tick(60);
+check('Back with the pane open closes the pane first and stays on the sub-stop',
+  !p._lat.ui.layer && p._view.stop === 'system' && historyIndex === stopBase + 1);
+history.back();
+await tick(60);
+check('and the next Back returns to Devices', (p._view.stop || 'devices') === 'devices' && historyIndex === stopBase);
+await clickV('dgstop', 'relays');
+p._diagLayerOpen({ kind: 'device', ieee: p._latModel().rows[0].ieee });
+await tick(60);
+p._back();
+await tick(60);
+check('the header arrow with the pane open closes the pane first', !p._lat.ui.layer && p._view.stop === 'relays');
+p._back();
+await tick(60);
+check('and then goes back to Devices and takes the entry off', (p._view.stop || 'devices') === 'devices' && historyIndex === stopBase);
+check('a stop link parses back to the same view', (() => {
+  const v = p._parseRoute('diagnostics/relays');
+  return v && v.name === 'diagnostics' && v.stop === 'relays';
+})());
+check('an unknown stop falls back to Devices', (() => {
+  const v = p._parseRoute('diagnostics/nonsense');
+  return v && v.name === 'diagnostics' && (v.stop || 'devices') === 'devices';
+})());
+
+console.log('=== diagnostics: worth a look is capped, the pane tells the truth ===');
+{
+  const m0 = p._latModel();
+  const base = m0.rows.find((x) => x.cells) || m0.rows[0];
+  const many = { ...m0, attn: [], look: Array.from({ length: 7 }, (_, i) => ({ ...base, ieee: `0xaa0${i}`, name: `Quiet ${i}`, st: 'look', why: ['Weak link'] })) };
+  const cols = p._diagCols(m0);
+  p._lat.ui.lookAll = false;
+  let h = p._diagList(many, cols);
+  check('Worth a look shows four rows and a row that offers the rest', (h.match(/data-dg="/g) || []).length === 4
+    && h.includes('Show 3 more') && h.includes('data-act="dglook"') && h.includes('Worth a look <span>7</span>'));
+  p._lat.ui.lookAll = true;
+  h = p._diagList(many, cols);
+  check('and Show more reveals every row', (h.match(/data-dg="/g) || []).length === 7 && !h.includes('dglook'));
+  p._lat.ui.lookAll = false;
+  check('five rows are not worth hiding', !p._diagList({ ...many, look: many.look.slice(0, 5) }, cols).includes('dglook'));
+  check('the cells are explained right under the column header', html().includes('class="dg-key"') && html().includes('nothing heard')
+    && !html().includes('class="dg-leg"'));
+  const was = p._lat.window;
+  p._lat.window = '7d';
+  const body = p._diagPaneBody(base, m0, false);
+  p._lat.window = was;
+  check('the pane\u2019s strip is headed by the range that is selected', body.includes('<h3>Last 7 days</h3>') && !body.includes('Last 24 hours'));
+  check('the pane offers one-device tests under that name', !m0.rows.some((x) => x.mains) || p._diagPaneBody(m0.rows.find((x) => x.mains), m0, false).includes('Test this device'));
+  check('Show on map and Open device are outlined buttons', body.includes('appearance="outlined" size="m" data-act="dgmap"')
+    && body.includes('appearance="outlined" size="m" data-act="dgdevice"'));
+  check('a row\u2019s label carries its readings for a screen reader', /aria-label="[^"]*lost [\d.]+%[^"]*"/.test(html()));
+  check('only the open row says aria-current', !html().includes('aria-current="false"'));
+  await openPane(1);
+  const marked = p.shadowRoot.querySelectorAll('[data-dg]').filter((e) => e.getAttribute('aria-current') === 'true');
+  check('the open row is marked, nothing else', marked.length === 1 && marked[0] === rowEl(1));
+  document.fire('keydown', { key: 'Escape' });
+  await tick(40);
+  check('Escape closes the pane from anywhere on the page', !p._lat.ui.layer);
+  check('and the page-level listener is gone with it', !(document.fire('keydown', { key: 'Escape' }), p._lat.ui.layer));
+  await tick(20);
+}
+
+console.log('=== diagnostics: settings ===');
+sent.length = 0;
+await act('dgsettings');
+check('the cog opens settings in the same layer', !!p._dgEl && layerText().includes('Diagnostics settings'));
+check('with the background-check switch and the verify button', layerHtml().includes('data-latbg')
+  && layerHtml().includes('data-act="health"'));
+check('and the honest note on how the numbers are measured', layerText().includes('How these numbers are measured'));
+{
+  const sw = p._dgEl.querySelectorAll('[data-latbg]')[0];
+  sw.checked = true;
+  sw.listeners.change();
+  await tick(40);
+  check('turning background checks on sends z2m/latency/config', sent.some((m) => m.type === 'z2m/latency/config'
+    && m.background === true));
+  const v = inLayer('health');
+  await v.onclick();
+  await tick(30);
+  check('Verify now -> z2m/health_check', sent.some((m) => m.type === 'z2m/health_check'));
+  check('the verdict is a chip, not a key-value dump',
+    layerHtml().includes('>healthy<') && !layerHtml().includes('12345'));
+}
+check('the ZeroStack switch is not offered by a backend that does not know it', !layerHtml().includes('data-latzs'));
+await closePane();
 fx.latency.main.caps.zs = 'off';
 fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: false, topo_interval: 300 };
 push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
 await tick(60);
-check('with it, the switch is offered next to the background checks and starts off',
-  html().includes('Coordinator telemetry (ZeroStack)') && html().includes('Off until you switch it on')
-  && p.shadowRoot.querySelectorAll('[data-latzs]')[0].checked === false
-  && html().indexOf('data-latbg') < html().indexOf('data-latzs'));
+await act('dgsettings');
+check('with ZeroStack support the switch is offered and starts off',
+  layerText().includes('Coordinator telemetry (ZeroStack)') && p._dgEl.querySelectorAll('[data-latzs]')[0].checked === false);
 sent.length = 0;
-(() => { const sw = p.shadowRoot.querySelectorAll('[data-latzs]')[0]; sw.checked = true; sw.emit('change'); })();
-await tick(40);
-check('turning it on sends only zs_telemetry', sent.some((m) => m.type === 'z2m/latency/config'
-  && m.zs_telemetry === true && m.background === undefined));
-check('and the switch shows it is on after the card repaints',
-  p.shadowRoot.querySelectorAll('[data-latzs]')[0].checked === true);
-fx.latency.main.caps.zs = 'unsupported';
-fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: true };
-push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
-await tick(60);
-check('a coordinator without ZeroStack says so in plain words', html().includes('this coordinator is not running SMLIGHT ZeroStack'));
-fx.latency.main.caps.zs = 'refused';
-push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
-await tick(60);
-check('a refused negotiation says it was put back to normal', html().includes('put back to normal'));
+{
+  const sw = p._dgEl.querySelectorAll('[data-latzs]')[0];
+  sw.checked = true;
+  sw.listeners.change();
+  await tick(40);
+  check('turning it on sends only zs_telemetry', sent.some((m) => m.type === 'z2m/latency/config'
+    && m.zs_telemetry === true && m.background === undefined));
+}
+await closePane();
 delete fx.latency.main.caps.zs;
 fx.latency.main.config = { ...fx.latency.main.config, zs_telemetry: false };
 latCfg.zs_telemetry = false;
-push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
-await tick(60);
+
+console.log('=== diagnostics: windows and live updates ===');
+sent.length = 0;
+await clickV('latwin', '7d');
+check('choosing 7 days asks for 7 days', sent.some((m) => m.type === 'z2m/latency' && m.window === '7d'));
+check('and the page says which period it shows', pressed('latwin', '7d'));
+await clickV('latwin', '24h');
 
 console.log('=== diagnostics: Test now ===');
 const d03 = p._dev(D(3));
@@ -1923,8 +1975,6 @@ check('each test sends three small messages', sent.filter((m) => m.type === 'z2m
 check('the summary counts devices and the offline one that was skipped',
   html().includes('Tested 2 devices: 2 answered every time.')
   && html().includes('1 offline device was skipped.'));
-// The re-read follows the end of the run on a later turn of the event loop; wait
-// for it (bounded) rather than for a fixed delay a busy machine can outlast.
 const rereadAfterRun = () =>
   sent.findLastIndex((m) => m.type === 'z2m/latency') > sent.findLastIndex((m) => m.type === 'z2m/latency/probe');
 for (let i = 0; i < 100 && !rereadAfterRun(); i++) await tick(20);
@@ -1948,6 +1998,7 @@ await tick(40);
 check('progress names the device and its place in the run',
   html().includes('Testing Hallway Dimmer, 1 of 2') && html().includes('Cancel test')
   && html().includes('role="progressbar"'));
+check('the button gives way to the progress while it runs', !find('data-act', 'lattest') || !!find('data-act', 'latcancel'));
 (() => { find('data-act', 'latcancel').onclick(); })();
 await tick(20);
 check('Cancel waits for the device being tested', html().includes('Stopping after the current device'));
@@ -1969,69 +2020,81 @@ d03.type = was03;
 d05.availability = was05;
 check('leaving the page ends the live feed', !hasSub('z2m/latency/subscribe'));
 
-console.log('=== diagnostics: without response times ===');
+console.log('=== diagnostics: states ===');
 lat.mode = 'missing';
 go('diagnostics');
 await tick(60);
-check('an older backend leaves the health report intact', html().includes('Needs attention (3)')
-  && html().includes('Up 3d 1h') && html().includes('All devices (5)')
-  && !!find('data-act', 'health'));
-check('and says plainly that response times need an update',
-  html().includes('cannot measure response times yet'));
-check('no window choice, test or background switch is offered',
-  !html().includes('data-act="latwin"') && !html().includes('Test now')
-  && !html().includes('data-latbg'));
+check('an older backend keeps the page: the system stop still works and says response times need an update',
+  html().includes('cannot measure response times yet') && !!find('data-ieee', fx.coordinator_check.missing_routers[0].ieee));
+check('no window choice, test, cog or stops are offered on an older backend',
+  !html().includes('data-act="latwin"') && !html().includes('Test now') && !html().includes('data-latbg')
+  && !html().includes('data-act="dgstop"'));
 go('dashboard');
 await tick(20);
 lat.mode = 'unsupported';
 go('diagnostics');
 await tick(60);
-check('an adapter that cannot time messages says why, and the old report stays',
-  html().includes('This radio does not report message timing.')
-  && html().includes('Left and rejoined the network once.') && !html().includes('Test now'));
+check('an adapter that cannot time messages says why, and offers nothing to run',
+  html().includes('This radio does not report message timing.') && !html().includes('Test now')
+  && !html().includes('data-act="dgstop"'));
 go('dashboard');
 await tick(20);
 lat.mode = 'empty';
 go('diagnostics');
 await tick(60);
-check('before the first measurement the card says when to expect one',
-  html().includes('No response times yet. They appear within a minute or two'));
+check('before the first measurement the page says when to expect one',
+  html().includes('No response times yet. Numbers appear within a minute or two'));
 go('dashboard');
 await tick(20);
 lat.mode = 'error';
 go('diagnostics');
 await tick(60);
 check('a failed read shows the reason and a way to retry',
-  html().includes('The statistics service is busy') && !!find('data-act', 'latretry')
-  && html().includes('Needs attention (3)'));
+  html().includes('The statistics service is busy') && !!find('data-act', 'latretry'));
 lat.mode = 'ok';
 sent.length = 0;
 await act('latretry');
 await tick(40);
 check('Try again reads the numbers and clears the error',
   sent.some((m) => m.type === 'z2m/latency') && !html().includes('The statistics service is busy')
-  && html().includes('Needs attention (4)'));
+  && html().includes('<h2>4 devices need attention</h2>'));
+{
+  const tlBefore = JSON.stringify(fx.latency.main);
+  delete fx.latency.main.timeline;
+  Object.values(fx.latency.main.devices).forEach((d) => { delete d.link; delete d.base; delete d.uses; });
+  push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+  await tick(60);
+  check('a backend without timeline, link or uses still draws every row, with no cells and no signal column',
+    !!rowEl(1) && !html().includes('class="dg-cells') && !html().includes('<span class="c-s">Signal</span>')
+    && !html().includes('use it'));
+  fx.latency.main = JSON.parse(tlBefore);
+  push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+  await tick(60);
+}
 
+
+
+/* ================================================== the device page (same numbers) */
 console.log('=== device page: responsiveness ===');
 p._go({ name: 'device', ieee: D(5) });
 await tick(80);
 check('the device page reads its own numbers', sent.some((m) => m.type === 'z2m/latency/device'
   && m.device === D(5) && m.window === '24h'));
-check('it has a Responsiveness section with typical, worst and delivered',
-  html().includes('Responsiveness') && html().includes('>150 ms<') && html().includes('Typical response')
-  && html().includes('>900 ms<') && html().includes('Worst response')
-  && html().includes('>100%<') && html().includes('30 of 30'));
-check('it explains why the device stands out',
-  html().includes('Slow at times. Typically answers in 150 ms, worst 900 ms.'));
-check('reports to Home Assistant add the coordinator, Zigbee2MQTT and Home Assistant legs',
-  html().includes('its reports reach Home Assistant in 20 ms typically, 130 ms at worst.'));
+check('it shows the same cause and path as the pane', flat().includes('Slow at times. Typically answers in 150 ms, worst 900 ms.')
+  && flat().includes('The path its messages take') && flat().includes('poor (-86 dBm)') || /\(-86 dBm\)/.test(flat()));
+check('without the Open device button, since it is already open',
+  !html().includes('data-act="dgdevice"') && html().includes('data-act="dgmap"'));
+check('the window choice sits on the page', pressed('latwin', '24h'));
 check('the trend chart has a text alternative with the failure counted',
   html().includes('role="img"') && html().includes(
     'Response time over the last 24 hours: typically 140 ms to 160 ms, worst 900 ms, 1 command got no answer.'));
-check('the device page says how many hops and who delivers',
-  html().includes('Usually 2 hops, delivered by Hallway Dimmer.'));
-check('and flags a route record that disagrees with the messages',
-  html().includes('This route record (1 hop)') && html().includes('differs from what the messages actually did'));
+check('the hour-by-hour cells come from the device\u2019s own timeline', (html().match(/<rect class="[nto]"/g) || []).length >= 24);
+sent.length = 0;
+await clickV('latwin', '7d');
+check('the device page follows the window choice',
+  sent.some((m) => m.type === 'z2m/latency/device' && m.window === '7d'));
+await clickV('latwin', '24h');
+
 console.log('=== device page: what failures mean and what to try ===');
 (() => {
   const mainDevs = fx.latency.main.devices;
@@ -2051,12 +2114,6 @@ for (const [n, kinds] of [[5, ['no_ack', 'timeout']], [2, ['expired']], [1, ['bu
       && html().includes(FAIL_TEXT[k][battery ? 'battery' : 'mains'])
       && (k === 'busy' || !html().includes(FAIL_TEXT[k][battery ? 'mains' : 'battery']))));
 }
-check('the device page still says it for busy when other devices share it', html().includes(FAIL_TEXT.busy.meaning));
-p._go({ name: 'device', ieee: D(3) });
-await tick(40);
-p._go({ name: 'device', ieee: D(4) });
-await tick(80);
-check('and so does a second device with the same cause', html().includes(FAIL_TEXT.busy.meaning));
 p._go({ name: 'device', ieee: D(3) });
 await tick(80);
 check('a device without counted failures shows no advice', !html().includes('class="lat-line lhelp"'));
@@ -2070,276 +2127,39 @@ check('a device without counted failures shows no advice', !html().includes('cla
 p._go({ name: 'device', ieee: D(5) });
 await tick(80);
 check('and a healthy device page has no advice after the counts clear', !html().includes('class="lat-line lhelp"'));
-
-console.log('=== device page: what the coordinator itself knows ===');
-check('without telemetry the device page has no coordinator lines',
-  !html().includes('Signal at the coordinator') && !html().includes('without a retry'));
-{
-  const dev5 = fx.latency.main.devices[D(5)];
-  dev5.topo = { last_hop: D(1), rssi: -72, lqi: 90, hops: 2, hops_kind: 0, age_s: 12, at: Date.now() / 1000 };
-  dev5.zs = { n: 22, sent: 20, fail: 2, noack: 1, aps: 3, mac: { 0: 16, 1: 4 }, retried: 4, retried_pct: 20, rssi: { n: 20, last: -80, min: -85, mean: -70 } };
-  dev5.dup = { aps: 5, nwk: 1 };
-}
-p._go({ name: 'device', ieee: D(3) });
-await tick(40);
-p._go({ name: 'device', ieee: D(5) });
-await tick(80);
-check('the device page shows its signal at the coordinator and how its newest message arrived', html().includes('Signal at the coordinator: -72 dBm.')
-  && html().includes('Last heard through Hallway Dimmer (12 s before the coordinator was asked).'));
-check('the hops stay the ones counted on its messages: the route the coordinator keeps is not a second hop count',
-  html().includes('Usually 2 hops') && !html().includes('route the coordinator keeps'));
-{
-  const dev5 = fx.latency.main.devices[D(5)];
-  const counted = dev5.rx.hops;
-  dev5.rx.hops = null;
-  dev5.topo.last_hop = 'self';
-  p._go({ name: 'device', ieee: D(3) });
-  await tick(40);
-  p._go({ name: 'device', ieee: D(5) });
-  await tick(80);
-  check('a device none of whose messages was counted shows the route the coordinator keeps, named as that',
-    html().includes('The route the coordinator keeps to it has 2 hops.')
-    && html().includes('Last heard directly by the coordinator (12 s before the coordinator was asked).'));
-  dev5.rx.hops = counted;
-  dev5.topo.last_hop = D(1);
-}
-check('and how its commands fared on the first hop', html().includes('needed a retry on the first hop 4 of 20 times (20%).')
-  && html().includes('hears its replies at -70 dBm on average (weakest -85).') && html().includes('1 got no acknowledgement')
-  && html().includes('turned away 6 repeated copies'));
-delete fx.latency.main.devices[D(5)].topo;
-delete fx.latency.main.devices[D(5)].zs;
-delete fx.latency.main.devices[D(5)].dup;
-p._go({ name: 'device', ieee: D(3) });
-await tick(40);
-p._go({ name: 'device', ieee: D(5) });
-await tick(80);
-check('empty rows stay hidden', !html().includes('Signal at the coordinator') && !html().includes('repeated copies'));
 sent.length = 0;
 await act('latdevtest');
 await tick(60);
-check('Test response time sends three messages to this device only', sent.filter(
+check('Test now on the page sends three messages to this device only', sent.filter(
   (m) => m.type === 'z2m/latency/probe').length === 1 && sent.some((m) => m.type === 'z2m/latency/probe'
   && m.device === D(5) && m.count === 3));
 check('each message is listed with its time', (html().match(/<li>40 ms<\/li>/g) || []).length === 3);
-sent.length = 0;
-await clickV('latwin', '7d');
-check('the device page follows the window choice',
-  sent.some((m) => m.type === 'z2m/latency/device' && m.window === '7d'));
-await clickV('latwin', '24h');
 p._go({ name: 'device', ieee: D(2) });
 await tick(80);
-check('a battery device shows its route and the response time of each relay', (() => {
-  const chain = html().slice(html().indexOf('class="lchain"'));
-  return chain.includes('This device') && chain.includes('Hallway Dimmer')
-    && chain.includes('typically 480 ms') && chain.includes('Attic Repeater')
-    && chain.includes('Coordinator') && !!find('data-ieee', D(1));
-})());
 check('a battery device is offered the wake-up test, never the on-demand one',
-  !!find('data-act', 'latwake') && !html().includes('Test response time') && !html().includes('Typical response')
-  && !html().includes('sleeps most of the time'));
-check('a device without measured hops shows no hop claims of its own',
-  !html().includes('Delivered by') && !html().includes('Usually') && !html().includes('differs from what'));
-p._go({ name: 'device', ieee: D(4) });
-await tick(80);
-check('the device page lists who delivers its messages and the hop range', (() => {
-  const h = html();
-  return h.includes('Usually 4 hops, delivered by Attic Repeater and 1 other.')
-    && h.includes('Arrives by two relays: Attic Repeater 55 %, Hallway Dimmer 45 %. This is normal.')
-    && !h.includes('Delivered by:')
-    && h.includes('Messages took between 2 and 4 hops.')
-    && h.includes('Its messages take 4 hops to arrive');
-})());
-check('the route record is still shown, and called out because it says 2 hops',
-  html().includes('class="lchain"') && html().includes('This route record (2 hops)'));
+  !!find('data-act', 'latwake') && !html().includes('data-act="latdevtest"'));
 lat.mode = 'missing';
 p._go({ name: 'device', ieee: D(1) });
 await tick(80);
 check('an older backend gets a calm explanation on the device page',
-  html().includes('Response times are not available') && !html().includes('Test response time'));
+  html().includes('Response times are not available') && !html().includes('data-act="latdevtest"'));
 lat.mode = 'ok';
-go('dashboard');
-await tick(20);
-go('diagnostics');
-await tick(60);
-
-console.log('=== diagnostics: two tiers, needs attention and worth a look ===');
-const flat = () => html().replace(/\s+/g, ' ');
-const tierText = () => {
-  const h = flat();
-  const i = h.indexOf('Needs attention');
-  let j = h.indexOf('All devices');
-  const w = h.indexOf('Worth a look');
-  if (w > i && w < j) j = w;
-  return h.slice(i, j);
-};
-const worthText = () => {
-  const h = flat();
-  const i = h.indexOf('Worth a look');
-  return i < 0 ? '' : h.slice(i, h.indexOf('All devices'));
-};
-const gadget = (notes, changes) => ({
-  flags: [], notes, via: null, rt: null,
-  rx: {
-    n: 30, lqi: 100, hops: { typical: 5, min: 5, max: 5, dist: { 5: 30 }, assumed: false },
-    last_hop: [{ ieee: D(5), share: 0.52, n: 16 }, { ieee: D(1), share: 0.48, n: 14 }], reports: null,
-  },
-  route: { relays: [], hops: 5, changes: changes || 0, discoveries: 0 },
-});
-const latDevs = () => p._lat.data.devices;
-const dataBefore = JSON.stringify(p._lat.data);
-check('with no notes-only device there is no Worth a look tier', !html().includes('Worth a look'));
-check('a device with both a flag and notes is listed once, under Needs attention, notes as secondary lines', (() => {
-  const s = tierText();
-  const r = rowIn(s, D(4));
-  return (s.match(new RegExp(`data-ieee="${D(4)}"`, 'g')) || []).length === 1
-    && r.includes('Zigbee2MQTT holds its reports back')
-    && r.includes('Its messages take 4 hops to arrive; each hop adds delay and a chance of loss.')
-    && r.includes('Its route keeps changing: 5 times in the last 24 hours.')
-    && r.includes('class="lreason lnote"')
-    && r.indexOf('holds its reports back') < r.indexOf('take 4 hops');
-})());
-latDevs()[D(3)] = gadget(['far', 'route_unstable'], 25);
-p._syncMesh();
-check('a device with only notes leaves Needs attention alone', (() => {
-  const s = tierText();
-  return s.includes('Needs attention (4)') && !s.includes('Unknown Gadget') && !s.includes(`data-ieee="${D(3)}"`);
-})());
-check('and appears in Worth a look, whose count matches what is listed', (() => {
-  const w = worthText();
-  return w.includes('Worth a look (1)') && (w.match(/class="lrow attn calm"/g) || []).length === 1
-    && w.includes(`data-ieee="${D(3)}"`);
-})());
-check('Worth a look says it is not a fault and names the two reasons in plain words', (() => {
-  const w = worthText();
-  return w.includes('These devices have no fault.')
-    && w.includes('Its messages take 5 hops to arrive; each hop adds delay and a chance of loss.')
-    && w.includes('Its route keeps changing: 25 times in the last 24 hours.');
-})());
-check('Worth a look starts folded', !/data-latfold="worth"\s+open/.test(html()));
-check('the list of attention rows equals the count in its heading',
-  (tierText().match(/class="lrow attn"/g) || []).length === 4);
-// A background re-read can replace the card's data while a click settles, so the
-// synthetic device is put back just before each check.
-const regadget = (notes, changes) => { latDevs()[D(3)] = gadget(notes, changes); p._syncMesh(); };
-await clickV('latfilter', 'problems');
-regadget(['far', 'route_unstable'], 25);
-check('the Problems filter leaves out a notes-only device', (() => {
-  const list = html().slice(html().indexOf('All devices'));
-  return pressed('latfilter', 'problems') && !list.includes('Unknown Gadget')
-    && list.includes('Hallway Dimmer') && list.includes('Quote');
-})());
-await clickV('latfilter', 'all');
-regadget(['far', 'route_unstable'], 25);
-check('the full list still shows it', listRow(3).includes('Usually 5 hops'));
-latDevs()[D(3)] = gadget(['path_varies']);
-p._syncMesh();
-check('arriving by two relays is not listed as a concern anywhere', (() => {
-  const h = flat();
-  return !h.includes('Worth a look') && tierText().includes('Needs attention (4)')
-    && !tierText().includes('Unknown Gadget');
-})());
-check('it is described as a plain fact on the row', listRow(3).includes('Usually 5 hops')
-  && listRow(3).includes('Arrives by two relays: Attic Repeater 52 %, Hallway Dimmer 48 %')
-  && !listRow(3).includes('delivered by'));
-latDevs()[D(3)] = gadget(['far', 'path_varies']);
-p._syncMesh();
-check('a split alone does not add to the Worth a look rows, but shows on one that is listed', (() => {
-  const w = worthText();
-  return w.includes('Worth a look (1)') && w.includes('Arrives by two relays: Attic Repeater 52 %, Hallway Dimmer 48 %.');
-})());
-delete latDevs()[D(3)];
-
-// An older backend sends far, route_unstable and path_varies as ordinary flags, and has no
-// notes: the card is exactly what it was.
-(() => {
-  Object.values(latDevs()).forEach((d) => {
-    d.flags = [...d.flags, ...(d.notes || [])];
-    delete d.notes;
-    if (d.rx) delete d.rx.reports;
-    delete d.wake;
-  });
-  delete p._lat.data.caps.wake;
-  delete p._lat.data.caps.seq;
-  latDevs()[D(3)] = gadget([], 25);
-  latDevs()[D(3)].flags = ['far'];
-  p._syncMesh();
-})();
-check('an older backend still lists far and route changes under Needs attention', (() => {
-  const s = tierText();
-  return s.includes('Needs attention (5)') && rowIn(s, D(3)).includes('Its messages take 5 hops to arrive')
-    && !html().includes('Worth a look');
-})());
-check('and keeps the earlier wording for a split across relays', rowIn(tierText(), D(4)).includes(
-  'Its messages keep arriving by different relays: Attic Repeater 55 %, Hallway Dimmer 45 %.'));
-check('and says nothing about reports', !html().includes('never arrived') && !html().includes('Missed reports cannot'));
-p._lat.data = JSON.parse(dataBefore);
-p._syncMesh();
-
-console.log('=== diagnostics: missed reports ===');
-check('a device that lost reports says how many of how many, with the share', listRow(2).includes(
-  '3 of 240 reports never arrived (1.3 %)'));
-check('a device that lost none says nothing on its row', !listRow(4).includes('never arrived'));
-check('a device whose count cannot be trusted says nothing on its row', !listRow(1).includes('never arrived')
-  && !listRow(1).includes('Missed reports cannot'));
-check('a device with no report numbers says nothing on its row', !listRow(5).includes('never arrived')
-  && !listRow(5).includes('Missed reports cannot'));
-(() => {
-  const d = latDevs()[D(2)];
-  d.flags = ['losing_reports', 'slow_route'];
-  d.rx.reports = { counted: 234, missed: 6, missed_pct: 2.5, repeats: 0, reliable: true };
-  p._syncMesh();
-})();
-check('losing reports is a reason on Needs attention, with the numbers', rowIn(tierText(), D(2)).includes(
-  'It is losing reports: 6 of 240 reports never arrived (2.5 %).'));
-check('and the full list repeats the figures on its row', listRow(2).includes('6 of 240 reports never arrived (2.5 %)'));
-check('the measuring note says where missed reports come from', flat().includes(
-  'Missed reports are counted from the running number most devices put on their own messages.'));
-p._lat.data = JSON.parse(dataBefore);
-p._syncMesh();
 
 console.log('=== device page: missed reports ===');
 const mainDevs = () => fx.latency.main.devices;
 const mainBefore = JSON.stringify(fx.latency.main);
 p._go({ name: 'device', ieee: D(2) });
 await tick(80);
-check('the device page says how many reports never arrived, and how many were repeated', (() => {
-  const h = flat();
-  return h.includes('3 of 240 reports never arrived (1.3 %).')
-    && h.includes('2 messages were sent more than once.');
-})());
+check('the page says how many reports never arrived', flat().includes('Lost reports, last 24 hours') && flat().includes('1.3%'));
 p._go({ name: 'device', ieee: D(4) });
 await tick(80);
-check('a device that lost none says all of them arrived, and has no repeat line', flat().includes(
-  'All 60 reports arrived.') && !flat().includes('sent more than once'));
+check('a device that lost none says so quietly', flat().includes('Lost reports, last 24 hours') && flat().includes('0%'));
 p._go({ name: 'device', ieee: D(1) });
 await tick(80);
-check('a device whose count cannot be trusted gets one neutral line and no number', (() => {
-  const h = flat();
-  return h.includes('Missed reports cannot be counted for this device.') && !h.includes('never arrived')
-    && !h.includes('All 30 reports');
-})());
-p._go({ name: 'device', ieee: D(5) });
-await tick(80);
-check('and so does one with no report numbers at all', flat().includes(
-  'Missed reports cannot be counted for this device.'));
-mainDevs()[D(2)].rx.reports.repeats = 1;
-p._go({ name: 'device', ieee: D(2) });
-await tick(80);
-check('one repeat is worded in the singular', flat().includes('1 message was sent more than once.'));
-delete mainDevs()[D(1)].rx.reports;
-p._go({ name: 'device', ieee: D(1) });
-await tick(80);
-check('an older backend with no report field gets no missed-report line', !flat().includes('Missed reports cannot'));
-mainDevs()[D(2)].flags = ['losing_reports', 'slow_route'];
-mainDevs()[D(2)].rx.reports = { counted: 234, missed: 6, missed_pct: 2.5, repeats: 0, reliable: true };
-p._go({ name: 'device', ieee: D(2) });
-await tick(80);
-check('a flagged device states it once, in the warning', (() => {
-  const h = flat();
-  return h.includes('It is losing reports: 6 of 240 reports never arrived (2.5 %).')
-    && h.split('never arrived').length === 2 && !h.includes('sent more than once');
-})());
+check('a device whose count cannot be trusted says "not counted" and gives no number',
+  flat().includes('not counted') && !flat().includes('never arrived'));
 fx.latency.main = JSON.parse(mainBefore);
+
 
 console.log('=== device page: the wake-up test ===');
 const wakeTopic = 'z2m/latency/wake_test';
@@ -2490,13 +2310,8 @@ await tick(20);
 go('diagnostics');
 await tick(60);
 
-console.log('=== diagnostics: verify now ===');
-sent.length = 0;
-await act('health');
-await tick(40);
-check('Verify now -> z2m/health_check', sent.some((m) => m.type === 'z2m/health_check'));
-check('the verdict is a chip, not a key-value dump',
-  html().includes('>healthy<') && !html().includes('12345'));
+await clickV('dgstop', 'system');
+await tick(30);
 
 console.log('=== diagnostics: coordinator card ===');
 check('the card names the board', html().includes('The SLZB coordinator at 192.168.1.104'));

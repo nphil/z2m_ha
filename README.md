@@ -67,6 +67,13 @@ device can join anywhere again).
 **Network** — coordinator type and firmware, channel, PAN ID, extended PAN ID, log
 level. The network key is deliberately never shown.
 
+**Diagnostics** — one screen that answers *is everything fine, which device
+misbehaves and why, where are the weak spots, did it get worse*. A headline says how
+many devices need attention; under it three stops, **Devices**, **Relays** and
+**Coordinator to Home Assistant**, are the navigation (`/z2m/diagnostics`,
+`/z2m/diagnostics/relays`, `/z2m/diagnostics/system`). Details are under *Response
+times* below.
+
 **Map** — a force-directed view of the mesh. Opening it draws **every device at
 once**, from the retained device list, and then fills in the links device by device
 as each router answers, rather than showing a wait message and a blank canvas. Drag
@@ -114,6 +121,21 @@ whose loss would strand other devices, with a count of how many. That last one i
 question worth asking of a mesh — a weak link with a spare route beside it is not a
 problem, and a strong link that everything depends on is.
 
+**Measured paths on the map** — the map also draws what the devices' own messages
+show. For a device whose messages take two hops, a solid line runs from it to the
+relay that handed them over last, its width following the share of messages that took
+that way (a second way with at least 20 % is a thinner line). For three or more hops
+only the last relay is known, so that line is drawn lighter and labelled *arrives
+through*. These measured paths replace the dotted inferred line and override the
+parent an older scan reported. Devices that need attention or are worth a look carry a
+mark, a link is coloured by its live reading when there is one (the scan's otherwise),
+and a relay is drawn larger the more devices it carries. The device card shows signal
+bars, *Answers in* and a lost-reports bar (full at 10 %, the same scale as
+Diagnostics), and its *Open in Diagnostics* button opens that device there. Weak links use
+the theme's error colour. On a phone the legend is behind a *Key* button. Before any
+scan exists the map is drawn from the device list and the measured paths, so it is
+useful at once; the scan then adds the neighbour links.
+
 **Map as a dashboard card** — the same element is registered as a Lovelace card, so
 it can go on any dashboard. It appears in the card picker as *Zigbee map*, or by YAML:
 
@@ -141,18 +163,60 @@ empty) and turns them into percentiles and plain-language flags. It needs
 `z2m/latency` answers `supported: false` with the reason (a probe fails with the same
 reason), instead of showing stale or empty numbers as if they were real.
 
-**Where it shows.** *Diagnostics → Mesh health* is one card for all of it. *Needs
-attention* lists only devices with a real problem (a flag, or one of Zigbee2MQTT's own
-health reasons: left and rejoined, changed address, a silent router), each with the
-numbers, what the failure means and what to try first. *Worth a look*, collapsed by
-default, lists devices without a fault whose messages take four or more hops, whose
-route changes very often, or (with coordinator telemetry on) whose link is weak or needs
-retries. Messages arriving by two relays are stated as a fact, not a
-concern. *All devices* is the comparable list (filter and sort), *Test now* checks
-every mains-powered device one at a time, and switches turn the background check
-off and the opt-in coordinator telemetry on. A device's own page has a *Responsiveness* section with the trend, the route,
-missed reports, *Test response time* for mains devices and *Test when it next
-reports* (the wake-up test) for battery devices.
+**Where it shows.** *Diagnostics* opens on a headline that reflects all three stops
+below: *N devices need attention*; or, when only the system has a problem, that problem in
+words (*MQTT is disconnected*, *2 routers missing from the coordinator*, ...); or
+*Nothing needs attention* when something is only worth a look; and *Everything is fine*
+only when every stop is fine. The counts of the rest sit under it. The
+period (1 h, 24 h, 7 d, 14 d), *Test now* (checks every mains-powered device one at a
+time) and the settings cog sit beside it. Under the headline are three stops that
+are also the navigation, each with a glyph (tick, *worth a look*, *needs attention*)
+and a line saying why. A stop that cannot be measured yet shows a dash and *Not
+measured yet*, never a tick:
+
+- **Devices** — a table with one row per device that needs attention or is worth a look,
+  worst first. *Needs attention* means a real problem: a flag, or one of Zigbee2MQTT's
+  own health reasons (left and rejoined, changed address, a silent router). *Worth a
+  look* means no fault, but a device whose messages take four or more hops, whose route
+  changes very often, or that has a weak link of its own (a device behind a weak relay
+  is listed only if it has a problem of its own). Messages arriving by two relays are
+  stated as a fact, not a concern. A row says *why* in two or three words (*Not answering*, *Loses
+  reports*, *Weak link*, *Behind a weak relay*, *Route keeps changing*, ...; a relay
+  others arrive through also shows *N use it*), then one cell per hour (per day on
+  7 d and 14 d, per 5 minutes on 1 h): a low bar for an ordinary hour, a tall amber
+  bar for trouble, an outlined empty bar for nothing heard. Then *Answers in* (the
+  typical time, mains devices only), *Signal* (four bars), and *Lost reports* (a
+  small bar and a percentage, with a rising mark when it is worse than over the next
+  longer period, or *not counted* when the device's numbering cannot be trusted). A
+  strip above the cells shows how many devices were in trouble in each period, and
+  the key to the cells (*ordinary hour*, *trouble*, *nothing heard*; *day* or *5 min*
+  on the other periods) sits under the column header. *Worth a look* shows four rows,
+  then *Show N more*. Healthy devices are not listed: they are folded into one row, *Fine*, with a
+  *Find a device* search that searches all devices and unfolds the full list.
+- **Relays** — one row per mains device that other devices can arrive through, weak
+  links first, then by load: its link, how many devices it carries, *Answers in*. At the top, one
+  sentence says whether a single relay carries more than 60 % of the devices (and so
+  what losing it would mean), that a relay has a weak link, or that the load is spread.
+- **Coordinator to Home Assistant** — the delays from end to end (coordinator,
+  Zigbee2MQTT and Home Assistant with the typical and worst time between them, the
+  bridge's up-time, MQTT state and load, and an alert when something slows every
+  device), the coordinator's details and channel energy scan, and the routers missing
+  from the coordinator.
+
+Tapping a device opens its **pane** (a side pane, or a pull-up sheet on a phone; Back
+closes it). It holds one sentence on the cause in plain words; the **path** its
+messages take as a line of stops (device, relays, coordinator) with each link's
+strength and a few words between them, a weak link drawn dashed, a link not measured
+yet saying so, and any second way as a quiet line; the same cells, larger; its lost
+reports over the period and over the next longer one, and when it was last heard; the
+typical and slowest answer for a mains device; and the buttons *Test this device* (a
+mains device) or the wake-up test (a battery device), *Show on map* and *Open
+device*. A device's own page has a *Responsiveness* section built from that same pane
+(without *Open device*), above the trend chart.
+
+The cog opens the settings: the switch for background checks, the opt-in
+coordinator telemetry, *Check the coordinator* with *Verify now*, and the text on how
+these numbers are measured.
 
 **What is measured**
 
@@ -166,7 +230,19 @@ reports* (the wake-up test) for battery devices.
 | Route, `route` | The relays the coordinator last saw for the device, how often they changed, how often a route had to be rediscovered | Z-Stack |
 | Hops and last relay, `rx.hops`, `rx.last_hop` | How many radio hops each frame took to reach the coordinator, and which router handed it over last (`null` address: heard from the device itself) | Z-Stack firmware that appends the radio details to every message (`caps.hops`); a hop count is exact once a direct frame from the device has shown its starting radius or its own route records have confirmed it, until then it is marked `assumed` |
 | Report numbering, `rx.reports` | How many of a device's own messages the coordinator never heard, counted from the sequence number the device puts on every message: the numbers it skipped are the messages lost on the way here. Only shown for a device whose counter is shown to be a plain one (see below) | A Z-Stack firmware whose raw stream the extension can read (`caps.seq`) |
+| Cells, `timeline` | One cell per bucket of the period, oldest first: 12 of 5 minutes (1 h), 24 hours, 7 days, 14 days. Each cell is *nothing heard*, *ordinary* or *trouble*, and a count of devices in trouble per cell. A cell is trouble on that bucket alone when it has at least 3 attempts with a tenth or more failing, or at least 3 answers with a median ≥ 400 ms or p95 ≥ 1 s, or a trusted report counter with at least 3 missed and ≥ 2 % | The same measurements as the flags |
+| Longer period, `base` | The same device over the next longer period (1 h → 24 h, 24 h → 7 d, 7 d → 14 d; none for 14 d): lost reports, median, answered share. The screen marks lost reports as rising when at least 1.25 times the longer figure and at least a point more | — |
+| Own first link, `link` | The device's **own** first link: the other end (`coordinator` or a relay), signal in dBm and LQI, bars (RSSI ≥ −66 four, ≥ −74 three, ≥ −84 two, else one; from LQI ≥ 130, ≥ 100, ≥ 60), `weak` (−85 dBm or lower, LQI under 55, or 30 % of commands retried) and `retried_pct`. For a device the coordinator hears directly it is the coordinator's own reading. For a device behind a relay it comes from the last network-map scan, or is unknown | Directly heard: coordinator telemetry. Behind a relay: a map scan |
+| Carries, `uses` | How many devices hand this device at least half of their messages | `rx.last_hop` |
+| Behind, `behind` | The relay with a weak link that a device's messages arrive through (`null` otherwise); not the same as `via`, which names a slow relay | `link`, `rx.last_hop` |
 | Wake-up test, `wake` | How long a *battery* device takes to answer one question the moment it wakes up and talks. Only when you run the test; kept apart from round trips and never raises a flag | An adapter whose device read the extension can call (`caps.wake`) |
+
+**Whose link it is.** The coordinator's signal and retry readings describe the link
+between the coordinator and the **last relay** a message came through, not the far
+device. So `weak_signal` and `link_retries` are only raised for a device heard
+directly. A device whose messages arrive through a relay with a weak link gets the
+note `behind_weak_relay` (and `behind` names the relay) instead, and is listed only if
+it has a problem of its own.
 
 **What cannot be measured.** A battery device sleeps and sends when it wants to, so
 "event happened → frame on the radio" is invisible, and a sleeping device cannot be
@@ -189,7 +265,7 @@ radio sees, which no frame Zigbee2MQTT receives carries: the signal each device 
 at, when and through which relay its newest message came, the route the coordinator
 keeps to it, how many MAC retries each command needed and how strongly the first hop
 acknowledged it, and how many repeated copies were turned away.
-Switch it on in *Mesh health → Coordinator telemetry (ZeroStack)* or with
+Switch it on in *Diagnostics → settings → Coordinator telemetry (ZeroStack)* or with
 `z2m/latency/config` (`zs_telemetry: true`; `topo_interval`, 60–3600 s, default 300, sets
 how often the coordinator's device table is read). The setting is kept by the
 integration and re-sent if Zigbee2MQTT restarts. With it off the extension sends
@@ -357,8 +433,9 @@ thresholds; each needs a minimum number of samples so one slow answer does not c
 | `route_unstable` | At least 20 route changes or rediscoveries per hour of data, and at least 12 in total |
 | `path_varies` | At least 20 frames heard, and no single last router carried 70 % or more of them (heard directly counts as one path) |
 | `far` | The most common hop count is 4 or more, over at least 10 frames; for a device none of whose messages had its hops counted, telemetry on and the route the coordinator keeps to it is 4 hops or longer |
-| `link_retries` | Telemetry on: at least 10 commands sent and at least 30 % needed a MAC retry |
-| `weak_signal` | Telemetry on: at least 5 acknowledgements, mean acknowledgement signal at or below −85 dBm |
+| `link_retries` | Heard directly, telemetry on: at least 10 commands sent and at least 30 % needed a MAC retry |
+| `weak_signal` | Heard directly, telemetry on: at least 5 acknowledgements, mean acknowledgement signal at or below −85 dBm |
+| `behind_weak_relay` | The relay its messages mostly arrive through (at least half) has a weak link; `behind` names it |
 | `dup_repeats` | Telemetry on: at least 30 repeated copies turned away |
 
 Notes are listed in that order.
@@ -571,7 +648,7 @@ column: `column` (forms and short lists, 600px), `duo` (dashboard and diagnostic
 columns, 1240px), `grid` (device page: up to three, 1860px) and `table`
 (devices, bindings overview, firmware, logs: up to 1400px, with the devices list as a
 table from 760px of panel width). Cards in the grid pages flow in balanced CSS columns; on
-diagnostics the tall mesh-health card gets its own right-hand column instead, and the
+diagnostics the device pane slides over the table and becomes a sheet on a phone, and the
 firmware list splits into two columns from 960px. On a short screen (under 520px tall)
 the floating button and the card spacing shrink.
 The floating button follows the content column rather than the far window corner.
@@ -627,7 +704,10 @@ python tests/naming.test.py
 `path_varies`, the last-relay `slow_route` and `losing_reports` at the edges of its
 thresholds), hop and report-count merging and persistence (also from history saved before
 they existed), the wake-up results never feeding a flag, the websocket commands (the
-wake-up subscription end to end) and the installer. `timing.test.mjs` runs the extension
+wake-up subscription end to end) and the installer. It also covers the timeline (cell
+counts per period, trouble judged on one bucket alone with the flags' own rules), the
+longer-period comparison, a device's own link (direct, behind a relay from the cached map, unknown) and
+the attribution rule: a device behind a weak relay is not called weak itself. `timing.test.mjs` runs the extension
 against a fake adapter and Zigbee2MQTT with injected clocks: the clock lock and drift,
 retries and failures, probing, the raw-stream frame reader and the hop and last-relay
 arithmetic (fed both as parsed events and as a split, damaged byte stream), report
@@ -640,7 +720,12 @@ browser-faithful session history, then asserts that every view renders, that the
 settings form covers each declared option, that the network key is withheld, that buttons
 emit the right commands, that every way of going back behaves the same, that the safe area
 is counted once, and that losing Home Assistant keeps the last data on screen. The fixture
-is synthetic on purpose — a public repo should not carry a real device inventory.
+is synthetic on purpose — a public repo should not carry a real device inventory. It
+also covers the Diagnostics screen: headline and stops, the device rows and what is
+folded away, the pane and its path, the Relays view, the settings sheet and the
+Responsiveness section sharing the pane. `map.test.mjs` covers the measured paths
+(widths, the lighter *arrives through* edge, overriding a scan's parent), the marks, the
+relay size, and drawing before any scan exists.
 
 CI runs the Python tests against the newest stable and the newest beta Home Assistant on
 every push and every Monday (the *HA compatibility* workflow), so a Home Assistant
