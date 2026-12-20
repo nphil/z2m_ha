@@ -2926,6 +2926,19 @@ class Z2MPanel extends HTMLElement {
       .dg-acts { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); margin-top:var(--ha-space-4, 16px); }
       .dg-pbody .dg-acts { position:sticky; bottom:0; background:var(--card-background-color); padding:var(--ha-space-3, 12px) 0 var(--ha-space-4, 16px); margin-bottom:calc(-1 * var(--ha-space-4, 16px)); }
       .dg-acts ha-button { --ha-button-height:44px; --wa-form-control-height:44px; min-height:44px; }
+      .dg-test { flex:1 1 100%; display:grid; gap:var(--ha-space-2, 8px); min-width:0; }
+      .dg-slots { display:flex; flex-wrap:wrap; gap:var(--ha-space-2, 8px); }
+      .dg-slot { display:inline-flex; align-items:center; justify-content:center; min-width:76px; height:32px; box-sizing:border-box;
+                 padding:0 var(--ha-space-3, 12px); border-radius:var(--ha-border-radius-pill, 999px); font-variant-numeric:tabular-nums;
+                 font-size:var(--ha-font-size-s, 13px); background:var(--secondary-background-color); color:var(--primary-text-color); }
+      .dg-slot.wait { color:var(--secondary-text-color); background:transparent;
+                 box-shadow:inset 0 0 0 var(--ha-border-width, 1px) var(--divider-color); }
+      .dg-slot.now { color:var(--primary-color); box-shadow:inset 0 0 0 var(--ha-border-width, 1px) var(--primary-color);
+                 animation:dgpulse .8s ease-in-out infinite alternate; }
+      .dg-slot.bad { color:var(--warning-color); box-shadow:inset 0 0 0 var(--ha-border-width, 1px) var(--warning-color); }
+      .dg-tl { font-size:var(--ha-font-size-m, 14px); }
+      .dg-tl.hot { color:var(--warning-color); }
+      .dg-tl small { display:block; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
       .dg-layer .lat-line, .dg-in .lat-line { padding-left:0; padding-right:0; }
       /* The first paint: bars and cells grow once, a little apart, never in a loop. */
       .dg-card.grow .dg-r[role="button"] .dg-cells, .dg-card.grow .dg-lb .fl, .dg-card.grow .dg-ub i {
@@ -2997,7 +3010,7 @@ class Z2MPanel extends HTMLElement {
         .dg-fact > ha-button { margin-left:0; }
       }
       @media (prefers-reduced-motion: reduce) {
-        .dg-sk, .dg-in.fade, .dg-layer .dg-panel, .dg-layer .dg-scrim, .dg-card.grow * { animation:none !important; }
+        .dg-sk, .dg-in.fade, .dg-layer .dg-panel, .dg-layer .dg-scrim, .dg-card.grow *, .dg-slot.now { animation:none !important; }
         .dg-fx ha-svg-icon { transition:none; }
       }
       /* Channel energy scan: the staged progress row and the bar chart. */
@@ -9317,7 +9330,10 @@ class Z2MPanel extends HTMLElement {
 
   _diagLinkLine(link) {
     if (!link || link.bars === null || link.bars === undefined) {
-      return '<span class="q">not measured yet, a map scan fills it in</span>';
+      const scanned = !!(this._map && this._map.topology) || !!(this._summary || {}).map_generated;
+      return scanned
+        ? '<span class="q">not measured: the last map scan did not report this link</span>'
+        : '<span class="q">not measured yet, a map scan fills it in</span>';
     }
     const word = link.weak || link.bars <= 1 ? 'weak' : { 4: 'strong', 3: 'good', 2: 'fair' }[link.bars] || 'strong';
     const rssi = num(link.rssi);
@@ -9331,8 +9347,12 @@ class Z2MPanel extends HTMLElement {
   _diagPath(m, all, coordName) {
     const path = this._latPath(m);
     const hops = path ? path.hops : null;
-    const main = (path && path.by.find((e) => e.ieee && all[e.ieee]))
-      || (m.link && all[m.link.to] ? { ieee: m.link.to } : null);
+    // The relay that hands over MOST of its messages; a device mostly heard directly has
+    // none, however many stray frames came through someone else.
+    const lead = path && path.by.length ? path.by[0] : null;
+    const main = lead
+      ? (lead.ieee && all[lead.ieee] && hops >= 2 ? lead : null)
+      : (m.link && all[m.link.to] ? { ieee: m.link.to } : null);
     if (!hops && !m.link && !main) return '';
     const kind = m.dev && /battery/i.test(String(m.dev.power_source || '')) ? 'battery device'
       : m.dev && m.dev.type === 'Router' ? 'plug-in router' : '';
@@ -9356,7 +9376,7 @@ class Z2MPanel extends HTMLElement {
       parts.push(ln(this._diagLinkLine(m.link), !!(m.link && m.link.weak)));
     }
     parts.push(node(coordName, '', 'coord'));
-    const also = path ? path.by.filter((e) => e !== main && e.ieee && num(e.share) >= 0.05).slice(0, 3) : [];
+    const also = path ? path.by.filter((e) => e !== main && e !== lead && e.ieee && num(e.share) >= 0.05).slice(0, 3) : [];
     const alsoHtml = also.length
       ? `<div class="dg-also">Also through ${also.map((e) => `${esc((all[e.ieee] && all[e.ieee].name) || e.name || e.ieee)} ${Math.round(e.share * 100)} %`).join(', ')}</div>`
       : '';
@@ -9401,10 +9421,11 @@ class Z2MPanel extends HTMLElement {
     let acts = '';
     if (m.mains && this._latCap('probe') && !L.test.running) {
       const t = T.test || {};
-      const res = Array.isArray(t.results) && t.results.length
-        ? `<ol class="lpings" aria-live="polite">${t.results.map((x) => { const p = this._latPingText(x); return `<li${p.bad ? ' class="warn"' : ''}>${esc(p.text)}</li>`; }).join('')}</ol>` : '';
-      acts += `<ha-button appearance="filled" size="m" data-act="latdevtest" data-fk="devtest"${t.running ? ' disabled' : ''}>${
-        t.running ? 'Testing\u2026' : 'Test this device'}</ha-button>${res}`;
+      const done = Array.isArray(t.results) && t.results.length > 0;
+      const label = t.running ? `Testing\u2026 ${Math.min((t.results || []).length + 1, t.total || 3)} of ${t.total || 3}`
+        : done || t.error ? 'Test again' : 'Test this device';
+      acts += `${this._diagTestHtml(t)}<ha-button appearance="filled" size="m" data-act="latdevtest" data-fk="devtest"${
+        t.running ? ' disabled' : ''}>${label}</ha-button>`;
     }
     const wake = m.dev && m.dev.type === 'EndDevice' && L.data && L.data.caps && L.data.caps.wake === true
       ? this._latWakeInner(lat) : '';
@@ -9412,6 +9433,45 @@ class Z2MPanel extends HTMLElement {
       rows.length ? `<div class="dg-sec dg-kvs">${rows.join('')}</div>` : ''}${help}${wake}<div class="dg-acts">${acts}<ha-button
       appearance="outlined" size="m" data-act="dgmap" data-dgd="${esc(m.ieee)}" data-fk="pmap">${icon(MDI.map)}Show on map</ha-button>${onPage ? '' : `<ha-button
       appearance="outlined" size="m" data-act="dgdevice" data-dgd="${esc(m.ieee)}" data-fk="pdev">Open device</ha-button>`}</div>`;
+  }
+
+  /**
+   * The one-device test while it runs and after: one slot per test message, filled with
+   * its time as each answer arrives, and one line that says what is happening now or
+   * what the result means. Empty before the first test.
+   */
+  _diagTestHtml(t) {
+    if (!t || (!t.running && !t.error && !(t.results && t.results.length))) return '';
+    const total = t.total || 3;
+    const res = t.results || [];
+    const slots = Array.from({ length: total }, (_, i) => {
+      if (i < res.length) {
+        const p = this._latPingText(res[i]);
+        return `<span class="dg-slot${p.bad ? ' bad' : ''}">${esc(p.text)}</span>`;
+      }
+      return t.running && i === res.length
+        ? '<span class="dg-slot now">\u2026</span>' : '<span class="dg-slot wait">\u00a0</span>';
+    }).join('');
+    let line;
+    let hot = false;
+    if (t.running) {
+      const waited = t.sentAt ? Math.floor((Date.now() - t.sentAt) / 1000) : 0;
+      line = `Sending test message ${res.length + 1} of ${total}\u2026${waited >= 2
+        ? `<small>Waiting ${waited} s for its answer. The radio may be busy, or the device slow to reply.</small>` : ''}`;
+    } else if (t.error) {
+      line = esc(t.error);
+      hot = true;
+    } else {
+      const ok = res.filter((x) => x && x.ok && num(x.ms) !== null).map((x) => x.ms).sort((a, b) => a - b);
+      const typical = ok.length ? fmtMs(ok[Math.floor((ok.length - 1) / 2)]) : null;
+      const missed = res.length - ok.length;
+      hot = missed > 0;
+      line = missed
+        ? `Answered ${ok.length} of ${res.length}: ${plural(missed, 'message')} got no answer.`
+        : `Answered all ${res.length}, typically in ${typical}.`;
+    }
+    return `<div class="dg-test" role="status" aria-live="polite"><div class="dg-slots">${slots}</div><div class="dg-tl${
+      hot ? ' hot' : ''}">${line}</div></div>`;
   }
 
   /* ---- the pane (wide) and the sheet (narrow) */
@@ -10543,21 +10603,34 @@ class Z2MPanel extends HTMLElement {
     const L = this._lat;
     const V = L.dev;
     if (!ieee || V.ieee !== ieee || V.test.running) return;
-    V.test = { running: true, results: null, error: null };
+    // One message per request, so each answer shows the moment it arrives; a ticker keeps
+    // the "waiting N s" line honest while an answer is slow.
+    const T = { running: true, total: 3, results: [], error: null, sentAt: Date.now() };
+    V.test = T;
     this._syncLatDevice();
+    clearInterval(this._devTestTick);
+    this._devTestTick = setInterval(() => {
+      if (V.test === T && T.running && L.dev === V) this._syncLatDevice();
+      else clearInterval(this._devTestTick);
+    }, 1000);
     try {
-      const res = await this._call('z2m/latency/probe', { device: ieee, count: 3 });
-      V.test = { running: false, results: Array.isArray(res) ? res : (res && res.results) || [], error: null };
+      for (let i = 0; i < T.total; i += 1) {
+        T.sentAt = Date.now();
+        const res = await this._call('z2m/latency/probe', { device: ieee, count: 1 });
+        const got = Array.isArray(res) ? res : (res && res.results) || [];
+        T.results.push(got[0] || { ok: false, error: 'other' });
+        if (L.dev !== V || V.test !== T) return;
+        this._syncLatDevice();
+      }
     } catch (err) {
-      V.test = {
-        running: false,
-        results: null,
-        error: this._latMissing(err)
-          ? 'This version of the integration cannot run tests yet.'
-          : this._feedMessage(err, 'The test could not run.'),
-      };
+      T.error = this._latMissing(err)
+        ? 'This version of the integration cannot run tests yet.'
+        : this._feedMessage(err, 'The test could not run.');
+    } finally {
+      clearInterval(this._devTestTick);
+      T.running = false;
     }
-    if (L.dev !== V) return;
+    if (L.dev !== V || V.test !== T) return;
     this._syncLatDevice();
     this._loadLatencyDevice();
     this._loadLatency();

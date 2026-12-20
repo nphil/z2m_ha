@@ -1753,6 +1753,18 @@ check('its cause names the weak relay by name, never by address',
 await closePane();
 check('focus returns to the row that opened the pane', rowEl(4).focused === true);
 {
+  // A device heard directly almost always: a few stray frames through a relay must not
+  // turn into a drawn relay on its path.
+  const rx = p._lat.data.devices[D(1)].rx;
+  const keep = rx.last_hop;
+  rx.last_hop = [{ ieee: null, share: 0.99, n: 990 }, { ieee: D(5), share: 0.01, n: 10 }];
+  await openPane(1);
+  check('a device heard directly is drawn straight to the coordinator, with no stray relay',
+    !/class="dg-st relay"/.test(layerHtml()) && !layerText().includes('Also through'));
+  await closePane();
+  rx.last_hop = keep;
+}
+{
   const el = rowEl(5);
   el.listeners.keydown({ key: 'Enter', preventDefault() {} });
   await tick(60);
@@ -2133,10 +2145,33 @@ check('and a healthy device page has no advice after the counts clear', !html().
 sent.length = 0;
 await act('latdevtest');
 await tick(60);
-check('Test now on the page sends three messages to this device only', sent.filter(
-  (m) => m.type === 'z2m/latency/probe').length === 1 && sent.some((m) => m.type === 'z2m/latency/probe'
-  && m.device === D(5) && m.count === 3));
-check('each message is listed with its time', (html().match(/<li>40 ms<\/li>/g) || []).length === 3);
+check('the device test sends three messages to this device only, one at a time', sent.filter(
+  (m) => m.type === 'z2m/latency/probe').length === 3 && sent.filter((m) => m.type === 'z2m/latency/probe')
+  .every((m) => m.device === D(5) && m.count === 1));
+check('each answer fills its own slot with its time', (html().match(/<span class="dg-slot">40 ms<\/span>/g) || []).length === 3);
+check('the result says what it means in one line', html().includes('Answered all 3, typically in 40 ms.')
+  && html().includes('>Test again</ha-button>'));
+{
+  // While an answer is outstanding the slot for it pulses and the line says which message is out.
+  lat.hold = true;
+  const run = act('latdevtest');
+  await tick(30);
+  check('a running test shows which message is out and disables the button',
+    html().includes('Sending test message 1 of 3') && html().includes('dg-slot now')
+    && /data-act="latdevtest"[^>]*disabled[^>]*>Testing\u2026 1 of 3/.test(html()));
+  lat.hold = false;
+  while (lat.parked.length) { lat.parked.shift()(); await tick(20); }
+  await run;
+  await tick(60);
+  check('and finishes once the answers are in', html().includes('Answered all 3'));
+}
+lat.probeResults[D(5)] = [{ ok: false, error: 'timeout' }];
+await act('latdevtest');
+await tick(80);
+check('a message without an answer is named in the result, in the warning colour',
+  html().includes('Answered 0 of 3: 3 messages got no answer.') && html().includes('class="dg-tl hot"')
+  && (html().match(/class="dg-slot bad">No answer</g) || []).length === 3);
+delete lat.probeResults[D(5)];
 p._go({ name: 'device', ieee: D(2) });
 await tick(80);
 check('a battery device is offered the wake-up test, never the on-demand one',
