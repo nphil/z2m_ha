@@ -114,7 +114,7 @@ const latProbe = async (msg) => {
     }
     const results = lat.probeResults[msg.device]
       || Array.from({ length: msg.count }, () => ({ ok: true, ms: 40, queue_ms: 0, retried: false }));
-    return { name: msg.device, type: 'Router', results };
+    return { name: msg.device, type: 'Router', results, waited_ms: lat.probeWaited ?? 0 };
   } finally {
     lat.probeActive -= 1;
   }
@@ -2149,8 +2149,8 @@ check('the device test sends three messages to this device only, one at a time',
   (m) => m.type === 'z2m/latency/probe').length === 3 && sent.filter((m) => m.type === 'z2m/latency/probe')
   .every((m) => m.device === D(5) && m.count === 1));
 check('each answer fills its own slot with its time', (html().match(/<span class="dg-slot">40 ms<\/span>/g) || []).length === 3);
-check('the result says what it means in one line', html().includes('Answered all 3, typically in 40 ms.')
-  && html().includes('>Test again</ha-button>'));
+check('the result says what it means in one line, with what to do under it', html().includes('Answers quickly: typically 40 ms.')
+  && html().includes('class="dg-adv"') && html().includes('>Test again</ha-button>'));
 {
   // While an answer is outstanding the slot for it pulses and the line says which message is out.
   lat.hold = true;
@@ -2163,15 +2163,47 @@ check('the result says what it means in one line', html().includes('Answered all
   while (lat.parked.length) { lat.parked.shift()(); await tick(20); }
   await run;
   await tick(60);
-  check('and finishes once the answers are in', html().includes('Answered all 3'));
+  check('and finishes once the answers are in', html().includes('Answers quickly'));
 }
 lat.probeResults[D(5)] = [{ ok: false, error: 'timeout' }];
 await act('latdevtest');
 await tick(80);
-check('a message without an answer is named in the result, in the warning colour',
-  html().includes('Answered 0 of 3: 3 messages got no answer.') && html().includes('class="dg-tl hot"')
-  && (html().match(/class="dg-slot bad">No answer</g) || []).length === 3);
+check('a message without an answer is named in the result, in the warning colour, with the advice for it',
+  html().includes('No answer to any of the 3 messages.') && html().includes('class="dg-tl hot"')
+  && html().includes('The device never answered') && (html().match(/class="dg-slot bad">No answer</g) || []).length === 3);
 delete lat.probeResults[D(5)];
+lat.probeWaited = 4200;
+await act('latdevtest');
+await tick(80);
+check('time spent waiting for the radio is shown and not blamed on the device',
+  html().includes('Answers quickly: typically 40 ms.') && html().includes('3 messages first waited 4.2 s for the radio'));
+lat.probeWaited = 0;
+p._summary = { ...p._summary, map_scanning: true };
+p._syncLatDevice();
+await tick(20);
+check('while a map scan runs the test waits for it and says why',
+  /data-act="latdevtest"[^>]*disabled[^>]*>Map scan running/.test(html()) && html().includes('A network map scan is running.'));
+p._summary = { ...p._summary, map_scanning: false };
+p._syncLatDevice();
+await tick(20);
+check('and comes back when the scan ends', html().includes('>Test again</ha-button>') && !html().includes('Map scan running'));
+{
+  const quick = [{ ok: true, ms: 40 }, { ok: true, ms: 50 }, { ok: true, ms: 45 }];
+  const v1 = p._diagTestVerdict(quick, { lostFlag: true, lat: null,
+    link: { to: 'coordinator', bars: 2, rssi: -74, retried_pct: 24, weak: false } }, {});
+  check('a quick device that loses reports is told the losses are its own messages, and how to fix its link',
+    v1.line === 'Answers quickly: typically 45 ms.' && !v1.hot
+    && v1.advice.includes('the lost reports are messages it sends on its own that never arrive')
+    && v1.advice.includes('fair (-74 dBm) and 24 of 100 messages have to be sent twice')
+    && v1.advice.includes('Moving it closer to the coordinator'));
+  const v2 = p._diagTestVerdict(quick, { lostFlag: true, lat: null, behind: D(5), link: null }, { [D(5)]: { link: { weak: true } } });
+  check('behind a weak relay, the advice names that relay', v2.advice.includes('Moving Attic Repeater closer to the coordinator'));
+  const v3 = p._diagTestVerdict([{ ok: true, ms: 3000, scan: true }, { ok: true, ms: 2500, scan: true }, { ok: true, ms: 2800 }], { lat: null }, {});
+  check('slow answers during a map scan are put down to the scan', v3.hot && v3.line.startsWith('Answers slowly')
+    && v3.advice.includes('A network map scan was running'));
+  const v4 = p._diagTestVerdict(quick, { lat: null, link: { to: 'coordinator', bars: 4, rssi: -60, retried_pct: 2, weak: false } }, {});
+  check('a healthy device gets a plain all-clear', v4.advice === 'Nothing to fix: it answers quickly and reliably.');
+}
 p._go({ name: 'device', ieee: D(2) });
 await tick(80);
 check('a battery device is offered the wake-up test, never the on-demand one',

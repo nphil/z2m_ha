@@ -1314,11 +1314,11 @@ async def test_a_probe_goes_to_the_extension_and_its_answer_comes_back_verbatim(
     assert request["ieeeAddr"] == PLUG
     assert request["count"] == 3
     results = [{"ok": True, "ms": 38.2, "attempts": 1}, {"ok": False, "error": "timeout", "ms": 10012.0}]
-    reply(hass, request["transaction"], name="Kitchen plug", type="Router", results=results)
+    reply(hass, request["transaction"], name="Kitchen plug", type="Router", results=results, waited_ms=4200.5)
     answer = await client.receive_json()
 
     assert answer["success"], answer
-    assert answer["result"] == {"results": results, "name": "Kitchen plug", "type": "Router"}
+    assert answer["result"] == {"results": results, "name": "Kitchen plug", "type": "Router", "waited_ms": 4200.5}
 
 
 async def test_a_refused_probe_surfaces_the_extensions_own_words(

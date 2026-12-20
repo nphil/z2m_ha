@@ -1463,6 +1463,37 @@ await test("background probing: paused while an on-demand probe runs, resumes af
     await w.ext.stop();
 });
 
+await test("probe: waited_ms reports how long a request stood behind a background probe", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = { now: 0, max: 0, log: [] };
+    for (const name of ["Kitchen plug", "Stairs relay", "Lounge bulb"]) pingVia(w, w.by(name), { delay: 3000, concurrency: conc });
+    await w.ext.start();
+    await w.clock.advance(1500); // the first background ping (3 s) left at 1 s
+    assert.equal(conc.log.length, 1, "a background ping is in flight");
+    const asked = w.request({ transaction: "wq1", action: "probe", ieeeAddr: IEEE.plug, count: 1 });
+    await w.clock.until(asked, 100);
+    const reply = w.responses().at(-1);
+    assert.equal(reply.transaction, "wq1");
+    assert.ok(reply.waited_ms >= 2400 && reply.waited_ms <= 2600, `waited ${reply.waited_ms} ms behind the background ping`);
+    assert.equal(reply.results[0].ok, true);
+    await w.ext.stop();
+});
+
+await test("background probing stays quiet for 15 s after a person's probe, so it never slips between their tests", async () => {
+    const w = world({ extra: { startDelayMs: 1000 } });
+    const conc = routers(w);
+    await w.ext.start();
+    const asked = w.request({ transaction: "qq1", action: "probe", ieeeAddr: IEEE.plug, count: 1 });
+    await w.clock.until(asked, 10);
+    const end = w.clock.now;
+    assert.equal(conc.log.length, 1, "only the requested ping");
+    await w.clock.advance(14_000);
+    assert.equal(conc.log.length, 1, "the background tick due at 1 s was skipped");
+    await w.clock.advance(300_000);
+    assert.ok(conc.log.some((x) => x.at >= end + 15_000), "background resumed after the quiet spell");
+    await w.ext.stop();
+});
+
 await test("background probing can be switched off and back on", async () => {
     const w = world({ extra: { startDelayMs: 1000 } });
     const conc = routers(w);

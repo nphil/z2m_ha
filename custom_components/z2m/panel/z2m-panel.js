@@ -2101,6 +2101,8 @@ class Z2MPanel extends HTMLElement {
     this._feedVersions[key] += 1;
     this._feedErrors[key] = null;
     this._renderFeedUpdate();
+    // A map scan starting or ending changes what the device test can do.
+    if (key === 'info' && this._lat.ui && this._lat.ui.layer) this._syncLatDevice();
   }
 
   _failFeed(key, err) {
@@ -2939,6 +2941,7 @@ class Z2MPanel extends HTMLElement {
       .dg-tl { font-size:var(--ha-font-size-m, 14px); }
       .dg-tl.hot { color:var(--warning-color); }
       .dg-tl small { display:block; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-adv { margin:0; color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); line-height:1.45; }
       .dg-layer .lat-line, .dg-in .lat-line { padding-left:0; padding-right:0; }
       /* The first paint: bars and cells grow once, a little apart, never in a loop. */
       .dg-card.grow .dg-r[role="button"] .dg-cells, .dg-card.grow .dg-lb .fl, .dg-card.grow .dg-ub i {
@@ -9422,10 +9425,16 @@ class Z2MPanel extends HTMLElement {
     if (m.mains && this._latCap('probe') && !L.test.running) {
       const t = T.test || {};
       const done = Array.isArray(t.results) && t.results.length > 0;
+      // A map scan keeps the radio busy for a couple of minutes; a test then measures
+      // the scan, not the device, so the button waits for it and says so.
+      const scanning = !t.running && this._diagScanning();
       const label = t.running ? `Testing\u2026 ${Math.min((t.results || []).length + 1, t.total || 3)} of ${t.total || 3}`
-        : done || t.error ? 'Test again' : 'Test this device';
-      acts += `${this._diagTestHtml(t)}<ha-button appearance="filled" size="m" data-act="latdevtest" data-fk="devtest"${
-        t.running ? ' disabled' : ''}>${label}</ha-button>`;
+        : scanning ? 'Map scan running' : done || t.error ? 'Test again' : 'Test this device';
+      const wait = scanning
+        ? '<div class="dg-test"><div class="dg-tl">A network map scan is running. Tests wait until it finishes (about 2 minutes), so the button comes back then.</div></div>'
+        : this._diagTestHtml(t, m, all);
+      acts += `${wait}<ha-button appearance="filled" size="m" data-act="latdevtest" data-fk="devtest"${
+        t.running || scanning ? ' disabled' : ''}>${label}</ha-button>`;
     }
     const wake = m.dev && m.dev.type === 'EndDevice' && L.data && L.data.caps && L.data.caps.wake === true
       ? this._latWakeInner(lat) : '';
@@ -9440,7 +9449,11 @@ class Z2MPanel extends HTMLElement {
    * its time as each answer arrives, and one line that says what is happening now or
    * what the result means. Empty before the first test.
    */
-  _diagTestHtml(t) {
+  _diagScanning() {
+    return !!(this._summary && this._summary.map_scanning);
+  }
+
+  _diagTestHtml(t, m, all) {
     if (!t || (!t.running && !t.error && !(t.results && t.results.length))) return '';
     const total = t.total || 3;
     const res = t.results || [];
@@ -9454,24 +9467,90 @@ class Z2MPanel extends HTMLElement {
     }).join('');
     let line;
     let hot = false;
+    let advice = '';
     if (t.running) {
       const waited = t.sentAt ? Math.floor((Date.now() - t.sentAt) / 1000) : 0;
-      line = `Sending test message ${res.length + 1} of ${total}\u2026${waited >= 2
-        ? `<small>Waiting ${waited} s for its answer. The radio may be busy, or the device slow to reply.</small>` : ''}`;
+      const why = this._diagScanning()
+        ? 'A network map scan is running, and this message waits for it.'
+        : 'It is waiting for the radio to be free (an earlier message or check), or for the device to answer.';
+      line = `Sending test message ${res.length + 1} of ${total}\u2026${waited >= 2 ? `<small>Waiting ${waited} s. ${why}</small>` : ''}`;
     } else if (t.error) {
       line = esc(t.error);
       hot = true;
     } else {
-      const ok = res.filter((x) => x && x.ok && num(x.ms) !== null).map((x) => x.ms).sort((a, b) => a - b);
-      const typical = ok.length ? fmtMs(ok[Math.floor((ok.length - 1) / 2)]) : null;
-      const missed = res.length - ok.length;
-      hot = missed > 0;
-      line = missed
-        ? `Answered ${ok.length} of ${res.length}: ${plural(missed, 'message')} got no answer.`
-        : `Answered all ${res.length}, typically in ${typical}.`;
+      const v = this._diagTestVerdict(res, m || {}, all || {});
+      line = esc(v.line);
+      hot = v.hot;
+      advice = v.advice ? `<p class="dg-adv">${esc(v.advice)}</p>` : '';
     }
     return `<div class="dg-test" role="status" aria-live="polite"><div class="dg-slots">${slots}</div><div class="dg-tl${
-      hot ? ' hot' : ''}">${line}</div></div>`;
+      hot ? ' hot' : ''}">${line}</div>${advice}</div>`;
+  }
+
+  /**
+   * What the test found and what to do about it, from the answers plus what the
+   * statistics already know about the device: its own link, the relay it goes through,
+   * its lost reports. Time spent waiting for the radio is never blamed on the device.
+   */
+  _diagTestVerdict(res, m, all) {
+    const ok = res.filter((x) => x && x.ok && num(x.ms) !== null);
+    const ms = ok.map((x) => x.ms).sort((a, b) => a - b);
+    const typical = ms.length ? ms[Math.floor((ms.length - 1) / 2)] : null;
+    const missed = res.length - ok.length;
+    const retried = ok.filter((x) => x.retried).length;
+    const waited = res.map((x) => num(x && x.waited_ms) || 0).filter((w) => w >= 1000);
+    const scanned = res.some((x) => x && x.scan);
+    let line;
+    if (!ok.length) line = `No answer to any of the ${res.length} messages.`;
+    else if (missed) line = `Answered ${ok.length} of ${res.length}; ${plural(missed, 'message')} got no answer.`;
+    else if (typical <= 150) line = `Answers quickly: typically ${fmtMs(typical)}.`;
+    else if (typical <= 1000) line = `Answers, a little slowly: typically ${fmtMs(typical)}.`;
+    else line = `Answers slowly: typically ${fmtMs(typical)}.`;
+    if (retried) line += ` ${retried} of ${ok.length} needed a radio retry.`;
+    if (waited.length) {
+      line += ` ${waited.length === 1 ? 'One message' : `${waited.length} messages`} first waited ${
+        fmtMs(Math.max(...waited))} for the radio; that is not counted as the device's time.`;
+    }
+    const hot = missed > 0 || (typical !== null && typical > 1000);
+
+    // The link the device's own messages use: straight to the coordinator, or a relay.
+    const p = this._latPath(m.lat ? m : { lat: null });
+    const lead = p && p.by.length ? p.by[0] : null;
+    const relayId = m.behind || (lead && lead.ieee && p.hops >= 2 ? lead.ieee : null);
+    const relayName = relayId ? (this._dev(relayId) || {}).friendly_name || relayId : null;
+    const relayLink = relayId && all[relayId] ? all[relayId].link : null;
+    const link = m.link;
+    const rp = link ? num(link.retried_pct) : null;
+    let linkTip = '';
+    if (relayName && relayLink && relayLink.weak) {
+      linkTip = `Its messages go through ${relayName}, whose link to the coordinator is weak. Moving ${relayName} closer to the coordinator, or adding a plug-in relay between them, should help.`;
+    } else if (link && link.to === 'coordinator' && (link.weak || (rp !== null && rp >= 20))) {
+      const word = link.weak || link.bars <= 1 ? 'weak' : { 4: 'strong', 3: 'good', 2: 'fair' }[link.bars] || 'fair';
+      const rssi = num(link.rssi);
+      linkTip = `Its link to the coordinator is ${word}${rssi !== null ? ` (${Math.round(rssi)} dBm)` : ''}${
+        rp !== null && rp >= 10 ? ` and ${Math.round(rp)} of 100 messages have to be sent twice` : ''}. Moving it closer to the coordinator, or adding a plug-in relay between them, should fix that.`;
+    } else if (relayName) {
+      linkTip = `Its messages go through ${relayName}; if that relay is often slow or loses messages, look at it first.`;
+    }
+
+    let advice;
+    if (missed) {
+      const kind = (res.find((x) => x && !x.ok) || {}).error;
+      const help = LAT_FAIL_HELP[kind] || LAT_FAIL_HELP.other;
+      advice = help ? `${help.meaning} ${help.mains}` : linkTip;
+    } else if (typical > 1000) {
+      advice = scanned
+        ? 'A network map scan was running, which slows every test. Test again when it has finished.'
+        : `Test again in a minute; a busy moment on the radio can slow one test. If it stays slow, the path is the likely cause. ${linkTip}`.trim();
+    } else if (m.lostFlag) {
+      advice = `It answers fine when asked, so the device itself works: the lost reports are messages it sends on its own that never arrive. ${
+        linkTip || 'Its link looks fine, so the losses are more likely interference near it, or a busy relay.'}`;
+    } else if (linkTip) {
+      advice = `It answers, but ${linkTip.charAt(0).toLowerCase()}${linkTip.slice(1)}`;
+    } else {
+      advice = 'Nothing to fix: it answers quickly and reliably.';
+    }
+    return { line, hot, advice };
   }
 
   /* ---- the pane (wide) and the sheet (narrow) */
@@ -10616,9 +10695,14 @@ class Z2MPanel extends HTMLElement {
     try {
       for (let i = 0; i < T.total; i += 1) {
         T.sentAt = Date.now();
+        const scan = this._diagScanning();
         const res = await this._call('z2m/latency/probe', { device: ieee, count: 1 });
         const got = Array.isArray(res) ? res : (res && res.results) || [];
-        T.results.push(got[0] || { ok: false, error: 'other' });
+        T.results.push({
+          ...(got[0] || { ok: false, error: 'other' }),
+          waited_ms: res && !Array.isArray(res) ? num(res.waited_ms) : null,
+          scan: scan || this._diagScanning(),
+        });
         if (L.dev !== V || V.test !== T) return;
         this._syncLatDevice();
       }

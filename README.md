@@ -215,9 +215,18 @@ reports over the period and over the next longer one, and when it was last heard
 typical and slowest answer for a mains device; and the buttons *Test this device* (a
 mains device) or the wake-up test (a battery device), *Show on map* and *Open
 device*. *Test this device* sends three test messages one at a time: each answer fills
-its own slot with its time as it arrives, a line says which message is out (and how
-long it has waited, after two seconds), and the result ends in one line such as
-"Answered all 3, typically in 56 ms" or how many got no answer. A device's own page has a *Responsiveness* section built from that same pane
+its own slot with its time as it arrives, and a line says which message is out (and,
+after two seconds, how long it has waited and why). The result is one line, such as
+"Answers quickly: typically 56 ms" or how many got no answer, followed by what to do,
+built from what the statistics already know: a device that answers quickly but loses
+reports is told the losses are messages it sends on its own, with its link (signal,
+how many messages had to be sent twice) or the weak relay it goes through, and what to
+move or add; a missed answer gets the advice for its failure kind. Time a message spent
+waiting for the radio before it was sent (`waited_ms`, from the extension) is shown
+apart and never counted as the device's. While a network map scan runs the button
+waits ("Map scan running") and comes back when the scan ends, because a test then
+measures the scan rather than the device. The extension keeps its background checks
+quiet for 15 s after a person's test, so they never slip in between its messages. A device's own page has a *Responsiveness* section built from that same pane
 (without *Open device*), above the trend chart.
 
 The cog opens the settings: the switch for background checks, the opt-in

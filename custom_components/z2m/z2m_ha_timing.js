@@ -168,6 +168,9 @@ const START_DELAY_MS = 45_000;
 const PROBE_GAP_MS = 200;
 const PROBE_MAX = 5;
 const PROBE_QUEUE_MAX = 4;
+// A person's test is often several single probes in a row; background probing stays
+// off for this long after one ends, so it never slips in between them.
+const ON_DEMAND_QUIET_MS = 15_000;
 const LOOP_RESOLUTION_MS = 10;
 const FAULT_LOG_LIMIT = 3;
 
@@ -926,6 +929,7 @@ export default class Z2MHomeAssistantTiming {
     #probeTail = Promise.resolve();
     #probeBusy = false;
     #onDemand = 0;
+    #onDemandAt = -Infinity;
 
     // The wake-up test: at most one armed device, and at most one question outstanding.
     // `#wakeBusy` stays true until the adapter has settled the read, even after a cancel,
@@ -1991,11 +1995,19 @@ export default class Z2MHomeAssistantTiming {
         if (!Number.isInteger(count) || count < 1 || count > PROBE_MAX) return { ...base, error: `count must be a whole number from 1 to ${PROBE_MAX}` };
         if (this.#onDemand >= PROBE_QUEUE_MAX) return { ...base, error: "too many probes are already waiting; try again in a moment" };
         this.#onDemand++;
+        const asked = this.#now();
+        let began = asked;
         try {
-            const results = await this.#exclusive(() => this.#probe(device, count));
-            return { ...base, results };
+            // waited_ms: how long the request stood behind an earlier probe before its
+            // first ping left, so a slow answer is never blamed on the device.
+            const results = await this.#exclusive(() => {
+                began = this.#now();
+                return this.#probe(device, count);
+            });
+            return { ...base, results, waited_ms: round1(began - asked) };
         } finally {
             this.#onDemand--;
+            this.#onDemandAt = this.#now();
         }
     }
 
@@ -2112,7 +2124,8 @@ export default class Z2MHomeAssistantTiming {
     async #probeTick() {
         try {
             if (this.#stopped || !this.#config.background) return;
-            if (!this.#probeBusy && this.#onDemand === 0 && this.#wake === null && !this.#wakeBusy) {
+            if (!this.#probeBusy && this.#onDemand === 0 && this.#now() - this.#onDemandAt >= ON_DEMAND_QUIET_MS
+                && this.#wake === null && !this.#wakeBusy) {
                 const target = this.#nextProbeTarget();
                 if (target !== null) {
                     this.#probeBusy = true;
