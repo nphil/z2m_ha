@@ -2979,7 +2979,12 @@ class Z2MPanel extends HTMLElement {
         .dg-r .c-c, .dg-r .c-a, .dg-r .c-s, .dg-r .c-l { display:none; }
         .dg-r.rel .c-a { display:none; }
         .dg-r:not(.rel) .c-r { grid-area:r; display:inline-flex; align-items:center; gap:var(--ha-space-2, 8px); align-self:center; }
-        .dg-r.rel { grid-template-areas:"g n s x" "g u s x"; grid-template-columns:22px minmax(0, 1fr) auto 24px; }
+        .dg-r.rel { display:grid; grid-template-areas:"g n s x" "g u s x"; grid-template-columns:22px minmax(0, 1fr) auto 24px;
+                min-height:60px; column-gap:var(--ha-space-3, 12px); row-gap:var(--ha-space-1, 4px); align-content:center;
+                padding-top:var(--ha-space-2, 8px); padding-bottom:var(--ha-space-2, 8px); }
+        .dg-r.rel .c-g { grid-area:g; align-self:center; }
+        .dg-r.rel .c-n { grid-area:n; flex:none; }
+        .dg-r.rel .c-x { grid-area:x; align-self:center; }
         .dg-r.rel .c-s { grid-area:s; display:inline-flex; align-self:center; }
         .dg-r.rel .c-u { grid-area:u; display:flex; }
         .dg-r.rel .c-r { display:none; }
