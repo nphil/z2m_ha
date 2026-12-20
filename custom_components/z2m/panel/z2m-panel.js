@@ -9284,7 +9284,7 @@ class Z2MPanel extends HTMLElement {
 
   /* ---- the cause, the path and the pane body */
 
-  _diagCause(m, all) {
+  _diagCause(m) {
     if (m.st === 'ok') {
       const bits = [];
       if (m.answers) bits.push(`answers in ${m.answers}`);
@@ -9295,7 +9295,7 @@ class Z2MPanel extends HTMLElement {
     const losing = m.reasons.some((r) => r.kind === 'losing_reports') && m.rep && m.rep.missed > 0;
     if (losing) pieces.push(`${m.rep.missed} of its last ${m.rep.total} reports never arrived.`);
     const rid = m.behind;
-    const relay = rid && all[rid] ? all[rid].name || rid : null;
+    const relay = rid ? (this._dev(rid) || {}).friendly_name || rid : null;
     if (m.notes.some((n) => n.kind === 'behind_weak_relay')) {
       pieces.push(relay
         ? `${pieces.length ? 'They travel' : 'Its messages travel'} through ${relay}, whose link to the coordinator is weak.`
@@ -9938,7 +9938,7 @@ class Z2MPanel extends HTMLElement {
     const rt = lat && lat.rt;
     m.answers = m.mains && rt && rt.n > 0 ? fmtMs(rt.p50) : null;
     m.slow = !!lat && (lat.flags || []).includes('slow');
-    m.sentence = this._diagCause(m, all);
+    m.sentence = this._diagCause(m);
     return m;
   }
 
