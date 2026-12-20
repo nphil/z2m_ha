@@ -2194,7 +2194,7 @@ check('and comes back when the scan ends', html().includes('>Test again</ha-butt
   check('a quick device that loses reports is told the losses are its own messages, and how to fix its link',
     v1.line === 'Answers quickly: typically 45 ms.' && !v1.hot
     && v1.advice.includes('the lost reports are messages it sends on its own that never arrive')
-    && v1.advice.includes('fair (-74 dBm) and 24 of 100 messages have to be sent twice')
+    && v1.advice.includes('decent (-74 dBm), but 24 of 100 messages have to be sent twice')
     && v1.advice.includes('Moving it closer to the coordinator'));
   const v2 = p._diagTestVerdict(quick, { lostFlag: true, lat: null, behind: D(5), link: null }, { [D(5)]: { link: { weak: true } } });
   check('behind a weak relay, the advice names that relay', v2.advice.includes('Moving Attic Repeater closer to the coordinator'));
@@ -2203,6 +2203,9 @@ check('and comes back when the scan ends', html().includes('>Test again</ha-butt
     && v3.advice.includes('A network map scan was running'));
   const v4 = p._diagTestVerdict(quick, { lat: null, link: { to: 'coordinator', bars: 4, rssi: -60, retried_pct: 2, weak: false } }, {});
   check('a healthy device gets a plain all-clear', v4.advice === 'Nothing to fix: it answers quickly and reliably.');
+  const v5 = p._diagTestVerdict([{ ok: true, ms: 35, waited_ms: 0, total_ms: 10200 }, { ok: true, ms: 40, waited_ms: 0, total_ms: 90 }], { lat: null }, {});
+  check('a slow pickup by Zigbee2MQTT is named and kept out of the device\u2019s time',
+    v5.line.startsWith('Answers quickly') && v5.line.includes('Zigbee2MQTT took up to 10 s to pick up the requests'));
 }
 p._go({ name: 'device', ieee: D(2) });
 await tick(80);

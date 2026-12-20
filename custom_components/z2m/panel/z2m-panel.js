@@ -9511,6 +9511,13 @@ class Z2MPanel extends HTMLElement {
       line += ` ${waited.length === 1 ? 'One message' : `${waited.length} messages`} first waited ${
         fmtMs(Math.max(...waited))} for the radio; that is not counted as the device's time.`;
     }
+    // Whatever the round trip took beyond the radio wait and the answer was spent getting
+    // the request to Zigbee2MQTT and back (MQTT, a busy Zigbee2MQTT): not the device either.
+    const pickup = res.map((x) => (x && num(x.total_ms) !== null
+      ? x.total_ms - (num(x.waited_ms) || 0) - (num(x.ms) || 0) : 0)).filter((v) => v >= 1000);
+    if (pickup.length) {
+      line += ` Zigbee2MQTT took up to ${fmtMs(Math.max(...pickup))} to pick up the requests (it was busy, for example just after a restart); that is not the device's time either.`;
+    }
     const hot = missed > 0 || (typical !== null && typical > 1000);
 
     // The link the device's own messages use: straight to the coordinator, or a relay.
@@ -9525,10 +9532,13 @@ class Z2MPanel extends HTMLElement {
     if (relayName && relayLink && relayLink.weak) {
       linkTip = `Its messages go through ${relayName}, whose link to the coordinator is weak. Moving ${relayName} closer to the coordinator, or adding a plug-in relay between them, should help.`;
     } else if (link && link.to === 'coordinator' && (link.weak || (rp !== null && rp >= 20))) {
-      const word = link.weak || link.bars <= 1 ? 'weak' : { 4: 'strong', 3: 'good', 2: 'fair' }[link.bars] || 'fair';
+      const weak = link.weak || link.bars <= 1;
       const rssi = num(link.rssi);
-      linkTip = `Its link to the coordinator is ${word}${rssi !== null ? ` (${Math.round(rssi)} dBm)` : ''}${
-        rp !== null && rp >= 10 ? ` and ${Math.round(rp)} of 100 messages have to be sent twice` : ''}. Moving it closer to the coordinator, or adding a plug-in relay between them, should fix that.`;
+      const sig = rssi !== null ? ` (${Math.round(rssi)} dBm)` : '';
+      const resent = rp !== null && rp >= 10 ? `${Math.round(rp)} of 100 messages have to be sent twice` : '';
+      linkTip = weak
+        ? `Its signal to the coordinator is weak${sig}${resent ? ` and ${resent}` : ''}. Moving it closer to the coordinator, or adding a plug-in relay between them, should fix that.`
+        : `Its signal to the coordinator is decent${sig}, but ${resent}, which points to interference or distance. Moving it closer to the coordinator or away from Wi-Fi routers and metal, or adding a plug-in relay between them, should help.`;
     } else if (relayName) {
       linkTip = `Its messages go through ${relayName}; if that relay is often slow or loses messages, look at it first.`;
     }
@@ -10701,6 +10711,7 @@ class Z2MPanel extends HTMLElement {
         T.results.push({
           ...(got[0] || { ok: false, error: 'other' }),
           waited_ms: res && !Array.isArray(res) ? num(res.waited_ms) : null,
+          total_ms: Date.now() - T.sentAt,
           scan: scan || this._diagScanning(),
         });
         if (L.dev !== V || V.test !== T) return;
