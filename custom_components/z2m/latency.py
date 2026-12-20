@@ -1185,7 +1185,13 @@ class Z2MLatency:
         results = reply.get("results")
         if not isinstance(results, list):
             raise LatencyError("The extension sent no probe results.")
-        return {"results": results, "name": reply.get("name"), "type": reply.get("type")}
+        # waited_ms: time the request stood behind an earlier probe (None from older extensions).
+        return {
+            "results": results,
+            "name": reply.get("name"),
+            "type": reply.get("type"),
+            "waited_ms": _num(reply.get("waited_ms")),
+        }
 
     async def async_wake_start(self, ident: str, count: int, wait_s: int) -> WakeTest:
         """Arm the wake-up test of one battery device; the returned test streams its events.
