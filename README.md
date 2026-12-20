@@ -223,7 +223,7 @@ reports is told the losses are messages it sends on its own, with its link (sign
 how many messages had to be sent twice) or the weak relay it goes through, and what to
 move or add; a missed answer gets the advice for its failure kind. Time a message spent
 waiting for the radio before it was sent (`waited_ms`, from the extension) is shown
-apart and never counted as the device's. While a network map scan runs the button
+apart and never counted as the device's, and so is any time Zigbee2MQTT took to pick up the request (busy, for example just after a restart). While a network map scan runs the button
 waits ("Map scan running") and comes back when the scan ends, because a test then
 measures the scan rather than the device. The extension keeps its background checks
 quiet for 15 s after a person's test, so they never slip in between its messages. A device's own page has a *Responsiveness* section built from that same pane
