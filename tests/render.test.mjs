@@ -1747,6 +1747,9 @@ await openPane(4);
 check('a device behind a weak relay shows that relay in its path',
   layerText().includes('Attic Repeater') && layerText().includes('Also through Hallway Dimmer 45 %'));
 check('and says the lost-report count is zero', layerText().includes('Lost reports'));
+check('its cause names the weak relay by name, never by address',
+  layerText().includes('through Attic Repeater, whose link to the coordinator is weak')
+  && !/through 0x[0-9a-f]+, whose link/.test(layerText()));
 await closePane();
 check('focus returns to the row that opened the pane', rowEl(4).focused === true);
 {
