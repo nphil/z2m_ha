@@ -55,14 +55,14 @@ fx.energy_scans[1].finished_at = new Date(Date.now() - (3 * 86400 - 120) * 1000)
  * counted so a test can prove they run one at a time; `lat.hold` parks them. */
 const lat = {
   mode: 'null', probeActive: 0, probeMax: 0, probeOrder: [], hold: false, parked: [],
-  probeResults: {}, probeFail: new Set(),
+  probeResults: {}, probeFail: new Set(), byWindow: {},
   // z2m/latency/wake_test: every subscribe message, how many were unsubscribed, and a
   // refusal (the backend's plain message) to answer the next subscribe with.
   wakeMsgs: [], wakeUnsubs: 0, wakeRefuse: null,
 };
 const latCfg = { background: false, interval: 300, zs_telemetry: false, topo_interval: 300 };
 const latMain = (window) => {
-  const m = JSON.parse(JSON.stringify(fx.latency.main));
+  const m = JSON.parse(JSON.stringify(lat.byWindow[window] || fx.latency.main));
   m.window = window || '24h';
   m.received_at = Date.now() / 1000 - 120;
   if (m.timeline) m.timeline.t = m.timeline.trouble.map((_, i) => Date.now() / 1000 - (m.timeline.trouble.length - i) * m.timeline.step);
@@ -1831,9 +1831,130 @@ check('relays with a weak link come first, then the busiest', flat().indexOf('At
 check('a weak relay is named in the fact above the list, never a green tick', flat().includes('Attic Repeater has a weak link')
   && !html().includes('The load is spread'));
 check('a relay that is not measured gets a dash, not a tick', p._diagRelayState({ rows: [{ lat: {}, mains: true, uses: 0 }] }).st === 'none'
-  && p._diagStops({ ...p._latModel(), rows: [{ lat: {}, mains: true, uses: 0, st: 'ok' }] }).includes('dg-g none'));
+  && p._diagStops({ ...p._latModel(), all: {}, rows: [{ lat: {}, mains: true, uses: 0, st: 'ok' }] }).includes('dg-g none'));
 check('each relay row says how many devices, not a bare number', html().includes('class="num">2 devices</span>') && !/class="num">\d+<\/span><\/span><span class="c-a"/.test(html()));
-check('the weak link of a relay is called out for screen readers', html().includes('Attic Repeater, weak link, 2 devices arrive through it'));
+check('the weak link of a relay is called out for screen readers', html().includes('Attic Repeater, weak link, 1 device arrives through it'));
+
+console.log('=== diagnostics: observed devices under each relay ===');
+{
+  const relayToggle = (n) => p.shadowRoot.querySelectorAll('[data-act]')
+    .find((e) => e.dataset.act === 'dgrelay' && e.dataset.v === D(n));
+  const relayList = (n) => {
+    const h = html();
+    const span = boxSpan(h, `rel-devices-${D(n)}`);
+    return span ? h.slice(...span) : '';
+  };
+  const relayName = (router, device) => find('data-fk', `rel-${D(router)}-${D(device)}`);
+  check('relay lists start folded and their native buttons identify the controlled region',
+    relayToggle(1).tag === 'button' && relayToggle(1).getAttribute('aria-expanded') === 'false'
+    && relayToggle(1).getAttribute('aria-controls') === `rel-devices-${D(1)}` && relayList(1) === '');
+  sent.length = 0;
+  await clickV('dgrelay', D(1));
+  await clickV('dgrelay', D(5));
+  check('several relay lists can be expanded without any websocket requests', sent.length === 0
+    && relayToggle(1).getAttribute('aria-expanded') === 'true' && relayToggle(5).getAttribute('aria-expanded') === 'true');
+  check('a device appears under both observed relays, including the path below 50 percent',
+    !!relayName(1, 4) && !!relayName(5, 4) && text(relayList(1)).includes('45 %') && text(relayList(5)).includes('55 %'));
+  check('each list shows per-device counts and descending shares', text(relayList(1)).includes('200 of 200')
+    && text(relayList(1)).includes('9 of 20') && text(relayList(5)).includes('11 of 20')
+    && relayList(1).indexOf(`data-dgd="${D(5)}"`) < relayList(1).indexOf(`data-dgd="${D(4)}"`)
+    && relayList(1).includes('aria-sort="descending"'));
+  check('names in relay lists are escaped and the path definition is explicit', relayList(1).includes(esc(p._dev(D(4)).friendly_name))
+    && flat().includes('Observed last router before the coordinator; no fixed parent assignment.'));
+  await clickV('dgrelay', D(1));
+  check('folding one relay leaves the other expanded', !relayList(1) && !!relayList(5));
+  await clickV('dgrelay', D(1));
+  // The diagnostics action stays independent of the disclosure button.
+  await openPane(5);
+  check('the separate relay diagnostics button still opens its pane', layerText().includes('Attic Repeater')
+    && relayToggle(5).getAttribute('aria-expanded') === 'true');
+  await closePane();
+  relayName(1, 4).onclick();
+  await tick(60);
+  check('a listed name opens the device page directly', p._view.name === 'device' && p._view.ieee === D(4));
+  history.back();
+  await tick(80);
+  check('Back returns to Relays with both lists still expanded', p._view.stop === 'relays'
+    && relayToggle(1).getAttribute('aria-expanded') === 'true' && relayToggle(5).getAttribute('aria-expanded') === 'true');
+
+  const saved = fx.latency.main;
+  fx.latency.main = JSON.parse(JSON.stringify(saved));
+  const devs = fx.latency.main.devices;
+  devs[D(2)].rx = { n: 10000, last_hop: [
+    { ieee: D(1), n: 1, share: 0 }, { ieee: D(5), n: 59, share: 0.6 },
+    { ieee: null, n: 20, share: 0.2 }, { ieee: 'unknown', n: 20, share: 0.2 },
+  ] };
+  devs[D(3)] = { rx: { n: 2001, last_hop: [{ ieee: D(1), n: 1, share: 0 }, { ieee: 'unknown', n: 2000, share: 1 }] } };
+  const refresh = async () => {
+    push('z2m/latency/subscribe', { type: 'window', received_at: Date.now() / 1000 });
+    await tick(60);
+  };
+  await refresh();
+  check('a live update includes new devices without collapsing either list', !!relayName(1, 2) && !!relayName(5, 2)
+    && relayToggle(1).getAttribute('aria-expanded') === 'true' && relayToggle(5).getAttribute('aria-expanded') === 'true');
+  check('shares use exact counts with direct and unknown paths in the denominator, independently of rx.n',
+    text(relayList(1)).includes('1 %') && text(relayList(1)).includes('1 of 100') && text(relayList(5)).includes('59 %'));
+  check('tiny observed shares stay visible even when the API rounded their share to zero',
+    !!relayName(1, 3) && relayList(1).includes('&lt; 0.1 %') && text(relayList(1)).includes('1 of 2001'));
+  check('the displayed device count matches every entry, and unknown paths are explained',
+    relayToggle(1).getAttribute('aria-label').includes('4 devices') && flat().includes('Some paths are unknown or grouped together'));
+  devs[D(2)].rx.last_hop = [{ ieee: D(1), n: 50 }, { ieee: null, n: 50 }];
+  devs[D(3)].rx.last_hop = [{ ieee: D(1), n: 100 }, { ieee: null, n: 100 }];
+  await refresh();
+  check('equal shares are ordered by the number of messages',
+    relayList(1).indexOf(`data-dgd="${D(3)}"`) < relayList(1).indexOf(`data-dgd="${D(2)}"`));
+  devs[D(3)].rx.last_hop = [{ ieee: D(1), n: 50 }, { ieee: null, n: 50 }];
+  await refresh();
+  check('equal shares and counts are ordered by name',
+    relayList(1).indexOf(`data-dgd="${D(2)}"`) < relayList(1).indexOf(`data-dgd="${D(3)}"`));
+
+  const rare = p._latModel();
+  rare.rows = rare.rows.map((m) => ({ ...m, uses: 0, link: null }));
+  rare.all = Object.fromEntries([2, 3, 4, 5].map((n) => [D(n), { rx: { last_hop: [
+    { ieee: D(1), n: 1 }, { ieee: null, n: 99 },
+  ] } }]));
+  const observed = p._diagRelayState(rare);
+  check('small shares can make a relay busy without claiming a majority dependency',
+    observed.relays[0].observed === 4 && !observed.over && observed.st === 'ok');
+
+  fx.latency.main = saved;
+  for (const [win, n] of [['1h', 1], ['24h', 25], ['7d', 60], ['14d', 95]]) {
+    const response = JSON.parse(JSON.stringify(saved));
+    response.devices[D(4)].rx.last_hop = [{ ieee: D(1), n }, { ieee: null, n: 100 - n }];
+    lat.byWindow[win] = response;
+  }
+  for (const [win, n] of [['1h', 1], ['24h', 25], ['7d', 60], ['14d', 95]]) {
+    sent.length = 0;
+    await clickV('latwin', win);
+    check(`${win}: the expanded list reflects that window's response`,
+      sent.some((m) => m.type === 'z2m/latency' && m.window === win)
+      && text(relayList(1)).includes(`${n} %`) && text(relayList(1)).includes(`${n} of 100`)
+      && relayToggle(1).getAttribute('aria-expanded') === 'true');
+  }
+  lat.byWindow = {};
+  await clickV('latwin', '24h');
+  check('a relay that reappears in another period retains its expanded state',
+    relayToggle(5).getAttribute('aria-expanded') === 'true' && !!relayName(5, 4));
+  const normal = p._lat.data;
+  p._lat.data = { ...normal, devices: Object.fromEntries(Object.entries(normal.devices)
+    .map(([ieee, d]) => [ieee, { ...d, rx: null }])) };
+  p._syncMesh();
+  check('route records and old dependency counts never substitute for observed paths',
+    flat().includes('No message paths observed in this period.') && !relayToggle(1));
+  p._lat.data = { ...normal, caps: { ...normal.caps, hops: false } };
+  p._syncMesh();
+  check('unavailable path measurements have their own explanation', flat().includes('This coordinator does not report observed message paths.')
+    && !relayToggle(1));
+  p._lat.data = { ...normal, devices: { [D(2)]: { rx: { last_hop: [{ ieee: 'unknown', n: 10 }] } } } };
+  p._syncMesh();
+  check('unidentified paths never imply every device talks directly', flat().includes('No identified relays in this period')
+    && !flat().includes('arrived directly at the coordinator'));
+  p._lat.data = normal;
+  p._syncMesh();
+  await clickV('dgrelay', D(1));
+  await clickV('dgrelay', D(5));
+}
+
 await clickV('dgstop', 'system');
 check('Coordinator to Home Assistant is its own sub-route', p._view.stop === 'system'
   && p._viewPath(p._view).endsWith('/diagnostics/system') && p._title() === 'Diagnostics');
