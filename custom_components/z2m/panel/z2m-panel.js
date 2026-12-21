@@ -2819,6 +2819,24 @@ class Z2MPanel extends HTMLElement {
       .c-r, .c-u { display:none; }
       .dg-r.rel .c-u { display:inline-flex; flex:1 1 200px; align-items:center; gap:var(--ha-space-3, 12px); }
       .dg-r.dg-th .c-u { display:block; flex:1 1 200px; }
+      .dg-relay-group + .dg-relay-group { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-relay { display:flex; align-items:center; padding-right:var(--ha-space-2, 8px); }
+      .dg-rel-toggle { flex:1; width:100%; border:0; background:transparent; text-align:left; cursor:pointer; }
+      .dg-rel-toggle:hover { background:var(--secondary-background-color); }
+      .dg-rel-toggle[aria-expanded="true"] .c-x { transform:rotate(90deg); }
+      .dg-relay .dg-fx { flex:none; }
+      .dg-fx[aria-current="true"] { background:color-mix(in srgb, var(--primary-color) 12%, transparent); }
+      .rels > .dg-th { padding-right:68px; }
+      .dg-rel-devices { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg-rel-table { width:100%; table-layout:fixed; border-collapse:collapse; }
+      .dg-rel-table th, .dg-rel-table td { padding:var(--ha-space-2, 8px) var(--ha-space-3, 12px);
+                 text-align:right; overflow-wrap:anywhere; }
+      .dg-rel-table th { font-weight:var(--ha-font-weight-medium, 500); }
+      .dg-rel-table th:first-child { width:40%; text-align:left; }
+      .dg-rel-table thead th { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
+      .dg-rel-table tbody tr + tr { border-top:var(--ha-border-width, 1px) solid var(--divider-color); }
+      .dg .dg-rel-name { display:block; width:100%; min-height:44px; padding:0; border:0; background:transparent;
+                 color:var(--primary-color); cursor:pointer; text-align:left; overflow-wrap:anywhere; }
       .dg .num { font-variant-numeric:tabular-nums; }
       .dg .num.hot, .dg .hot { color:color-mix(in srgb, var(--warning-color) 70%, var(--primary-text-color)); }
       .dg .q { color:var(--secondary-text-color); font-size:var(--ha-font-size-s, 13px); }
@@ -2987,7 +3005,7 @@ class Z2MPanel extends HTMLElement {
         .dg-conn { display:none; }
         .dg-r:not(.rel) { min-height:60px; display:grid; grid-template-columns:22px minmax(0, 1fr) auto 24px;
                 grid-template-areas:"g n r x" "g w r x"; column-gap:var(--ha-space-3, 12px); align-content:center; padding-top:var(--ha-space-2, 8px); padding-bottom:var(--ha-space-2, 8px); }
-        .dg-r.dg-th { display:none; }
+        .dg .dg-r.dg-th { display:none; }
         .dg-r:not(.rel) .c-g { grid-area:g; align-self:center; }
         .dg-r:not(.rel) .c-n { grid-area:n; flex:none; }
         .dg-r:not(.rel) .c-w { grid-area:w; flex:none; }
@@ -8932,23 +8950,51 @@ class Z2MPanel extends HTMLElement {
     return { st: known ? st : 'none', line: known ? line : 'Not measured yet', coord, z2m, ha, radio, soft, flags, known };
   }
 
-  /** Which relays carry how much. Mains-powered devices that others reach the coordinator through. */
+  /** Observed last relays, independent of the >= 50 % dependency count in `uses`. */
   _diagRelayState(model) {
-    const known = model.rows.some((m) => m.lat && m.lat.uses !== undefined && m.lat.uses !== null);
-    const relays = model.rows.filter((m) => m.mains && m.uses > 0)
-      .sort((a, c) => (c.link && c.link.weak) - (a.link && a.link.weak) || c.uses - a.uses);
+    if (model.relayState) return model.relayState;
+    const byRelay = new Map();
+    let known = false;
+    let unknown = false;
+    if (this._latCap('hops')) {
+      for (const [ieee, lat] of Object.entries(model.all || {})) {
+        const dev = this._dev(ieee);
+        if (dev && dev.type === 'Coordinator') continue;
+        const raw = lat && lat.rx && lat.rx.last_hop;
+        const hops = (Array.isArray(raw) ? raw : []).filter((e) => e && Number.isSafeInteger(e.n) && e.n > 0);
+        // `rx.n` also includes frames without path data; shares use only this population.
+        const total = hops.reduce((n, e) => n + e.n, 0);
+        if (!total) continue;
+        known = true;
+        for (const e of hops) {
+          if (e.ieee === 'unknown') unknown = true;
+          if (!e.ieee || e.ieee === 'unknown' || e.ieee === ieee) continue;
+          if (!byRelay.has(e.ieee)) byRelay.set(e.ieee, []);
+          byRelay.get(e.ieee).push({ ieee, name: (dev && dev.friendly_name) || ieee, n: e.n, total, share: e.n / total });
+        }
+      }
+    }
+    const relays = model.rows.filter((m) => m.mains && byRelay.has(m.ieee)).map((m) => {
+      const devices = byRelay.get(m.ieee).sort((a, b) => b.share - a.share || b.n - a.n
+        || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.ieee.localeCompare(b.ieee));
+      return { ...m, devices, observed: devices.length };
+    }).sort((a, b) => !!(b.link && b.link.weak) - !!(a.link && a.link.weak)
+      || b.observed - a.observed || a.name.localeCompare(b.name));
+    if (byRelay.size > relays.length) unknown = true;
     const total = model.rows.length;
-    const top = relays.reduce((a, m) => (!a || m.uses > a.uses ? m : a), null);
-    const over = top && total && top.uses / total > 0.6 ? top : null;
+    const top = relays.reduce((a, m) => (!a || m.observed > a.observed ? m : a), null);
+    const dependent = relays.reduce((a, m) => (!a || m.uses > a.uses ? m : a), null);
+    const over = dependent && total && dependent.uses / total > 0.6 ? dependent : null;
     const weak = relays.some((m) => m.link && m.link.weak);
     let line;
     const weakRelay = relays.find((m) => m.link && m.link.weak) || null;
     if (!known) line = 'Not measured yet';
     else if (over) line = `${over.name} carries ${over.uses} of ${total} devices`;
     else if (weakRelay) line = `${weakRelay.name} has a weak link`;
-    else if (relays.length) line = `Load is spread over ${plural(relays.length, 'relay')}`;
-    else line = 'Every device talks to the coordinator directly';
-    return { known, relays, total, top, over, weak, weakRelay, st: !known ? 'none' : over || weak ? 'look' : 'ok', line };
+    else if (relays.length) line = `Messages arrived through ${plural(relays.length, 'relay')}`;
+    else line = unknown ? 'No identified relays in this period' : 'No relayed messages observed';
+    return (model.relayState = { known, unknown, relays, total, top, over, weak, weakRelay,
+      st: !known || (!relays.length && unknown) ? 'none' : over || weak ? 'look' : 'ok', line });
   }
 
   _diagStops(model) {
@@ -9148,7 +9194,9 @@ class Z2MPanel extends HTMLElement {
     const rs = this._diagRelayState(model);
     if (!model.data) return this._diagDevices(model);
     if (!rs.known) {
-      return '<div class="dg-card"><div class="dg-note">Relay load is not reported by this version of the integration yet.</div></div>';
+      return `<div class="dg-card"><div class="dg-note">${this._latCap('hops')
+        ? 'No message paths observed in this period.'
+        : 'This coordinator does not report observed message paths.'}</div></div>`;
     }
     const L = this._lat;
     let fact;
@@ -9160,33 +9208,55 @@ class Z2MPanel extends HTMLElement {
     } else if (rs.weakRelay) {
       const w = rs.weakRelay;
       fact = `<div class="dg-fact">${dgGlyph('look', 'big', DG_LABEL.look)}<div><h3>${esc(w.name)} has a weak link</h3><p>${
-        esc(plural(w.uses, 'device'))} arrive${w.uses === 1 ? 's' : ''} through it. Moving it closer to the coordinator, or adding a
+        esc(plural(w.observed, 'device'))} arrive${w.observed === 1 ? 's' : ''} through it. Moving it closer to the coordinator, or adding a
         relay between them, would make those devices more reliable.</p></div></div>`;
     } else if (rs.relays.length) {
-      fact = `<div class="dg-fact">${dgGlyph('ok', 'big', DG_LABEL.ok)}<div><h3>The load is spread over ${
+      fact = `<div class="dg-fact">${dgGlyph('ok', 'big', DG_LABEL.ok)}<div><h3>Messages arrived through ${
         plural(rs.relays.length, 'relay')}</h3><p>No single relay carries most of your devices.</p></div></div>`;
     } else {
-      fact = `<div class="dg-fact">${dgGlyph('ok', 'big', DG_LABEL.ok)}<div><h3>No device relays for another</h3><p>Every
-        device talks to the coordinator directly.</p></div></div>`;
+      fact = `<div class="dg-fact">${dgGlyph(rs.st, 'big', DG_LABEL[rs.st])}<div><h3>${esc(rs.line)}</h3><p>${rs.unknown
+        ? 'Some message paths could not be assigned to a relay.'
+        : 'The messages with path data arrived directly at the coordinator.'}</p></div></div>`;
     }
-    const max = rs.top ? rs.top.uses : 1;
+    const max = rs.top ? rs.top.observed : 1;
     const rows = rs.relays.map((m, i) => {
       const weak = !!(m.link && m.link.weak);
       const over = rs.over === m;
       const glyph = weak || over ? dgGlyph('look', '', '') : '';
-      const label = `${m.name}${weak ? ', weak link' : ''}${over ? ', carries most devices' : ''}, ${plural(m.uses, 'device')} arrive through it`;
-      return `<div class="dg-r rel" role="button" tabindex="0" data-dg="${esc(m.ieee)}" data-fk="dg-${esc(m.ieee)}"
-        aria-label="${esc(label)}"${this._diagIsOpen(m.ieee) ? ' aria-current="true"' : ''} style="--i:${Math.min(i, 5)}"><span class="c-g">${glyph}</span><span class="c-n">${esc(m.name)}</span><span
+      const open = L.ui.relays.has(m.ieee);
+      const id = `rel-devices-${m.ieee}`;
+      const label = `${m.name}${weak ? ', weak link' : ''}${over ? ', carries most devices' : ''}, ${plural(m.observed, 'device')} arrive${m.observed === 1 ? 's' : ''} through it`;
+      return `<div class="dg-relay-group"><div class="dg-relay"><button type="button" class="dg-r rel dg-rel-toggle"
+        data-act="dgrelay" data-v="${esc(m.ieee)}" data-fk="rel-${esc(m.ieee)}" aria-expanded="${open}" aria-controls="${esc(id)}"
+        aria-label="${esc(label)}" style="--i:${Math.min(i, 5)}"><span class="c-g">${glyph}</span><span class="c-n">${esc(m.name)}</span><span
         class="c-s">${m.link && m.link.bars !== null && m.link.bars !== undefined ? dgBars(m.link.bars, weak) : ''}</span><span
-        class="c-u"><span class="dg-ub${over ? ' hot' : ''}"><i style="width:${Math.max(4, Math.round((m.uses / max) * 100))}%"></i></span><span
-        class="num">${plural(m.uses, 'device')}</span></span><span class="c-a">${m.answers ? `<span class="num${m.slow ? ' hot' : ''}">${esc(m.answers)}</span>` : ''}</span><span
-        class="c-x"><ha-svg-icon data-path="${MDI.chevron}"></ha-svg-icon></span></div>`;
+        class="c-u"><span class="dg-ub${over ? ' hot' : ''}"><i style="width:${Math.max(4, Math.round((m.observed / max) * 100))}%"></i></span><span
+        class="num">${plural(m.observed, 'device')}</span></span><span class="c-a">${m.answers ? `<span class="num${m.slow ? ' hot' : ''}">${esc(m.answers)}</span>` : ''}</span><span
+        class="c-x"><ha-svg-icon data-path="${MDI.chevron}"></ha-svg-icon></span></button><button type="button" class="dg-fx"
+        data-dg="${esc(m.ieee)}" data-fk="dg-${esc(m.ieee)}" aria-label="${esc(`Open diagnostics for ${m.name}`)}"${
+          this._diagIsOpen(m.ieee) ? ' aria-current="true"' : ''}>${icon(MDI.diagnostics)}</button></div><div
+        class="dg-rel-devices" id="${esc(id)}" role="region" aria-label="${esc(`Devices observed through ${m.name}`)}"${open ? '' : ' hidden'}>${
+          open ? this._diagRelayList(m) : ''}</div></div>`;
     }).join('');
-    const idle = model.rows.filter((m) => m.mains && !(m.uses > 0)).length;
-    return `${fact}<div class="dg-card rels${L.ui.animUntil > Date.now() ? ' grow' : ''}"><div class="dg-r dg-th" aria-hidden="true"><span
+    const idle = model.rows.filter((m) => m.mains).length - rs.relays.length;
+    return `${fact}<div class="dg-card rels${L.ui.animUntil > Date.now() ? ' grow' : ''}"><div class="dg-r dg-th rel" aria-hidden="true"><span
       class="c-g"></span><span class="c-n">Relay</span><span class="c-s">Link</span><span class="c-u">Devices that arrive through it</span><span
       class="c-a">Answers in</span><span class="c-x"></span></div>${rows}${idle
-      ? `<div class="dg-foot">${plural(idle, 'other mains-powered device')} carry nothing</div>` : ''}</div>`;
+      ? `<div class="dg-foot">No relayed messages observed for ${plural(idle, 'other mains-powered device')}.</div>` : ''}<div class="dg-foot">
+      Observed last router before the coordinator; no fixed parent assignment. Devices can appear under several relays.
+      Messages: through this relay / all received with path data, including direct and unknown.${rs.unknown
+        ? ' Some paths are unknown or grouped together and cannot be assigned to a relay.' : ''}</div></div>`;
+  }
+
+  _diagRelayList(relay) {
+    return `<table class="dg-rel-table"><thead><tr><th scope="col">Device</th><th scope="col" aria-sort="descending">Share &#8595;</th><th
+      scope="col">Messages</th></tr></thead><tbody>${relay.devices.map((d) => {
+      const pct = d.share * 100;
+      const share = pct < 0.1 ? '&lt; 0.1' : String(Math.round(pct * 10) / 10);
+      return `<tr><th scope="row"><button type="button" class="dg-rel-name" data-act="dgdevice" data-dgd="${esc(d.ieee)}"
+        data-fk="rel-${esc(relay.ieee)}-${esc(d.ieee)}">${esc(d.name)}</button></th><td class="num">${share} %</td><td
+        class="num">${d.n} of ${d.total}</td></tr>`;
+    }).join('')}</tbody></table>`;
   }
 
   /* ---- coordinator to Home Assistant */
@@ -9906,6 +9976,7 @@ class Z2MPanel extends HTMLElement {
       // The Diagnostics screen's own state: search text, whether the fine group is
       // open, the one pane/sheet (`layer`) and when the first-paint growth ends.
       ui: {
+        relays: new Set(),
         q: '', fine: false, lookAll: false, layer: null, pushed: false, stopPushed: false, entering: false, fade: false, animUntil: 0, back: null,
       },
       bgBusy: false, bgError: null, zsBusy: false, zsError: null,
@@ -10485,6 +10556,7 @@ class Z2MPanel extends HTMLElement {
       el._z2mLat = true;
       const open = () => this._diagLayerOpen({ kind: 'device', ieee: el.dataset.dg });
       el.addEventListener('click', open);
+      if (el.tagName === 'BUTTON') return; // native buttons already activate on Enter and Space
       el.addEventListener('keydown', (ev) => {
         if (ev.key !== 'Enter' && ev.key !== ' ') return;
         ev.preventDefault();
@@ -11886,6 +11958,12 @@ class Z2MPanel extends HTMLElement {
         return undefined;
       case 'dgstop':
         return this._diagStop(el.dataset.v);
+      case 'dgrelay': {
+        const open = this._lat.ui.relays;
+        if (open.has(el.dataset.v)) open.delete(el.dataset.v);
+        else open.add(el.dataset.v);
+        return this._syncMesh();
+      }
       case 'dgfine':
         this._lat.ui.fine = !this._lat.ui.fine;
         return this._syncMesh();
