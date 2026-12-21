@@ -194,9 +194,20 @@ measured yet*, never a tick:
   then *Show N more*. Healthy devices are not listed: they are folded into one row, *Fine*, with a
   *Find a device* search that searches all devices and unfolds the full list.
 - **Relays** — one row per mains device that other devices can arrive through, weak
-  links first, then by load: its link, how many devices it carries, *Answers in*. At the top, one
-  sentence says whether a single relay carries more than 60 % of the devices (and so
-  what losing it would mean), that a relay has a weak link, or that the load is spread.
+  links first, then by the number of devices observed through it: its link, the device
+  count, *Answers in*. Expand a relay to see those devices, sorted by their share of
+  messages through it (largest first, then message count and name). Each name opens
+  the device page; *Messages* says how many arrived through this relay out of all the
+  device's messages with path data, including direct and unknown paths. Even one frame
+  counts, so a device can appear under several relays. This records the **last router
+  before the coordinator**, not a fixed parent or every router along a multi-hop path.
+  Counts follow the selected period and the live updates; expanded lists stay open.
+  The separate diagnostics button opens the relay's own pane. At the top, one sentence
+  says whether a single relay handles at least half the messages of more than 60 % of the devices
+  (the existing dependency count, separate from the observed device count), that a relay
+  has a weak link, or how many relays were observed. Everything uses the existing
+  statistics; expanding a list sends no requests or Zigbee traffic. Paths already
+  grouped into *unknown* cannot be assigned back to individual relays.
 - **Coordinator to Home Assistant** — the delays from end to end (coordinator,
   Zigbee2MQTT and Home Assistant with the typical and worst time between them, the
   bridge's up-time, MQTT state and load, and an alert when something slows every
