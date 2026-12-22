@@ -582,9 +582,10 @@ class Z2MData:
 
         # Best effort: a Home Assistant restart mid-pairing, or a Zigbee2MQTT
         # outage that swallowed the fire-and-forget restore, both leave a
-        # durable record with nothing left to finish it. Backgrounded so a
-        # slow or absent broker never holds up the rest of setup.
-        self.hass.async_create_task(
+        # durable record with nothing left to finish it. A background task, so a
+        # slow or absent broker holds up neither the rest of setup nor the end of
+        # Home Assistant's start-up, which waits for ordinary tasks.
+        self.hass.async_create_background_task(
             self._async_heal_log_restore(), f"{DOMAIN} log restore heal"
         )
 
