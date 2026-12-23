@@ -1275,10 +1275,10 @@ check('Rename -> z2m/device/rename', sent.some((m) => m.type === 'z2m/device/ren
 // The same guard on the device page's own rename field, which is the one an
 // operator standing in the room actually uses.
 sent.length = 0;
-p._forms[`rename:${withOpts.ieee_address}`].data = { value: 'nphil\u2019s Dimmer' };
+p._forms[`rename:${withOpts.ieee_address}`].data = { value: 'Nphil\u2019s Dimmer' };
 await act('rename');
 check('the rename field straightens a curled apostrophe', sent.some((m) =>
-  m.type === 'z2m/device/rename' && m.to === "nphil's Dimmer"));
+  m.type === 'z2m/device/rename' && m.to === "Nphil's Dimmer"));
 sent.length = 0;
 await act('configure');
 check('Reconfigure -> z2m/device/configure', sent.some((m) => m.type === 'z2m/device/configure'

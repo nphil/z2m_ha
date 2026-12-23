@@ -75,12 +75,12 @@ check("an unaffected area is untouched",
 print("=== a curled area with no twin is a plain rename ===")
 solo = naming.scan(
     devices=[],
-    areas=[{"area_id": "nphils_office", "name": "nphil\u2019s Office", "floor_id": "main_floor"}],
+    areas=[{"area_id": "nphils_office", "name": "Nphil\u2019s Office", "floor_id": "main_floor"}],
     entities=[],
     slugify=slugify,
 )
 check("renamed, not merged", len(solo["areas"]) == 1 and solo["duplicate_areas"] == [])
-check("to the straight spelling", solo["areas"][0]["fixed"] == "nphil's Office")
+check("to the straight spelling", solo["areas"][0]["fixed"] == "Nphil's Office")
 
 print("=== keeper choice falls through to device count ===")
 tie = naming.scan(
